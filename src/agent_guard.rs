@@ -12,7 +12,7 @@
 //! names up (with a cache and a short timeout) if that proves too blunt.
 
 use crate::automation::{asked_session, find_session, session_patched, tunnel_patched};
-use crate::config::{AgentRule, Endpoint, Kind, Session, Store, Tunnel, TunnelKind};
+use crate::config::{AgentRule, Endpoint, FilesHow, Kind, Session, Store, Tunnel, TunnelKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -112,6 +112,8 @@ fn address(kind: &Kind) -> String {
         Kind::Serial { port, .. } => port.clone(),
         Kind::Shell { program, .. } => program.here().to_string(),
         Kind::File { path, .. } => path.clone(),
+        Kind::Files { how: FilesHow::Sftp | FilesHow::Ftp, target, .. } => target.label(),
+        Kind::Files { .. } => kind.files_place().map_or_else(String::new, |(h, p)| format!("{h}:{p}")),
         Kind::Agent { .. } => String::new(),
     }
 }
@@ -168,6 +170,16 @@ impl World<'_> {
             Kind::Browser { url, .. } => site(url).map_or_else(Vec::new, |(h, p)| direct(&h, p, self.store.gateway(kind))),
             // A serial port is a place of its own.
             Kind::Serial { port, .. } => vec![(format!("serial {}", port.to_lowercase()), 0)],
+            Kind::Files { how: FilesHow::S3, .. } => kind
+                .files_place()
+                .map(|(h, p)| match h.split_once('@') {
+                    // `bucket@host`: the host alone is told apart from another spelling of it.
+                    Some((bucket, host)) => (format!("{bucket}@{}", norm(host)), p),
+                    None => (norm(&h), p),
+                })
+                .into_iter()
+                .collect(),
+            Kind::Files { target, jump, .. } => direct(&target.host, target.port, jump.clone().or_else(|| self.store.endpoint_gateway(target))),
             Kind::Shell { .. } | Kind::Agent { .. } | Kind::File { .. } => vec![],
         };
         let mut i = 0;
@@ -730,6 +742,42 @@ mod tests {
         assert!(!save("C:/nowhere/new.png") && save("C:/nowhere/.bashrc") && save(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/logo.png")));
         assert!(acts("screenshot", &json!({ "save": 5 })));
         assert!(save(r"\\\\host\\share\\new.png") && save("//host/share/new.png"));
+    }
+
+    fn s3(endpoint: &str, region: &str, bucket: &str, path_style: bool) -> Kind {
+        Kind::Files { how: FilesHow::S3, target: Endpoint { port: 443, ..Default::default() }, jump: None, endpoint: endpoint.into(), region: region.into(), bucket: bucket.into(), path_style, tls: Default::default(), start: String::new(), local: Default::default() }
+    }
+
+    fn sftp(host: &str, port: u16) -> Kind {
+        Kind::Files { how: FilesHow::Sftp, target: Endpoint { host: host.into(), port, ..Default::default() }, jump: None, endpoint: String::new(), region: String::new(), bucket: String::new(), path_style: false, tls: Default::default(), start: String::new(), local: Default::default() }
+    }
+
+    /// A rule for one bucket doesn't close the provider's other buckets; an SFTP Files session is
+    /// the same place as an SSH session to that host and port.
+    #[test]
+    fn a_bucket_is_a_place_of_its_own() {
+        let (store, rest, none) = (Store::default(), Store::default(), Tabs::new());
+        let w = World { store: &store, workspace: "", rest: &rest, default: Ask, tabs: &none };
+        let one = |k: Kind| w.places(&k);
+        assert_eq!(one(s3("", "eu-west-1", "logs", false)), [("logs.s3.eu-west-1.amazonaws.com".to_string(), 443)]);
+        assert_ne!(one(s3("", "eu-west-1", "logs", false)), one(s3("", "eu-west-1", "backups", false)));
+        assert_eq!(one(s3("", "", "logs", false))[0].0, "logs.s3.us-east-1.amazonaws.com");
+        assert_eq!(one(s3("http://MinIO.lan:9000", "", "logs", true)), [("logs@minio.lan".to_string(), 9000)]);
+        assert_ne!(one(s3("http://minio.lan:9000", "", "logs", true)), one(s3("http://minio.lan:9000", "", "other", true)));
+        assert_eq!(one(s3("http://minio.lan", "", "", true)), [("minio.lan".to_string(), 80)], "no bucket: the endpoint");
+        assert_eq!(one(s3("https://minio.lan", "", "", true))[0].1, 443);
+        assert_eq!(one(sftp("Db1.example", 22)), one(ssh("db1.example", 22)));
+        assert_ne!(one(sftp("db1.example", 2222)), one(ssh("db1.example", 22)));
+        // So a stricter rule on the SSH session holds for the Files session to the same host, and a
+        // rule on one bucket for no other.
+        let guarded = named("db1", ssh("db1.example", 22), Read);
+        let bucket = named("logs", s3("", "eu-west-1", "logs", false), Read);
+        let store = Store { sessions: vec![guarded, bucket], ..Default::default() };
+        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        let rule = |k: Kind| w.rule(None, &w.places(&k));
+        assert_eq!(rule(sftp("db1.example", 22)), Read);
+        assert_eq!(rule(s3("", "eu-west-1", "logs", false)), Read);
+        assert_eq!(rule(s3("", "eu-west-1", "backups", false)), Allow);
     }
 
     /// "Always" holds for that tool, there, and for exactly that when that was the answer; never over

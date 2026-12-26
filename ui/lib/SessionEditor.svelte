@@ -1,7 +1,7 @@
 <script lang="ts">
   import { _, N_ } from "./i18n.svelte";
   import { invoke } from "@tauri-apps/api/core";
-  import { AGENT_EFFORTS, AGENT_MODES, AGENT_RULES, AGENTS, broadcasts, EFFORT_TOOLS, here, KIND_COLOR, MCP_TOOLS, KIND_ICON, KVM_VENDORS, newEndpoint, newKind, SKILL_TOOLS, type Kind, type KindName, type Session } from "./api";
+  import { AGENT_EFFORTS, AGENT_MODES, AGENT_RULES, AGENTS, broadcasts, EFFORT_TOOLS, here, KIND_COLOR, MCP_TOOLS, KIND_ICON, KVM_VENDORS, newEndpoint, newKind, SKILL_TOOLS, type FilesHow, type Kind, type KindName, type Session } from "./api";
   import Appearance from "./Appearance.svelte";
   import Ciphers from "./Ciphers.svelte";
   import Endpoint from "./Endpoint.svelte";
@@ -86,8 +86,21 @@
     el.value = "";
   }
 
-  // What reaches a machine first, then what doesn't: a row of six, a row of five.
-  const KINDS: [KindName, string][] = [["ssh", "SSH"], ["rdp", "RDP"], ["vnc", "VNC"], ["kvm", "BMC"], ["telnet", "Telnet"], ["winrm", "WinRM"], ["browser", N_("Browser")], ["shell", N_("Shell")], ["serial", N_("Serial")], ["file", N_("File")], ["agent", N_("AI Agent")]];
+  // What reaches a machine first, then what doesn't: two rows of six.
+  const KINDS: [KindName, string][] = [["ssh", "SSH"], ["rdp", "RDP"], ["vnc", "VNC"], ["kvm", "BMC"], ["telnet", "Telnet"], ["winrm", "WinRM"], ["browser", N_("Browser")], ["shell", N_("Shell")], ["serial", N_("Serial")], ["file", N_("File")], ["files", N_("Files")], ["agent", N_("AI Agent")]];
+  /** The ways a Files session reaches its server (src/config.rs `FilesHow`). */
+  const HOWS: [FilesHow, string][] = [["sftp", "SFTP"], ["s3", "S3"], ["ftp", "FTP"]];
+  type Files = Extract<Kind, { type: "files" }>;
+  /** Another way brings its usual port, unless a port of the person's own is set. */
+  function setHow(f: Files, how: FilesHow) {
+    if ([21, 22, 443, 990].includes(f.port)) f.port = { sftp: 22, s3: 443, ftp: 21 }[how];
+    f.how = how;
+  }
+  /** FTP over TLS from the first byte is on 990, the rest on 21. */
+  function setTls(f: Files, tls: Files["tls"]) {
+    if ([21, 990].includes(f.port)) f.port = tls === "implicit" ? 990 : 21;
+    f.tls = tls;
+  }
 
   /** Where a session connects: its host, or a website's host name. */
   const hostOf = (k: Kind) => ("host" in k ? k.host.trim() : k.type === "browser" ? (/^https?:\/\/([^\s/:]+)/.exec(k.url.trim())?.[1] ?? "") : "");
@@ -97,6 +110,7 @@
     const k = s.kind;
     if (k.type === "serial") return k.port.trim();
     if (k.type === "file") return k.path.trim().split(/[\\/]/).pop() || _("File");
+    if (k.type === "files" && k.how === "s3") return (k.bucket ?? "").trim() || "S3";
     if (k.type === "agent") return k.tool === "custom" ? (k.args.trim().split(/\s+/)[0] ?? "") : (AGENTS.find(([id]) => id === k.tool)?.[1] ?? "");
     return hostOf(k);
   });
@@ -132,9 +146,11 @@
   const problem = $derived.by(() => {
     if (app.store.id !== home) return _("Another workspace is in use now. Switch back to save this session.");
     const k = s.kind;
-    if ("host" in k && !k.host.trim()) return _("Enter the host to connect to.");
-    if ("host" in k && !(k.port >= 1 && k.port <= 65535)) return _("Use a port from 1 to 65535.");
-    if (k.type === "ssh" && k.jump && !k.jump.host.trim()) return _("Enter the jump host, or untick it.");
+    // S3 is reached by its address and region, not by a host and port.
+    const byHost = "host" in k && !(k.type === "files" && k.how === "s3");
+    if (byHost && !k.host.trim()) return _("Enter the host to connect to.");
+    if (byHost && !(k.port >= 1 && k.port <= 65535)) return _("Use a port from 1 to 65535.");
+    if ((k.type === "ssh" || k.type === "files") && k.jump && !k.jump.host.trim()) return _("Enter the jump host, or untick it.");
     if (k.type === "serial" && !k.port.trim()) return _("Choose a serial port.");
     if (k.type === "agent" && k.tool === "custom" && !k.args.trim()) return _("Enter the command to run.");
     if (k.type === "browser" && !/^https?:\/\/[^\s/]+/.test(k.url.trim())) return _("Enter a web address starting with https://");
@@ -288,6 +304,56 @@
         <span title={_("Left empty, the tab asks for the file the first time and remembers it.")}>{_("File")}</span>
         <PathInput bind:value={f.path} single placeholder={_("asked when the tab opens")} />
       {/if}
+    {:else if s.kind.type === "files"}
+      {@const f = s.kind}
+      <span>{_("How")}</span>
+      <div class="seg">
+        {#each HOWS as [id, label] (id)}
+          <button class:selected={f.how === id} aria-pressed={f.how === id} onclick={() => setHow(f, id)}>{label}</button>
+        {/each}
+      </div>
+      {#if f.how === "sftp"}
+        <Endpoint e={f} hint />
+        <span>{_("Jump host")}</span>
+        <label class="check">
+          <input type="checkbox" checked={!!f.jump} onchange={(e) => (f.jump = (e.target as HTMLInputElement).checked ? newEndpoint() : null)} />
+          {_("via SSH gateway")}
+        </label>
+        {#if f.jump}<Endpoint e={f.jump} />{/if}
+      {:else if f.how === "ftp"}
+        {@render hostPort(f)}
+        <Login bind:value={() => f.credential ?? "", (v) => (f.credential = v)} />
+        {#if !f.credential}<span>{_("User")}</span><input bind:value={f.user} placeholder={_("asked when connecting")} />{/if}
+        <span>{_("Encryption")}</span>
+        <select bind:value={() => f.tls ?? "explicit", (v) => setTls(f, v)}>
+          <option value="explicit">{_("TLS, started on the usual port")}</option>
+          <option value="implicit">{_("TLS from the first byte (usually port 990)")}</option>
+          <option value="none">{_("None")}</option>
+        </select>
+        {#if f.tls === "none"}
+          <span></span>
+          <p class="warn">{_("Unencrypted: your password and files can be read on the way.")}</p>
+        {/if}
+      {:else}
+        <Login bind:value={() => f.credential ?? "", (v) => (f.credential = v)} />
+        {#if !f.credential}<span>{_("Access key ID")}</span><input bind:value={f.user} placeholder={_("asked when connecting")} spellcheck="false" />{/if}
+        <span>{_("Bucket")}</span>
+        <input bind:value={() => f.bucket ?? "", (v) => (f.bucket = v)} placeholder={_("empty lists the buckets your key can see")} spellcheck="false" />
+        <span>{_("Server")}</span>
+        <input bind:value={() => f.endpoint ?? "", (v) => (f.endpoint = v)} placeholder={_("empty is Amazon S3, or an address like https://s3.example.com")} spellcheck="false" />
+        <span>{_("Region")}</span>
+        <input bind:value={() => f.region ?? "", (v) => (f.region = v)} placeholder="us-east-1" spellcheck="false" />
+        <span></span>
+        <label class="check" title={_("The bucket's name goes in the path of the address, not in front of the server's name. MinIO, Garage and most servers of your own need this; Amazon S3 and R2 don't.")}>
+          <input type="checkbox" checked={!!f.path_style} onchange={(e) => (f.path_style = e.currentTarget.checked)} />{_("Keep the bucket in the path (MinIO, Garage)")}
+        </label>
+        <span></span>
+        <p class="weak">{_("The secret key is asked for when you connect, and can be remembered. A shared login keeps it for every session that uses it.")}</p>
+      {/if}
+      <span>{_("Server folder")}</span>
+      <input bind:value={() => f.start ?? "", (v) => (f.start = v)} placeholder={f.how === "s3" ? _("a prefix in the bucket; empty is the top") : _("empty is where the server starts you")} spellcheck="false" />
+      <span>{_("This computer")}</span>
+      <PathInput bind:value={() => f.local ?? "", (v) => (f.local = v)} dirs placeholder={_("your home folder")} />
     {:else if s.kind.type === "browser"}
       {@const web = s.kind}
       <span>{_("URL")}</span><input bind:value={web.url} />

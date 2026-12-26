@@ -456,6 +456,11 @@
       .slice(0, 5),
   );
   function open(session: Session, from?: Tab): number | undefined {
+    // A Files session is saved, shown and edited; its tab comes later.
+    if (session.kind.type === "files") {
+      toast(_("Files sessions can't be opened yet."));
+      return;
+    }
     siteIcon(session);
     // A file on a server is read over that session's tab: it opens first when it isn't open.
     if (session.kind.type === "file" && session.kind.session) {

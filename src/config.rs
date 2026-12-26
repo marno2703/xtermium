@@ -630,6 +630,68 @@ pub enum Kind {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         credential: String,
     },
+    /// A two-column file manager: this computer beside a server, reached over SFTP, S3 or FTP
+    /// (files.rs). `target` is the server as an SSH session's is, for SFTP and FTP; for S3 its
+    /// `user` is the access key id. A shared login is `target.credential`; the password or secret
+    /// key is never kept here: it comes from that login, a remembered one or a prompt.
+    Files {
+        how: FilesHow,
+        #[serde(flatten)]
+        target: Endpoint,
+        /// SFTP only: a host to hop through.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        jump: Option<Endpoint>,
+        /// S3: the server's address (`https://…`); "" is AWS.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        endpoint: String,
+        /// S3: "" is us-east-1.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        region: String,
+        /// S3: "" lists the buckets the key may see.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        bucket: String,
+        /// S3: the bucket is in the path, not in the host name (MinIO, Garage).
+        #[serde(default, skip_serializing_if = "is_false")]
+        path_style: bool,
+        /// FTP only.
+        #[serde(default, skip_serializing_if = "FtpTls::is_default")]
+        tls: FtpTls,
+        /// The folder the right column opens in.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        start: String,
+        /// The folder the left column opens in, on this computer.
+        #[serde(default, skip_serializing_if = "portable_unset")]
+        local: Portable,
+    },
+}
+
+/// What a Files session reaches its server by.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FilesHow {
+    #[default]
+    Sftp,
+    S3,
+    Ftp,
+}
+
+/// How an FTP connection is encrypted.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FtpTls {
+    /// Plain FTP that upgrades to TLS on the same port (AUTH TLS).
+    #[default]
+    Explicit,
+    /// TLS from the first byte, usually port 990.
+    Implicit,
+    /// Nothing is encrypted.
+    None,
+}
+
+impl FtpTls {
+    fn is_default(&self) -> bool {
+        *self == Self::Explicit
+    }
 }
 
 fn https_port() -> u16 {
@@ -659,6 +721,32 @@ fn flag(v: &mut Vec<String>, f: &str, value: &str) {
 }
 
 impl Kind {
+    /// Where a Files session reaches, as an assistant's rule is kept for it (agent_guard): the
+    /// server's host and port for SFTP and FTP; for S3 the endpoint's host with the bucket put in
+    /// front (`bucket.s3.eu-west-1.amazonaws.com`, or `bucket@host` for a path-style endpoint),
+    /// so two buckets on one provider are two places. Nothing for any other kind.
+    pub fn files_place(&self) -> Option<(String, u16)> {
+        let Kind::Files { how, target, endpoint, region, bucket, path_style, .. } = self else {
+            return None;
+        };
+        if *how != FilesHow::S3 {
+            return Some((target.host.clone(), target.port));
+        }
+        let (host, port) = if endpoint.is_empty() {
+            let region = if region.is_empty() { "us-east-1" } else { region };
+            (format!("s3.{region}.amazonaws.com"), 443)
+        } else {
+            let url = if endpoint.contains("://") { endpoint.clone() } else { format!("https://{endpoint}") };
+            let u = url.parse::<tauri::Url>().ok()?;
+            (u.host_str()?.to_string(), u.port_or_known_default()?)
+        };
+        Some(match (bucket.is_empty(), path_style) {
+            (true, _) => (host, port),
+            (false, true) => (format!("{bucket}@{host}"), port),
+            (false, false) => (format!("{bucket}.{host}"), port),
+        })
+    }
+
     /// What an agent session runs, word by word: the program, the tool's own spelling of the mode,
     /// effort and model (left out where it has none), then the user's arguments, last so they win.
     /// Every flag holds for that run only. "custom" runs `args` as it is.
@@ -1930,6 +2018,70 @@ mod tests {
         let mut kind = Kind::Ssh(ssh);
         store.resolve(&mut kind);
         assert!(matches!(&kind, Kind::Ssh(s) if s.jump.as_ref().unwrap().host == "own"), "the session's own jump host wins");
+    }
+
+    /// A Files session goes through TOML as it was, and what is left at its default isn't written.
+    #[test]
+    fn files_sessions_round_trip() {
+        let sftp = Kind::Files {
+            how: FilesHow::Sftp,
+            target: Endpoint { host: "db1".into(), credential: "c1".into(), ..Default::default() },
+            jump: None,
+            endpoint: String::new(),
+            region: String::new(),
+            bucket: String::new(),
+            path_style: false,
+            tls: FtpTls::Explicit,
+            start: String::new(),
+            local: Portable::default(),
+        };
+        let text = toml::to_string(&Session::new("x", "", sftp.clone())).unwrap();
+        for left_out in ["endpoint", "region", "bucket", "path_style", "tls", "start", "local", "jump"] {
+            assert!(!text.contains(left_out), "{left_out} is a default: {text}");
+        }
+        assert!(text.contains("type = \"files\"") && text.contains("how = \"sftp\""), "{text}");
+        assert_eq!(text.matches("credential").count(), 1, "a shared login is named once: {text}");
+        let back: Session = toml::from_str(&text).unwrap();
+        assert!(back.kind == sftp);
+
+        let full = Kind::Files {
+            how: FilesHow::Ftp,
+            target: Endpoint { host: "ftp.example".into(), port: 990, user: "me".into(), ..Default::default() },
+            jump: None,
+            endpoint: "https://s3.example".into(),
+            region: "eu-west-1".into(),
+            bucket: "logs".into(),
+            path_style: true,
+            tls: FtpTls::Implicit,
+            start: "/srv".into(),
+            local: Portable::Each { windows: "C:/Work".into(), macos: String::new(), linux: "/work".into() },
+        };
+        let text = toml::to_string(&Session::new("y", "", full.clone())).unwrap();
+        assert!(text.contains("how = \"ftp\"") && text.contains("tls = \"implicit\""), "{text}");
+        assert!(toml::from_str::<Session>(&text).unwrap().kind == full);
+        let s3: Session = toml::from_str("name = \"z\"\n[kind]\ntype = \"files\"\nhow = \"s3\"\nhost = \"\"\nuser = \"AKIA\"\nbucket = \"b\"\n").unwrap();
+        assert!(matches!(&s3.kind, Kind::Files { how: FilesHow::S3, target, bucket, tls: FtpTls::Explicit, .. } if target.user == "AKIA" && bucket == "b" && target.port == 22));
+    }
+
+    #[test]
+    fn files_places() {
+        let s3 = |endpoint: &str, region: &str, bucket: &str, path_style| Kind::Files {
+            how: FilesHow::S3,
+            target: Endpoint::default(),
+            jump: None,
+            endpoint: endpoint.into(),
+            region: region.into(),
+            bucket: bucket.into(),
+            path_style,
+            tls: FtpTls::Explicit,
+            start: String::new(),
+            local: Portable::default(),
+        };
+        assert_eq!(s3("", "eu-west-1", "b", false).files_place(), Some(("b.s3.eu-west-1.amazonaws.com".into(), 443)));
+        assert_eq!(s3("", "", "", false).files_place(), Some(("s3.us-east-1.amazonaws.com".into(), 443)));
+        assert_eq!(s3("http://minio:9000", "", "b", true).files_place(), Some(("b@minio".into(), 9000)));
+        assert_eq!(s3("minio.lan", "", "b", false).files_place(), Some(("b.minio.lan".into(), 443)));
+        assert_eq!(Kind::Telnet { host: "h".into(), port: 23 }.files_place(), None);
     }
 
     #[test]

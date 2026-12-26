@@ -176,6 +176,46 @@ impl Store {
                     }
                     h.clone()
                 }
+                Kind::Files { how, target, jump, endpoint: server, region, bucket, path_style, tls, start, local } => {
+                    use crate::config::{FilesHow, FtpTls};
+                    // Only what the way needs is kept: a field of another way would come back as a surprise.
+                    let default_port = match (*how, *tls) {
+                        (FilesHow::Sftp, _) => 22,
+                        (FilesHow::S3, _) => 443,
+                        (FilesHow::Ftp, FtpTls::Implicit) => 990,
+                        (FilesHow::Ftp, _) => 21,
+                    };
+                    endpoint(target, default_port);
+                    match how {
+                        FilesHow::Sftp => {
+                            if let Some(j) = jump {
+                                endpoint(j, 22);
+                            }
+                        }
+                        _ => *jump = None,
+                    }
+                    if *how == FilesHow::S3 {
+                        *server = host(server);
+                        *region = host(region).to_lowercase();
+                        *bucket = host(bucket);
+                        target.key = Default::default();
+                    } else {
+                        for field in [&mut *server, &mut *region, &mut *bucket] {
+                            field.clear();
+                        }
+                        *path_style = false;
+                    }
+                    if *how != FilesHow::Ftp {
+                        *tls = FtpTls::Explicit;
+                    }
+                    *start = text(start).chars().take(1024).collect();
+                    local.clean();
+                    match how {
+                        FilesHow::S3 if !bucket.is_empty() => bucket.clone(),
+                        FilesHow::S3 => "S3".into(),
+                        _ => target.host.clone(),
+                    }
+                }
                 Kind::File { path, session } => {
                     *path = text(path).chars().take(1024).collect();
                     if !(session.len() == 32 && session.chars().all(|c| c.is_ascii_hexdigit())) {
@@ -509,6 +549,53 @@ mod tests {
         s.background_of(&id.replace('0', "f")).unwrap(); // looked at, never set
         s.sanitize();
         assert_eq!(s.workspace_backgrounds.keys().collect::<Vec<_>>(), [id]);
+    }
+
+    /// A Files session keeps what its way needs, trimmed and in range; the rest is dropped.
+    #[test]
+    fn files_sessions_are_cleaned() {
+        use crate::config::{Endpoint, FilesHow, FtpTls, Kind};
+        let files = |how, host: &str, port, tls| Kind::Files {
+            how,
+            target: Endpoint { host: host.into(), port, user: " me\n".into(), ..Default::default() },
+            jump: Some(Endpoint { host: " jump ".into(), port: 0, ..Default::default() }),
+            endpoint: " https://s3.example ".into(),
+            region: " EU-West-1 ".into(),
+            bucket: " my bucket ".into(),
+            path_style: true,
+            tls,
+            start: " /srv ".into(),
+            local: " C:/Work ".into(),
+        };
+        let mut store = Store {
+            sessions: vec![
+                Session::new("", "", files(FilesHow::Sftp, " db 1 ", 0, FtpTls::None)),
+                Session::new("", "", files(FilesHow::Ftp, "ftp.example", 0, FtpTls::Implicit)),
+                Session::new("", "", files(FilesHow::Ftp, "ftp.example", 0, FtpTls::None)),
+                Session::new("", "", files(FilesHow::S3, "", 0, FtpTls::Implicit)),
+            ],
+            ..Default::default()
+        };
+        store.sanitize();
+        let at = |i: usize| match &store.sessions[i].kind {
+            Kind::Files { how, target, jump, endpoint, region, bucket, path_style, tls, start, local } => (*how, target.clone(), jump.clone(), endpoint.clone(), region.clone(), bucket.clone(), *path_style, *tls, start.clone(), local.here().to_string()),
+            _ => panic!("kind changed"),
+        };
+        let (_, t, j, e, r, b, p, tls, start, local) = at(0);
+        assert_eq!((t.host.as_str(), t.port, t.user.as_str()), ("db1", 22, "me"));
+        assert_eq!(j.map(|j| (j.host, j.port)), Some(("jump".into(), 22)), "SFTP keeps its jump host");
+        assert_eq!((e.as_str(), r.as_str(), b.as_str(), p, tls), ("", "", "", false, FtpTls::Explicit), "S3 and FTP fields reset for SFTP");
+        assert_eq!((start.as_str(), local.as_str()), ("/srv", "C:/Work"));
+        assert_eq!(store.sessions[0].name, "db1");
+        assert_eq!((at(1).1.port, at(1).7), (990, FtpTls::Implicit), "implicit FTP is on 990");
+        assert_eq!((at(2).1.port, at(2).7, at(2).2.is_none()), (21, FtpTls::None, true), "FTP has no jump host");
+        let (_, t, _, e, r, b, p, tls, ..) = at(3);
+        assert_eq!((t.port, e.as_str(), r.as_str(), b.as_str(), p, tls), (443, "https://s3.example", "eu-west-1", "mybucket", true, FtpTls::Explicit));
+        assert_eq!(store.sessions[3].name, "mybucket");
+        // A port out of range never gets this far (u16), and one in range is kept.
+        let mut s = Store { sessions: vec![Session::new("x", "", files(FilesHow::Ftp, "h", 65535, FtpTls::Explicit))], ..Default::default() };
+        s.sanitize();
+        assert!(matches!(&s.sessions[0].kind, Kind::Files { target, .. } if target.port == 65535));
     }
 
     /// A dynamic layout keeps how it is split, through the file it's saved in; one that can't be is dropped.
