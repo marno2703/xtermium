@@ -657,6 +657,9 @@ fn typed(text: &str) -> Vec<crate::term::Typed> {
         .collect()
 }
 
+/// What a tool that works on a terminal or a desktop is told of a Files tab.
+const FILES_TAB: &str = "that's a Files tab: use files, upload, download and the file_ tools";
+
 /// What a remote desktop, website or BMC console tab shows now.
 pub(crate) async fn picture(handle: &AppHandle, id: u32) -> Result<Picture, String> {
     if crate::web::console(id) == Some(true) {
@@ -668,7 +671,9 @@ pub(crate) async fn picture(handle: &AppHandle, id: u32) -> Result<Picture, Stri
         Some(Tab::Rdp(t)) => Ok(t.screenshot()),
         Some(Tab::Vnc(t)) => Err(t.screenshot()),
         Some(Tab::Term(_)) => return Err("that's a terminal tab: use read for its text".into()),
-        None => return Err(format!("no tab {id}")),
+        Some(Tab::Files(_)) => return Err(FILES_TAB.into()),
+        // This computer's column of a Files tab is no tab for tools.
+        Some(Tab::Local(_)) | None => return Err(format!("no tab {id}")),
     };
     match shot {
         Ok(p) => p,
@@ -882,6 +887,8 @@ async fn one(handle: &AppHandle, tool: &str, args: &Value) -> Result<Value, Stri
     {
         Some(Tab::Term(t)) => f(t),
         Some(Tab::Rdp(_) | Tab::Vnc(_)) => Err("that's a remote desktop tab: use screenshot, click and key".into()),
+        Some(Tab::Files(_)) => Err(FILES_TAB.into()),
+        Some(Tab::Local(_)) => Err(format!("no tab {id}")),
         None => match crate::web::console(id) {
             Some(true) => Err("that's a BMC console tab: use screenshot, click and key".into()),
             Some(false) => Err("that's a website tab: use web_read, web_click, web_fill and web_go".into()),
@@ -894,6 +901,8 @@ async fn one(handle: &AppHandle, tool: &str, args: &Value) -> Result<Value, Stri
             Some(Tab::Rdp(t)) => evs.into_iter().for_each(|e| t.input(e)),
             Some(Tab::Vnc(t)) => evs.into_iter().for_each(|e| t.input(e)),
             Some(Tab::Term(_)) => return Err("that's a terminal tab".into()),
+            Some(Tab::Files(_)) => return Err(FILES_TAB.into()),
+            Some(Tab::Local(_)) => return Err(format!("no tab {id}")),
             // A BMC console (or a website, which says it takes none).
             None => return crate::web::console_input(handle, id, &evs),
         }
@@ -901,7 +910,9 @@ async fn one(handle: &AppHandle, tool: &str, args: &Value) -> Result<Value, Stri
     };
     let is_desktop = |id: u32| match app.tabs.lock().unwrap().get(&id) {
         Some(Tab::Rdp(_) | Tab::Vnc(_)) => Ok(true),
-        Some(Tab::Term(_)) => Ok(false),
+        // (A Files tab then says, as a terminal would be used, that it is none.)
+        Some(Tab::Term(_) | Tab::Files(_)) => Ok(false),
+        Some(Tab::Local(_)) => Err(format!("no tab {id}")),
         None if crate::web::console(id).is_some() => Ok(true),
         None => Err(format!("no tab {id}")),
     };
@@ -1125,7 +1136,7 @@ async fn one(handle: &AppHandle, tool: &str, args: &Value) -> Result<Value, Stri
                 .unwrap()
                 .iter()
                 .filter(|(_, t)| !matches!(t, Tab::Term(t) if agent(&t.session)))
-                .map(|(id, t)| {
+                .filter_map(|(id, t)| {
                     let v = match t {
                         Tab::Term(t) => {
                             let mut v = json!({
@@ -1145,8 +1156,11 @@ async fn one(handle: &AppHandle, tool: &str, args: &Value) -> Result<Value, Stri
                             v
                         }
                         Tab::Vnc(t) => json!({ "id": id, "name": t.session.name, "type": "vnc" }),
+                        Tab::Files(t) => json!({ "id": id, "name": t.session.name, "type": "files" }),
+                        // A Files tab's column of this computer: no tool reaches it.
+                        Tab::Local(_) => return None,
                     };
-                    (*id, v)
+                    Some((*id, v))
                 })
                 .collect();
             list.extend(crate::web::listed(handle));
@@ -2331,6 +2345,47 @@ mod tests {
         let re = regex::Regex::new("^err").unwrap();
         assert_eq!(only("ok 1\nerr 2\nok 3\nerr 4".into(), Some(&re)), "err 2\nerr 4");
         assert_eq!(only("ok".into(), None), "ok");
+    }
+
+    /// A Files tab's tools work on its server's column, under its session's rule. Its column of
+    /// this computer is no tab to any of them, and `tabs` doesn't list it: through the rules
+    /// (`call`) or without them (`one`), nothing is read, written, sent or deleted there.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tools_reach_the_server_side_only() {
+        let handle = crate::tests::app();
+        let port = crate::ssh::tests::echo_server(russh::Preferred::DEFAULT).await;
+        let dir = crate::config::dir().join("tools-files-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mine = dir.join("mine.txt");
+        std::fs::write(&mine, "mine").unwrap();
+        let at = dir.to_string_lossy().into_owned();
+        let (id, local) = crate::tests::open_files_tab(&handle, port, "/", &at, crate::config::AgentRule::Read);
+        let caller = Caller { who: "test".into(), hung_up: tokio::sync::watch::channel(false).1 };
+        let listed = call(&handle, &caller, "files", &json!({ "tab": id })).await.unwrap();
+        assert_eq!(listed["path"], "/", "the server's: {listed}");
+        let said = call(&handle, &caller, "file_write", &json!({ "tab": id, "remote": "/x", "text": "x" })).await.unwrap_err();
+        assert!(said.contains("read only"), "the session's rule holds: {said}");
+        let file = mine.to_string_lossy();
+        for (tool, args) in [
+            ("files", json!({ "tab": local, "path": at })),
+            ("upload", json!({ "tab": local, "local": file, "remote": "" })),
+            ("download", json!({ "tab": local, "remote": file, "local": at })),
+            ("file_read", json!({ "tab": local, "remote": file })),
+            ("file_write", json!({ "tab": local, "remote": file, "text": "gone" })),
+            ("file_manage", json!({ "tab": local, "do": "delete", "remote": at })),
+        ] {
+            assert_eq!(call(&handle, &caller, tool, &args).await.unwrap_err(), format!("no tab {local}"), "{tool}");
+            assert_eq!(one(&handle, tool, &args).await.unwrap_err(), "no such tab", "{tool}");
+        }
+        assert_eq!(std::fs::read_to_string(&mine).unwrap(), "mine");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing came or went");
+        let tabs = one(&handle, "tabs", &json!({})).await.unwrap();
+        let ids: Vec<u64> = tabs["tabs"].as_array().unwrap().iter().filter_map(|t| t["id"].as_u64()).collect();
+        assert!(ids.contains(&(id as u64)) && !ids.contains(&(local as u64)), "{tabs}");
+        crate::files_tab_close(handle.state(), handle.clone(), id);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

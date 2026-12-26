@@ -571,7 +571,9 @@ fn log_path(template: &str, session: &Session, now: chrono::DateTime<chrono::Loc
     let host = match &session.kind {
         Kind::Ssh(s) => s.target.host.clone(),
         Kind::Rdp { host, .. } | Kind::Telnet { host, .. } | Kind::Winrm { host, .. } | Kind::Vnc { host, .. } | Kind::Kvm { host, .. } => host.clone(),
-        _ => "local".into(),
+        Kind::Shell { .. } | Kind::Serial { .. } | Kind::Agent { .. } | Kind::Browser { .. } | Kind::File { .. } => "local".into(),
+        // A Files tab has no terminal, so it never writes a log.
+        Kind::Files { .. } => unreachable!("a Files tab has no log"),
     };
     // A value never adds a level, but the folder's own.
     let one = |s: &str| crate::clean::file_name(s);

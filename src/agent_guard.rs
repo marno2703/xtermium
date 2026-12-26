@@ -607,6 +607,10 @@ fn look(handle: &AppHandle, tool: &str, args: &Value) -> Result<(Vec<Target>, Ve
             Some(crate::Tab::Term(t)) => Some(t.session.clone()),
             Some(crate::Tab::Rdp(t)) => Some(t.session.clone()),
             Some(crate::Tab::Vnc(t)) => Some(t.session.clone()),
+            // A Files tab is its session, the server it reaches (`Kind::files_place`).
+            Some(crate::Tab::Files(t)) => Some(t.session.clone()),
+            // Its column of this computer is no tab for tools: the call ends with "no tab".
+            Some(crate::Tab::Local(_)) => None,
             None => None,
         };
         // A website's address is asked of its view: no lock is held meanwhile.

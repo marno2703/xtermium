@@ -61,6 +61,28 @@ enum Tab {
     Term(Box<term::Tab>),
     Rdp(Box<rdp::RdpTab>),
     Vnc(Box<vnc::VncTab>),
+    /// A Files session's tab: its server's column (`files_tab`).
+    Files(Box<FilesTab>),
+    /// This computer's column of a Files tab, under a number of its own, so the panel's commands
+    /// (`files`, a paste `from` it) work between the columns as between two tabs. Never one for
+    /// assistants' tools: `files_browser` and agent_guard don't know it.
+    Local(files::Browser),
+}
+
+/// A Files tab: the server's column, and the number of this computer's (`Tab::Local`).
+pub(crate) struct FilesTab {
+    /// As it connects: its shared login filled in (`Store::resolve`).
+    session: Session,
+    /// The server's files, opened again when they failed (`files_browser`).
+    files: Option<files::Browser>,
+    local: u32,
+}
+
+/// What `files_tab` opened: the tab, which is the server's column, and this computer's column.
+#[derive(Serialize)]
+struct FilesTabIds {
+    id: u32,
+    local: u32,
 }
 
 pub struct App {
@@ -2017,6 +2039,34 @@ fn open_rdp(app: State<App>, mut session: Session, out: Channel, width: u16, hei
     Ok(id)
 }
 
+/// A Files tab: its server's column over SFTP, opening in the session's `start`, and this
+/// computer's beside it, in its `local` folder. The login is the session's shared one, else a
+/// remembered password, else a question with Remember, and the host key is asked about, all as an
+/// SSH tab's (ssh.rs `connect`). Sync: it makes no window, and the columns open in the background.
+#[tauri::command]
+fn files_tab(app: State<App>, handle: AppHandle, mut session: Session) -> Res<FilesTabIds> {
+    app.store.lock().unwrap().resolve(&mut session.kind);
+    let Kind::Files { how, target, jump, start, local, .. } = &session.kind else { return Err("not a Files session".into()) };
+    match how {
+        config::FilesHow::Sftp => {}
+        config::FilesHow::S3 => return Err("S3 sessions come in a later version of xtermium.".into()),
+        config::FilesHow::Ftp => return Err("FTP sessions come in a later version of xtermium.".into()),
+    }
+    let (id, left) = (app.next_id.fetch_add(1, Relaxed), app.next_id.fetch_add(1, Relaxed));
+    let here = if local.is_empty() { String::new() } else { paths::expand(local.here()).to_string_lossy().into_owned() };
+    let there = files::Browser::sftp_alone(target.clone(), jump.clone(), start.clone(), app.prompter.clone(), handle.clone(), id);
+    let mut tabs = app.tabs.lock().unwrap();
+    tabs.insert(left, Tab::Local(files::Browser::local(handle, left, here)));
+    tabs.insert(id, Tab::Files(Box::new(FilesTab { session, files: Some(there), local: left })));
+    Ok(FilesTabIds { id, local: left })
+}
+
+/// Closes a Files tab, both of its columns (`close_tab` does the same).
+#[tauri::command]
+fn files_tab_close(app: State<App>, handle: AppHandle, id: u32) {
+    close_tab(app, handle, id);
+}
+
 /// Saves a terminal's scrollback and screen as text; the path, or None if cancelled.
 #[tauri::command]
 async fn save_output(handle: AppHandle, window: tauri::Window, id: u32) -> Res<Option<String>> {
@@ -2033,7 +2083,16 @@ async fn save_output(handle: AppHandle, window: tauri::Window, id: u32) -> Res<O
 
 #[tauri::command]
 fn close_tab(app: State<App>, handle: AppHandle, id: u32) {
-    let tab = app.tabs.lock().unwrap().remove(&id);
+    let (tab, column) = {
+        let mut tabs = app.tabs.lock().unwrap();
+        let tab = tabs.remove(&id);
+        // A Files tab's column of this computer goes with it.
+        let column = match &tab {
+            Some(Tab::Files(t)) => tabs.remove(&t.local),
+            _ => None,
+        };
+        (tab, column)
+    };
     // A tab shared with a Terminal Co-op ring stops being shared.
     coop::forget(id);
     // Nor does it keep the keyboard (an RDP tab's Windows keys).
@@ -2043,7 +2102,7 @@ fn close_tab(app: State<App>, handle: AppHandle, id: u32) {
         let _ = w.destroy();
     }
     // Shuts the backend down, off the UI thread: a stuck session must not freeze the window.
-    std::thread::spawn(move || drop(tab));
+    std::thread::spawn(move || drop((tab, column)));
 }
 
 /// A window with xtermium's own title bar (ui/lib/TitleBar.svelte) instead of the system's, so it
@@ -2128,6 +2187,8 @@ fn tab_attach(app: State<App>, window: tauri::Window, id: u32, out: Channel) -> 
             t.attach(out)
         }
         Some(Tab::Vnc(t)) => t.attach(out),
+        // Its columns speak through `files` events, which every window hears.
+        Some(Tab::Files(_) | Tab::Local(_)) => {}
         None => return false,
     }
     if wins::has_tabs(window.label())
@@ -2282,7 +2343,15 @@ async fn rdp_drawn(app: State<'_, App>, id: u32) -> Res<()> {
 /// tab's panel needs `smb_connect` first. Returns whether the panel has something to show.
 #[tauri::command]
 fn files_open(app: State<App>, handle: AppHandle, id: u32) -> Res<bool> {
-    let b = files_browser(&app, handle, id)?;
+    // This computer's column is the panel's alone, never a tool's: `files_browser` doesn't know it.
+    let local = match app.tabs.lock().unwrap().get(&id) {
+        Some(Tab::Local(b)) => Some(b.clone()),
+        _ => None,
+    };
+    let b = match local {
+        Some(b) => Some(b),
+        None => files_browser(&app, handle, id)?,
+    };
     if let Some(b) = &b {
         b.publish();
     }
@@ -2301,13 +2370,16 @@ fn how(app: &App, id: u32, session: &Session) -> &'static str {
     }
 }
 
-/// How a tab's file panel reaches files, for the panel.
+/// How a tab's file panel reaches files, for the panel; a Files tab's columns say "sftp" and "local".
 #[tauri::command]
 fn files_how(app: State<App>, id: u32) -> Res<&'static str> {
     match app.tabs.lock().unwrap().get(&id) {
         Some(Tab::Term(t)) => Ok(how(&app, id, &t.session)),
         Some(Tab::Rdp(t)) => Ok(how(&app, id, &t.session)),
         Some(Tab::Vnc(t)) => Ok(how(&app, id, &t.session)),
+        // (Over SFTP alone until S3 and FTP come.)
+        Some(Tab::Files(_)) => Ok("sftp"),
+        Some(Tab::Local(_)) => Ok("local"),
         None => Err("no such tab".into()),
     }
 }
@@ -2345,18 +2417,19 @@ fn sftp_connect(app: State<App>, handle: AppHandle, id: u32, user: String) -> Re
         return Err(FILES_OFF.into());
     }
     let target = config::Endpoint { host: t.host(), port: 22, user: clean::text(&user), ..Default::default() };
-    t.files = Some(files::Browser::sftp_alone(target, t.gateway.clone(), app.prompter.clone(), handle, id));
+    t.files = Some(files::Browser::sftp_alone(target, t.gateway.clone(), String::new(), app.prompter.clone(), handle, id));
     Ok(())
 }
 
 /// A tab's files, opened if they can be without asking (the panel and automation's file tools).
+/// A Files tab's are its server's: this computer's column is no tab here, so no tool reaches it.
 pub(crate) fn files_browser(app: &App, handle: AppHandle, id: u32) -> Res<Option<files::Browser>> {
     let mut tabs = app.tabs.lock().unwrap();
     let off = match tabs.get(&id) {
         Some(Tab::Term(t)) => how(app, id, &t.session) == "off",
         Some(Tab::Rdp(t)) => how(app, id, &t.session) == "off",
         Some(Tab::Vnc(t)) => how(app, id, &t.session) == "off",
-        None => false,
+        Some(Tab::Files(_) | Tab::Local(_)) | None => false,
     };
     if off {
         return Err(FILES_OFF.into());
@@ -2375,12 +2448,20 @@ pub(crate) fn files_browser(app: &App, handle: AppHandle, id: u32) -> Res<Option
             if t.files.as_ref().is_none_or(|b| b.failed())
                 && let Some((ep, jump)) = t.sftp.clone()
             {
-                t.files = Some(files::Browser::sftp_alone(ep, jump, app.prompter.clone(), handle, id));
+                t.files = Some(files::Browser::sftp_alone(ep, jump, String::new(), app.prompter.clone(), handle, id));
+            }
+            t.files.as_ref()
+        }
+        Some(Tab::Files(t)) => {
+            if t.files.as_ref().is_none_or(|b| b.failed())
+                && let Kind::Files { target, jump, start, .. } = &t.session.kind
+            {
+                t.files = Some(files::Browser::sftp_alone(target.clone(), jump.clone(), start.clone(), app.prompter.clone(), handle, id));
             }
             t.files.as_ref()
         }
         Some(Tab::Term(_)) => return Err("Files need an SSH, RDP or VNC tab.".into()),
-        None => return Err("no such tab".into()),
+        Some(Tab::Local(_)) | None => return Err("no such tab".into()),
     };
     Ok(b.cloned())
 }
@@ -2416,12 +2497,15 @@ fn smb_connect(app: State<App>, handle: AppHandle, id: u32, user: Option<String>
     Ok(())
 }
 
-/// The file panel open on a tab.
+/// The file panel open on a tab, or a Files tab's column, either one: the panel's own commands
+/// reach both. (Assistants' tools go through `files_browser`.)
 fn files_of(app: &App, id: u32) -> Option<files::Browser> {
     match app.tabs.lock().unwrap().get(&id)? {
         Tab::Term(t) => t.files.clone(),
         Tab::Rdp(t) => t.files.clone(),
         Tab::Vnc(t) => t.files.clone(),
+        Tab::Files(t) => t.files.clone(),
+        Tab::Local(b) => Some(b.clone()),
     }
 }
 
@@ -2836,6 +2920,8 @@ fn main() {
             smb_connect,
             files,
             files_clash,
+            files_tab,
+            files_tab_close,
             tunnel_start,
             tunnel_stop,
             tunnel_stats,
@@ -2906,7 +2992,7 @@ fn main() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn icon_types_from_content() {
         let t = super::icon_type;
@@ -2970,5 +3056,161 @@ mod tests {
                 "https://pve.lan:8006/pve2/images/favicon.ico"
             ]
         );
+    }
+
+    /// What the file panels last published, by tab (the `files` events the UI gets).
+    static SHOWN: std::sync::Mutex<Option<super::HashMap<u32, serde_json::Value>>> = std::sync::Mutex::new(None);
+
+    /// xtermium's backend without a window, for tests that need the running app: an `App` whose
+    /// prompter trusts a host and logs in with "pw" (ssh.rs's echo server), and a shared login
+    /// `files-test` for it. One for all tests, as a process has one app. Windows and Linux only:
+    /// macOS runs an app on the main thread alone, which the test harness keeps for itself.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn app() -> super::AppHandle {
+        use super::*;
+        static HANDLE: OnceLock<AppHandle> = OnceLock::new();
+        HANDLE
+            .get_or_init(|| {
+                crate::ssh::tests::test_home();
+                let store = Store {
+                    credentials: vec![config::Credential { id: "files-test".into(), user: "tester".into(), password: "pw".into(), ..Default::default() }],
+                    ..Default::default()
+                };
+                let app = App {
+                    store: Mutex::new(store),
+                    rest: Mutex::new(Store::default()),
+                    unread: Default::default(),
+                    notice: Default::default(),
+                    locked: Mutex::new(None),
+                    settings: Mutex::new(Settings::default()),
+                    dark: AtomicBool::new(true),
+                    tabs: Mutex::new(HashMap::new()),
+                    next_id: AtomicU32::new(1),
+                    texts: Default::default(),
+                    files_how: Default::default(),
+                    broadcast: Default::default(),
+                    open_tabs: Default::default(),
+                    tunnels: Default::default(),
+                    prompter: crate::ssh::tests::yes_prompter(),
+                    replies: Default::default(),
+                    opens: Default::default(),
+                    automation: Default::default(),
+                    automation_error: Default::default(),
+                    here: Default::default(),
+                };
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let a = tauri::Builder::default().any_thread().manage(app).build(tauri::generate_context!()).unwrap();
+                    tauri::Listener::listen(a.handle(), "files", |e| {
+                        let v: serde_json::Value = serde_json::from_str(e.payload()).unwrap();
+                        let tab = v["tab"].as_u64().unwrap() as u32;
+                        SHOWN.lock().unwrap().get_or_insert_default().insert(tab, v);
+                    });
+                    tx.send(a.handle().clone()).unwrap();
+                    // The app lives as long as the tests do.
+                    loop {
+                        std::thread::park();
+                    }
+                });
+                rx.recv().unwrap()
+            })
+            .clone()
+    }
+
+    /// What tab `tab`'s panel shows once `ok` holds of it, within 10 seconds.
+    pub(crate) async fn shown(tab: u32, ok: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+        let mut last = None;
+        for _ in 0..200 {
+            last = SHOWN.lock().unwrap().get_or_insert_default().get(&tab).cloned();
+            if last.as_ref().is_some_and(&ok) {
+                return last.unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("tab {tab} shows {last:?}");
+    }
+
+    /// Waits up to 10 seconds for `ok`.
+    pub(crate) async fn until(what: &str, ok: impl Fn() -> bool) {
+        for _ in 0..200 {
+            if ok() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("{what}");
+    }
+
+    /// The names a panel's listing shows.
+    pub(crate) fn names(shown: &serde_json::Value) -> Vec<String> {
+        shown["entries"].as_array().into_iter().flatten().filter_map(|e| e["name"].as_str().map(String::from)).collect()
+    }
+
+    /// A Files tab on the echo server at `port`, as the shared login `files-test`, its server's column
+    /// in `start` and this computer's in `local`; `rule`: the session's rule for assistants.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn open_files_tab(handle: &super::AppHandle, port: u16, start: &str, local: &str, rule: crate::config::AgentRule) -> (u32, u32) {
+        use super::*;
+        let target = config::Endpoint { host: "127.0.0.1".into(), port, credential: "files-test".into(), ..Default::default() };
+        let kind = Kind::Files {
+            how: config::FilesHow::Sftp,
+            target,
+            jump: None,
+            endpoint: String::new(),
+            region: String::new(),
+            bucket: String::new(),
+            path_style: false,
+            tls: Default::default(),
+            start: start.into(),
+            local: local.to_string().into(),
+        };
+        let session = Session { agent_rule: rule, ..Session::new("files on the echo server", "", kind) };
+        let ids = super::files_tab(handle.state(), handle.clone(), session).unwrap();
+        (ids.id, ids.local)
+    }
+
+    /// A Files tab over SFTP: each column opens in its folder, a paste between them uploads or
+    /// downloads (and between them never moves), a download goes to the folder it's told, and
+    /// closing the tab closes both. S3 and FTP aren't here yet, and say so.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_files_tab_has_two_columns() {
+        use super::*;
+        use files::{Clash, Cmd};
+        let handle = app();
+        let port = crate::ssh::tests::echo_server(russh::Preferred::DEFAULT).await;
+        let dir = config::dir().join("files-tab-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("up.txt"), "up").unwrap();
+        let at = dir.to_string_lossy().into_owned();
+        let (id, local) = open_files_tab(&handle, port, "/", &at, config::AgentRule::Default);
+        let state = || handle.state::<App>();
+        shown(id, |s| s["connected"] == true && s["cwd"] == "/").await;
+        assert_eq!(names(&shown(local, |s| s["cwd"] == at.as_str()).await), ["sub", "up.txt"]);
+        // Up: from this computer's column into the server's.
+        let up = dir.join("up.txt").to_string_lossy().into_owned();
+        files(state(), id, Cmd::Paste { from: local, paths: vec![up], to: "/".into(), cut: false, clash: Clash::Keep }).unwrap();
+        shown(id, |s| names(s) == ["up.txt"]).await;
+        // Down into the left column's folder, beside the one there; a cut copies, and the original stays.
+        files(state(), local, Cmd::Paste { from: id, paths: vec!["/up.txt".into()], to: at.clone(), cut: true, clash: Clash::Keep }).unwrap();
+        until("downloaded beside", || std::fs::read_to_string(dir.join("up (1).txt")).is_ok_and(|t| t == "up")).await;
+        let there = files_of(&state(), id).unwrap().listed("/", 10).await.unwrap();
+        assert_eq!(there["entries"][0]["name"], "up.txt", "the server keeps it: {there}");
+        // A download told where goes there, not to Downloads.
+        let sub = dir.join("sub").to_string_lossy().into_owned();
+        files(state(), id, Cmd::Download { paths: vec!["/up.txt".into()], to: Some(sub) }).unwrap();
+        until("downloaded into sub", || std::fs::read_to_string(dir.join("sub").join("up.txt")).is_ok_and(|t| t == "up")).await;
+        // Closed, both columns are gone.
+        files_tab_close(state(), handle.clone(), id);
+        assert!(files_of(&state(), id).is_none() && files_of(&state(), local).is_none());
+        assert!(!state().tabs.lock().unwrap().contains_key(&local));
+        // Not yet: S3 and FTP.
+        for how in [config::FilesHow::S3, config::FilesHow::Ftp] {
+            let kind = Kind::Files { how, target: Default::default(), jump: None, endpoint: String::new(), region: String::new(), bucket: String::new(), path_style: false, tls: Default::default(), start: String::new(), local: Default::default() };
+            let said = super::files_tab(state(), handle.clone(), Session::new("later", "", kind)).err().unwrap();
+            assert!(said.contains("later version"), "{said}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

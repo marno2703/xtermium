@@ -1445,6 +1445,18 @@ impl Store {
                 }
                 None
             }
+            // The login fills in the server's user (S3: the access key id), key and password; for
+            // SFTP, an SSH connection, its gateway is the jump host as an SSH session's is.
+            Kind::Files { how, target, jump, .. } => {
+                if *how == FilesHow::Sftp && jump.is_none() {
+                    *jump = self.credential(&target.credential).and_then(|c| c.gateway.as_ref()).map(Gateway::endpoint);
+                }
+                self.resolve_endpoint(target);
+                if let Some(j) = jump {
+                    self.resolve_endpoint(j);
+                }
+                None
+            }
             Kind::Rdp { user, credential, .. } => {
                 let c = self.credential(credential)?;
                 *user = c.user.clone();

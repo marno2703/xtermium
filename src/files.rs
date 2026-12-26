@@ -155,7 +155,8 @@ pub enum Cmd {
     Mkdir { name: String },
     Rename { from: String, to: String },
     Delete { paths: Vec<String> },
-    Download { paths: Vec<String> },
+    /// `to`: a folder on this computer (a Files tab's left column); none is Downloads.
+    Download { paths: Vec<String>, #[serde(default)] to: Option<String> },
     Upload { paths: Vec<String>, to: String, #[serde(default)] clash: Clash },
     /// Copies, or with `cut` moves, `paths` on tab `from` into the folder `to` on this one.
     /// Between two tabs it always copies.
@@ -371,6 +372,8 @@ impl Fs {
         match self {
             // A drive alone (`C:`) would be the folder Windows was last in on it.
             Fs::Local if dir.is_empty() && cfg!(windows) => format!("{name}\\"),
+            // Elsewhere the top is `/`: a path relative to the folder xtermium runs in is no place.
+            Fs::Local if dir.is_empty() => format!("/{name}"),
             Fs::Local => Path::new(dir).join(name).to_string_lossy().into_owned(),
             _ => join(dir, name),
         }
@@ -401,12 +404,13 @@ impl Fs {
         matches!(self, Fs::Smb(_)) || (cfg!(windows) && matches!(self, Fs::Local))
     }
 
-    /// Where `name`, from a listing on another `Fs`, goes in `dir` here.
+    /// Where `name`, from a listing on another `Fs`, goes in `dir` here: it may be taken, which
+    /// `place_top` and `copy_tree` look at, as on a server.
     pub fn place(&self, dir: &str, name: &str) -> Result<String, String> {
         match self {
             Fs::Local if dir.is_empty() => Err("open a folder first".into()),
-            // Never outside `dir`, and never over another file: two names may become one here.
-            Fs::Local => Ok(unique(Path::new(dir).join(local_name(name))).to_string_lossy().into_owned()),
+            // Never outside `dir`. (Two names that become one here are refused by `copy_tree`.)
+            Fs::Local => Ok(Path::new(dir).join(local_name(name)).to_string_lossy().into_owned()),
             // (A colon would name a stream of another file there, not a file.)
             Fs::Smb(_) if name.contains(['\\', ':']) => Err("a Windows share can't hold a name with a \\ or a : in it".into()),
             _ => Ok(join(dir, name)),
@@ -1170,11 +1174,16 @@ async fn copy_tree(from: &Arc<Fs>, to: &Arc<Fs>, path: &str, target: &str, repla
         }
         let put = async {
             let dst = dst?;
-            // A Windows share takes "A" and "a" for one name: the second would overwrite the first.
-            if !taken.insert(if matches!(**to, Fs::Smb(_)) { dst.to_lowercase() } else { dst.clone() }) {
+            // A Windows share or drive takes "A" and "a" for one name: the second would overwrite the
+            // first. So would two names this computer cleans into one (`local_name`).
+            if !taken.insert(if to.any_case() { dst.to_lowercase() } else { dst.clone() }) {
                 return Err("another file has that name there".to_string());
             }
             let old = if look { to.stat(&dst, true).await? } else { None };
+            // A link there to a folder elsewhere isn't gone into: a merge would write outside.
+            if old.as_ref().is_some_and(|o| o.dir) && to.stat(&dst, false).await?.is_some_and(|e| e.link) {
+                return Err(format!("{dst} is a link to a folder there"));
+            }
             match &old {
                 Some(o) if o.dir != n.e.dir => Err(format!("{dst} is a {} there", if o.dir { "folder" } else { "file" })),
                 Some(_) if n.e.dir => Ok((dst, true, n.e.size)),
@@ -1416,7 +1425,8 @@ async fn place_top(fs: &Arc<Fs>, to: &str, name: &str, clash: Clash) -> Result<(
     }
     let mut i = 1;
     loop {
-        let target = fs.join(to, &numbered(name, i, old.dir));
+        // (`place`, not `join`: on this computer the name is cleaned first.)
+        let target = fs.place(to, &numbered(name, i, old.dir))?;
         if fs.stat(&target, false).await?.is_none() {
             return Ok((target, false));
         }
@@ -1438,8 +1448,6 @@ impl Browser {
     }
 
     /// This computer's files, from the folder `start` ("": the home folder).
-    // Opened by the Files tab, which comes next.
-    #[allow(dead_code)]
     pub fn local(app: AppHandle, tab: u32, start: String) -> Self {
         Self::open(async { Ok(this_computer()) }, app, tab, start)
     }
@@ -1477,14 +1485,15 @@ impl Browser {
         Self::new(fs, app, tab)
     }
 
-    /// SFTP on an SSH connection of its own: a VNC tab's, to the desktop's host (`target`, as its
-    /// shared login's user), through `jump` (the login's gateway).
-    pub fn sftp_alone(target: Endpoint, jump: Option<Endpoint>, prompt: Prompter, app: AppHandle, tab: u32) -> Self {
+    /// SFTP on an SSH connection of its own, through `jump`, from the folder `start` ("": the home
+    /// folder): a VNC tab's, to the desktop's host (`target`, as its shared login's user, through
+    /// the login's gateway), and a Files tab's server column.
+    pub fn sftp_alone(target: Endpoint, jump: Option<Endpoint>, start: String, prompt: Prompter, app: AppHandle, tab: u32) -> Self {
         let fs = async move {
             let (s, shell) = crate::ssh::sftp_alone(&target, jump.as_ref(), &prompt).await.map_err(|e| format!("SFTP: {e:#}"))?;
-            Ok(Fs::Sftp(Arc::new(s), shell))
+            Ok(Arc::new(Fs::Sftp(Arc::new(s), shell)))
         };
-        Self::new(fs, app, tab)
+        Self::open(fs, app, tab, start)
     }
 
     /// It couldn't open: opening again may work (the server is up now, the login was mistyped).
@@ -1718,7 +1727,7 @@ impl Browser {
                 tauri::async_runtime::spawn(async move {
                     let why = match fs.stat(&path, true).await {
                         Ok(Some(e)) if e.dir => return b.cmd(Cmd::Cd { path }, None),
-                        Ok(Some(_)) => return b.cmd(Cmd::Download { paths: vec![path] }, None),
+                        Ok(Some(_)) => return b.cmd(Cmd::Download { paths: vec![path], to: None }, None),
                         Ok(None) => "the link leads nowhere".into(),
                         Err(e) => e,
                     };
@@ -1741,7 +1750,7 @@ impl Browser {
                 None,
             ),
             Cmd::Delete { paths } => self.jobs(Job::Delete, paths),
-            Cmd::Download { paths } => self.jobs(Job::Download, paths),
+            Cmd::Download { paths, to } => self.jobs(Job::Download { to }, paths),
             Cmd::Upload { paths, to, clash } => self.jobs(Job::Upload { to, clash }, paths),
             Cmd::Paste { paths, to, cut, clash, .. } => {
                 let fs = from.as_ref().unwrap_or(self).state.lock().unwrap().fs.clone();
@@ -1844,7 +1853,7 @@ impl Browser {
             (fs, st.queue.clone())
         };
         let what = match &job {
-            Job::Download => What::Download,
+            Job::Download { .. } => What::Download,
             Job::Upload { .. } => What::Upload,
             Job::Delete => What::Delete,
             Job::Paste { cut: true, .. } => What::Move,
@@ -1887,7 +1896,8 @@ impl Browser {
 
 /// What `Browser::jobs` does with each path.
 enum Job {
-    Download,
+    /// `to`: the folder on this computer it goes to; None: Downloads.
+    Download { to: Option<String> },
     Upload { to: String, clash: Clash },
     Delete,
     /// `fs`: where the paths are, the panel's own or another's.
@@ -1898,12 +1908,16 @@ impl Job {
     /// With one path, on the panel's `fs`: what its row says once it's done.
     async fn run(&self, fs: &Arc<Fs>, path: &str, m: &Meter<'_>) -> Result<String, String> {
         match self {
-            Job::Download => {
-                let dir = directories::UserDirs::new()
-                    .and_then(|d| d.download_dir().map(|p| p.to_path_buf()).or(Some(d.home_dir().to_path_buf())))
-                    .unwrap_or_else(|| PathBuf::from("."));
+            Job::Download { to } => {
+                let dir = match to {
+                    Some(dir) => PathBuf::from(dir),
+                    None => directories::UserDirs::new()
+                        .and_then(|d| d.download_dir().map(|p| p.to_path_buf()).or(Some(d.home_dir().to_path_buf())))
+                        .unwrap_or_else(|| PathBuf::from(".")),
+                };
                 let here = this_computer();
-                let at = here.place(&dir.to_string_lossy(), &fs.name(path))?;
+                // A download never goes over a file that's there: it lands beside it.
+                let at = unique(here.place(&dir.to_string_lossy(), &fs.name(path))?.into()).to_string_lossy().into_owned();
                 let r = copy_tree(fs, &here, path, &at, false, m).await?;
                 r.verdict(format!("saved to {at}"))
             }
@@ -2115,7 +2129,7 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("src/sub/deep/c")).unwrap(), b"ccc");
         assert!(!dir.join("src/out").exists() && !dir.join("src/loop").exists());
         // Again: beside the first, not over it.
-        assert!(here.place(&at, "src").unwrap().ends_with("src (1)"));
+        assert!(place_top(&here, &at, "src", Clash::Keep).await.unwrap().0.ends_with("src (1)"));
         // And back up, under a free name and then into a folder that's there.
         let (target, replace) = place_top(&fs, "/to", "src", Clash::Keep).await.unwrap();
         assert_eq!((target.as_str(), replace), ("/to/src (1)", false));
@@ -2561,8 +2575,7 @@ mod tests {
         let tick = || stop.store(true, Relaxed);
         let quiet = Meter::new(&done, &total, &|| {});
         let stops = Meter::new(&done, &total, &tick).until(&stop, &over);
-        // (Not through `paste`: `Fs::place` gives a name that is free here, so a merge is asked of
-        // `move_tree` directly.)
+        // (Straight to `move_tree`, the merge itself.)
         let to = dir.join("to/src").to_string_lossy().into_owned();
         let from = |name: &str| dir.join(name).join("src").to_string_lossy().into_owned();
 
@@ -2622,6 +2635,60 @@ mod tests {
         assert_eq!(held(&fs, "/to/again").await, pairs(&COPIED));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no .part file stays");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A Replace into this computer does what it does on a server: a file there is written over (by
+    /// a `.part` file renamed onto it at the end), a folder there takes the other's contents in, and
+    /// what else it held stays. Keep still puts the new one beside.
+    #[tokio::test]
+    async fn a_replace_into_this_computer_replaces() {
+        let (fs, here) = (tree().await, this_computer());
+        let (done, total) = Default::default();
+        let m = Meter::new(&done, &total, &|| {});
+        let dir = scratch("replace-here-test");
+        let at = dir.to_string_lossy().into_owned();
+        std::fs::create_dir_all(dir.join("src/sub")).unwrap();
+        for (f, text) in [("src/a.txt", "old"), ("src/sub/b", "old"), ("src/mine", "m")] {
+            std::fs::write(dir.join(f), text).unwrap();
+        }
+        let src = here.join(&at, "src");
+        let said = paste(&fs, &here, "/src", &at, false, Clash::Replace, &m).await.unwrap();
+        assert!(said.starts_with(&format!("copied to {src}")), "{said}");
+        for (f, text) in [("src/a.txt", "a"), ("src/sub/b", "bb"), ("src/sub/deep/c", "ccc"), ("src/file", "keep"), ("src/mine", "m")] {
+            assert_eq!(std::fs::read_to_string(dir.join(f)).unwrap(), text, "{f}");
+        }
+        let names = |p: PathBuf| std::fs::read_dir(p).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
+        assert_eq!(names(dir.clone()), ["src"], "nothing beside it");
+        let mut inside = names(dir.join("src"));
+        inside.sort();
+        assert_eq!(inside, ["a.txt", "file", "mine", "sub"], "no .part file stays");
+        // One file alone, and Keep.
+        std::fs::write(dir.join("src/a.txt"), "old").unwrap();
+        paste(&fs, &here, "/src/a.txt", &src, false, Clash::Replace, &m).await.unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("src/a.txt")).unwrap(), "a");
+        assert!(paste(&fs, &here, "/src", &at, false, Clash::Keep, &m).await.unwrap().starts_with(&format!("copied to {src} (1)")));
+        // A link there to a folder elsewhere isn't merged into: nothing goes out of the folder.
+        std::fs::create_dir_all(dir.join("linked/src")).unwrap();
+        std::fs::create_dir_all(dir.join("outside")).unwrap();
+        link_folder(&dir.join("outside"), &dir.join("linked").join("src").join("sub"));
+        let said = paste(&fs, &here, "/src", &dir.join("linked").to_string_lossy(), false, Clash::Replace, &m).await.unwrap_err();
+        assert!(said.contains("is a link to a folder there"), "{said}");
+        assert_eq!(std::fs::read_dir(dir.join("outside")).unwrap().count(), 0);
+        assert_eq!(std::fs::read_to_string(dir.join("linked/src/a.txt")).unwrap(), "a", "the rest arrives");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What a server and this computer can do, and the top of this computer's folders.
+    #[tokio::test]
+    async fn what_each_place_can_do() {
+        let (sftp, here) = (tree().await, this_computer());
+        assert!(sftp.can(Can::Modes) && sftp.can(Can::Rename) && sftp.can(Can::Links));
+        assert_eq!(here.can(Can::Modes), cfg!(unix), "Windows keeps access lists, not modes");
+        assert!(here.can(Can::Links) && here.can(Can::Rename) && here.can(Can::EmptyFolders));
+        // Above every folder: the drives on Windows, `/` elsewhere; never a path of the folder the app runs in.
+        assert_eq!(here.join("", "C:"), if cfg!(windows) { r"C:\" } else { "/C:" });
+        assert!(Path::new(&here.join("", "x")).is_absolute() || cfg!(windows));
+        assert!(here.place("", "x").is_err());
     }
 
     /// A link (a junction on Windows) to a folder elsewhere at `at`.
