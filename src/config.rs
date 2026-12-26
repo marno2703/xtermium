@@ -1717,6 +1717,12 @@ pub struct Known {
     /// `host:port` → SHA-256 of a BMC's (self-signed) HTTPS certificate (kvm.rs)
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub https: BTreeMap<String, String>,
+    /// `host:port` → SHA-256 of the certificate of an FTP server the system's roots don't vouch for (ftp.rs)
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ftp: BTreeMap<String, String>,
+    /// `host:port` of FTP servers the person agreed to send a password to unencrypted (ftp.rs `agree`)
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub ftp_plain: std::collections::BTreeSet<String>,
     /// Certificate authorities the person added for SSH servers: `algorithm base64` → the hosts
     /// each may vouch for, `*.example.com,!old.example.com` (certs.rs)
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -2062,6 +2068,40 @@ mod tests {
         assert!(toml::from_str::<Session>(&text).unwrap().kind == full);
         let s3: Session = toml::from_str("name = \"z\"\n[kind]\ntype = \"files\"\nhow = \"s3\"\nhost = \"\"\nuser = \"AKIA\"\nbucket = \"b\"\n").unwrap();
         assert!(matches!(&s3.kind, Kind::Files { how: FilesHow::S3, target, bucket, tls: FtpTls::Explicit, .. } if target.user == "AKIA" && bucket == "b" && target.port == 22));
+    }
+
+    #[test]
+    fn known_keeps_ftp_trust_and_old_stores_still_load() {
+        // A store from before FTP has no such fields, and writes none back while it has nothing in them.
+        let old: Known = toml::from_str("[ssh]\n\"h:22\" = \"ssh-ed25519 AAAA\"\n[rdp]\n").unwrap();
+        assert!(old.ftp.is_empty() && old.ftp_plain.is_empty());
+        let text = toml::to_string(&old).unwrap();
+        assert!(!text.contains("ftp"), "{text}");
+        let mut k = Known::default();
+        k.ftp.insert("h:21".into(), "ab".repeat(32));
+        k.ftp_plain.insert("h:21".into());
+        let back: Known = toml::from_str(&toml::to_string(&k).unwrap()).unwrap();
+        assert!(back.ftp == k.ftp && back.ftp_plain == k.ftp_plain);
+    }
+
+    #[test]
+    fn an_ftp_place_is_its_host_and_port_whatever_the_encryption() {
+        let ftp = |host: &str, port, tls| Kind::Files {
+            how: FilesHow::Ftp,
+            target: Endpoint { host: host.into(), port, ..Default::default() },
+            jump: None,
+            endpoint: String::new(),
+            region: String::new(),
+            bucket: String::new(),
+            path_style: false,
+            tls,
+            start: String::new(),
+            local: Portable::default(),
+        };
+        for tls in [FtpTls::Explicit, FtpTls::Implicit, FtpTls::None] {
+            assert_eq!(ftp("ftp.example", 21, tls).files_place(), Some(("ftp.example".to_string(), 21)));
+        }
+        assert_eq!(ftp("ftp.example", 990, FtpTls::Implicit).files_place(), Some(("ftp.example".to_string(), 990)));
     }
 
     #[test]

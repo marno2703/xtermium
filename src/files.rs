@@ -11,7 +11,8 @@
 //! they were asked for, whole folders included. `copy_tree` is behind every copy, between any two
 //! `Fs`: a download is a copy to `Fs::Local`, an upload one from it.
 
-use crate::config::Endpoint;
+use crate::config::{Endpoint, FtpTls};
+use crate::ftp::{self, Ftp};
 use crate::prompt::Prompter;
 use crate::s3::{self, S3};
 use crate::ssh::Ctl;
@@ -58,6 +59,14 @@ impl Entry {
     fn s3(i: s3::Item) -> Self {
         let date = if i.secs > 0 { date(i.secs as u32) } else { String::new() };
         Self { name: i.name, dir: i.dir, size: i.size, date, secs: i.secs, ..Default::default() }
+    }
+
+    fn ftp(i: ftp::Item) -> Self {
+        // What `LIST` says of the time is the server's own, with no zone: shown as written, never worked into seconds.
+        let date = if i.secs > 0 { date(i.secs as u32) } else { i.date };
+        // A pipe, a socket or a device: neither a file nor a folder.
+        let mode = if i.special { 0o010000 } else { 0 };
+        Self { name: i.name, dir: i.dir, size: i.size, date, link: i.link, secs: i.secs, mode, id: None }
     }
 
     fn dated(link: bool, name: String, dir: bool, size: u64, modified: Option<SystemTime>) -> Self {
@@ -227,6 +236,8 @@ pub enum Fs {
     Smb(Box<Smb>),
     /// A bucket (or every bucket of a key) on S3 or what speaks it.
     S3(Box<S3>),
+    /// An FTP server, in passive mode, over TLS or told that it has none.
+    Ftp(Box<Ftp>),
     /// This computer. There is one, shared by every panel (`this_computer`).
     Local,
 }
@@ -369,6 +380,7 @@ impl Fs {
         match self {
             Fs::Sftp(s, _) => s.canonicalize(".").await.unwrap_or_else(|_| "/".into()),
             Fs::Smb(_) | Fs::S3(_) => "/".into(),
+            Fs::Ftp(f) => Some(f.home()).filter(|p| p.starts_with('/')).unwrap_or_else(|| "/".into()),
             Fs::Local => directories::UserDirs::new()
                 .map_or_else(|| if cfg!(windows) { "" } else { "/" }.into(), |d| d.home_dir().to_string_lossy().into_owned()),
         }
@@ -386,7 +398,8 @@ impl Fs {
             // A share keeps none; Windows keeps access lists instead.
             Can::Modes => matches!(self, Fs::Sftp(..)) || (cfg!(unix) && matches!(self, Fs::Local)),
             // A bucket has none, and a move there is a copy and then a delete.
-            Can::Links | Can::Rename => !matches!(self, Fs::S3(_)),
+            Can::Links => !matches!(self, Fs::S3(_) | Fs::Ftp(_)),
+            Can::Rename => !matches!(self, Fs::S3(_)),
             Can::EmptyFolders => true,
         }
     }
@@ -452,6 +465,10 @@ impl Fs {
                 }
                 Ok(join(dir, name))
             }
+            // A name with a line break or a NUL can't be sent as a command; a `\` may be a folder's separator there.
+            Fs::Ftp(_) if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\']) || name.chars().any(char::is_control) => {
+                Err("an FTP server can't be given a name like that".into())
+            }
             _ => Ok(join(dir, name)),
         }
     }
@@ -495,6 +512,7 @@ impl Fs {
                     .map(|e| Entry::dated(e.is_link(), e.name, e.is_directory, e.size, e.modified.to_system_time()))
                     .collect(),
             },
+            Fs::Ftp(f) => f.list(path).await?.0.into_iter().map(Entry::ftp).collect(),
             Fs::S3(s3) => {
                 let (bucket, key) = s3.split(path);
                 let items = if bucket.is_empty() { s3.buckets().await? } else { s3.list_all(&bucket, &folder(&key), MOST).await?.0 };
@@ -527,6 +545,12 @@ impl Fs {
     /// The third is how many names it can't show (S3: an empty part, `.` or `..`, bytes that aren't
     /// text, a file with the name of a folder beside it).
     async fn page(&self, path: &str, after: Option<String>) -> Result<(Vec<Entry>, Option<String>, usize), String> {
+        if let Fs::Ftp(f) = self {
+            let (items, hidden) = f.list(path).await?;
+            let mut entries: Vec<Entry> = items.into_iter().map(Entry::ftp).collect();
+            entries.sort_by_cached_key(|e| (!e.dir, counted(&e.name)));
+            return Ok((entries, None, hidden));
+        }
         let Fs::S3(s3) = self else { return Ok((self.list(path).await?, None, 0)) };
         let (bucket, key) = s3.split(path);
         if bucket.is_empty() {
@@ -563,6 +587,7 @@ impl Fs {
                 // A folder with nothing in it is an object of that name, an empty one.
                 s3.put(&bucket, &format!("{key}/"), &b""[..], &|_| Ok(())).await.map(drop)
             }
+            Fs::Ftp(f) => f.mkdir(path).await,
             Fs::Local => tokio::fs::create_dir(path).await.map_err(|e| e.to_string()),
         }
     }
@@ -575,6 +600,7 @@ impl Fs {
                 smb.on(share, async |c, t| c.rename(t, a, b).await).await
             }
             Fs::S3(_) => Err("S3 can't rename in place: a move copies, and then deletes".into()),
+            Fs::Ftp(f) => f.rename(from, to).await,
             Fs::Local => tokio::fs::rename(from, to).await.map_err(|e| e.to_string()),
         }
     }
@@ -602,6 +628,9 @@ impl Fs {
                 }
                 s3.delete(&bucket, &if dir { format!("{key}/") } else { key }).await
             }
+            // A link goes itself, never what it leads to; a folder only if nothing is in it.
+            Fs::Ftp(f) if dir && !link => f.rmdir(path).await,
+            Fs::Ftp(f) => f.remove(path).await,
             Fs::Local => to_bin(path).await,
         }
     }
@@ -650,6 +679,8 @@ impl Fs {
                 Ok(Some(e))
             }
             Fs::S3(s3) => self.s3_stat(s3, path, name, false).await,
+            // A link is a link here too (`follow` finds out nothing more): an FTP server can't say where it leads.
+            Fs::Ftp(f) => Ok(f.stat(path, !follow).await?.map(|i| Entry { name, ..Entry::ftp(i) })),
             Fs::Local => {
                 let path = path.to_string();
                 tokio::task::spawn_blocking(move || local_entry(Path::new(&path), follow)).await.map_err(|e| e.to_string())
@@ -709,7 +740,8 @@ impl Fs {
     /// folder (`.`) and of the one it's in (`..`): see `walk`.
     async fn children(&self, path: &str, follow: bool) -> Result<(Vec<Entry>, Ids), String> {
         let Fs::Smb(smb) = self else {
-            let mut all = self.list(path).await?;
+            // A folder with names that can't be read isn't walked: half of it would be done.
+            let mut all = if let Fs::Ftp(f) = self { f.walk(path).await?.into_iter().map(Entry::ftp).collect() } else { self.list(path).await? };
             for e in all.iter_mut().filter(|e| follow && e.link) {
                 if let Ok(Some(to)) = self.stat(&self.join(path, &e.name), true).await
                     && !to.dir
@@ -738,7 +770,7 @@ impl Fs {
             Fs::Sftp(s, _) => s.canonicalize(path).await.unwrap_or_else(|_| path.into()),
             // Windows names are the same in any case.
             Fs::Smb(_) => format!("/{}", path.trim_matches('/').to_lowercase()),
-            Fs::S3(_) => format!("/{}", path.trim_matches('/')),
+            Fs::S3(_) | Fs::Ftp(_) => format!("/{}", path.trim_matches('/')),
             // `dunce`: Windows' `\\?\` only where a path needs it, so it compares with the others.
             Fs::Local => {
                 let real = dunce::canonicalize(path).map_or_else(|_| path.into(), |p| p.to_string_lossy().into_owned());
@@ -759,6 +791,8 @@ impl Fs {
             Fs::Smb(_) => self.rename_smb(from, to, RenameOptions::new()).await,
             // A bucket renames nothing: the caller copies and deletes.
             Fs::S3(_) => Ok(false),
+            // The caller looked first: nothing is there under the new name.
+            Fs::Ftp(f) => f.rename(from, to).await.map(|()| true),
             // (Tests have no second drive: the one they ask for is told to be across one.)
             #[cfg(test)]
             Fs::Local if tests::crosses_drives(from) => Ok(false),
@@ -807,6 +841,21 @@ impl Fs {
             }
             Fs::Smb(_) => self.rename_smb(from, to, RenameOptions::new().replace_if_exists(true)).await,
             Fs::S3(_) => Ok(false),
+            // Servers differ on a rename onto a name that is there: the old one is put aside, and gone only once the new one is in.
+            Fs::Ftp(f) => {
+                let aside = format!("{to}.xtermium-old");
+                if f.stat(&aside, false).await?.is_some() {
+                    return Err(format!("{aside} is there already: delete it first"));
+                }
+                f.rename(to, &aside).await?;
+                match f.rename(from, to).await {
+                    Ok(()) => f.remove(&aside).await.map(|()| true),
+                    Err(e) => {
+                        let _ = f.rename(&aside, to).await;
+                        Err(e)
+                    }
+                }
+            }
             // A rename here takes the place of a file that is there, on every system.
             Fs::Local => self.rename_across(from, to).await,
         }
@@ -873,6 +922,11 @@ impl Fs {
                 dst.shutdown().await.map_err(|e| e.to_string())?;
                 Ok(at)
             }
+            Fs::Ftp(f) => f.get(remote, dst, &|n| {
+                m.add(n);
+                m.go()
+            })
+            .await,
             Fs::S3(s3) => {
                 let (bucket, key) = s3.split(remote);
                 let mut body = s3.get(&bucket, &key).await?;
@@ -916,6 +970,13 @@ impl Fs {
                     m.go()?;
                 }
                 w.finish().await.map_err(|e| e.to_string())
+            }
+            Fs::Ftp(f) => {
+                f.put(remote, src, &|n| {
+                    m.add(n);
+                    m.go()
+                })
+                .await
             }
             Fs::S3(s3) => {
                 let (bucket, key) = s3.split(remote);
@@ -1038,7 +1099,7 @@ impl Fs {
         let quiet = Meter::new(&done, &total, &|| {});
         let old = match self {
             Fs::Sftp(..) => self.held(remote).await.filter(|b| !b.is_empty()),
-            Fs::Smb(_) | Fs::Local | Fs::S3(_) => None,
+            Fs::Smb(_) | Fs::Local | Fs::S3(_) | Fs::Ftp(_) => None,
         };
         let kept = match &old {
             Some(old) => self.keep(remote, old).await,
@@ -1403,7 +1464,7 @@ async fn copy_tree(from: &Arc<Fs>, to: &Arc<Fs>, path: &str, target: &str, repla
 async fn same_file(from: &Arc<Fs>, to: &Arc<Fs>, path: &str, e: &Entry, dst: &str, there: &Entry) -> bool {
     match (&**from, &**to) {
         (a, _) if Arc::ptr_eq(from, to) => match a {
-            Fs::Sftp(..) | Fs::Local | Fs::S3(_) => a.real(path).await == a.real(dst).await,
+            Fs::Sftp(..) | Fs::Local | Fs::S3(_) | Fs::Ftp(_) => a.real(path).await == a.real(dst).await,
             Fs::Smb(smb) => {
                 let id = async |path: &str| {
                     let (share, p) = in_share(path).ok()?;
@@ -1414,7 +1475,8 @@ async fn same_file(from: &Arc<Fs>, to: &Arc<Fs>, path: &str, e: &Entry, dst: &st
             }
         },
         (_, Fs::Local) => false,
-        _ => (there.size, there.secs) == (e.size, e.secs),
+        // (A time that isn't known, as an FTP listing's often isn't, tells nothing.)
+        _ => there.secs != 0 && (there.size, there.secs) == (e.size, e.secs),
     }
 }
 
@@ -1594,6 +1656,7 @@ fn not_a_share(fs: &Fs, path: &str) -> Result<(), String> {
         Fs::Smb(_) if in_share(path)?.1.is_empty() => Err("that is a whole share".into()),
         // Nor a bucket, nor the list of them.
         Fs::S3(s3) if s3.split(path).1.is_empty() => Err("that is a whole bucket".into()),
+        Fs::Ftp(_) if path.trim_matches('/').is_empty() => Err("that is the top of the server".into()),
         _ => Ok(()),
     }
 }
@@ -1762,6 +1825,60 @@ impl Browser {
         Self::open(fs, app, tab, start)
     }
 
+    /// An FTP server (`start`: a folder on it, "": where it begins). Whether to send a password
+    /// unencrypted is asked first, before the password; then the user (when the session has none)
+    /// and the password are the shared login's, a remembered one, or asked (and kept, if the
+    /// person says so); one the server refuses is forgotten and asked again.
+    pub fn ftp(target: Endpoint, tls: FtpTls, start: String, prompt: Prompter, app: AppHandle, tab: u32) -> Self {
+        let fs = async move {
+            let place = format!("{}:{}", target.host.trim().to_lowercase(), target.port);
+            // Said, and asked, before anything is: a session that can't open says so here.
+            Ftp::new(&target.host, target.port, tls, "u", String::new())?.agree(&prompt).await?;
+            // No user is not anonymous: the person says so, as the account, with any password.
+            let user = match target.user.trim() {
+                "" => prompt.ask("FTP user", format!("User name at {place}:"), false).await.map(|(u, _)| u.trim().to_string()).filter(|u| !u.is_empty()).ok_or("cancelled")?,
+                u => u.to_string(),
+            };
+            let id = format!("ftp:{user}@{place}");
+            let mut shared = target.password.clone();
+            let mut stored = if shared.is_some() { None } else { crate::config::login(&id) };
+            let mut note = String::new();
+            let mut last = String::new();
+            for _ in 0..3 {
+                let (secret, remember, kept) = match (shared.take(), stored.take()) {
+                    (Some(p), _) => (p, false, false),
+                    (None, Some(p)) => (p, false, true),
+                    (None, None) => match prompt.ask("Password", format!("{note}Password for {user} at {place}:"), true).await {
+                        Some((p, r)) => (p, r, false),
+                        None => return Err("cancelled".to_string()),
+                    },
+                };
+                let ftp = Ftp::new(&target.host, target.port, tls, &user, secret.clone())?;
+                match ftp.start(&prompt).await {
+                    Ok(()) => {
+                        if remember {
+                            let _ = crate::config::remember(&id, &secret);
+                        }
+                        return Ok(Arc::new(Fs::Ftp(Box::new(ftp))));
+                    }
+                    // A shared login's password isn't ours to ask for again.
+                    Err(e) if ftp.refused() && !target.credential.is_empty() => return Err(e),
+                    Err(e) if ftp.refused() => {
+                        if kept {
+                            crate::config::forget(&id);
+                        }
+                        note = format!("{e}.\n");
+                        last = e;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(last)
+        };
+        let start = if start.trim().is_empty() { String::new() } else { format!("/{}", start.trim().trim_matches('/')) };
+        Self::open(fs, app, tab, start)
+    }
+
     /// It couldn't open: opening again may work (the server is up now, the login was mistyped).
     pub fn failed(&self) -> bool {
         let st = self.state.lock().unwrap();
@@ -1876,11 +1993,16 @@ impl Browser {
         {
             return Err("the same file is there already".into());
         }
+        let fresh = fs.stat(&remote, true).await?.is_none();
         let (t, done, total) = self.transfer(What::Upload, name, size);
         t.lock().unwrap().started = true;
         let tick = || self.publish_progress();
         let m = Meter::new(&done, &total, &tick);
         let r = fs.over(&remote, &from, &local.to_string_lossy(), 0, &m, false).await.map(drop);
+        // Half a file that wasn't there before is nothing to keep (FTP takes a cut-short upload for a whole one).
+        if r.is_err() && fresh && matches!(*fs, Fs::Ftp(_)) {
+            let _ = fs.delete(&remote, false, false).await;
+        }
         t.lock().unwrap().result = Some(r.clone().map(|()| format!("uploaded to {remote}")));
         self.publish();
         r.map(|()| serde_json::json!({ "uploaded": remote, "bytes": size }))
@@ -3728,3 +3850,139 @@ mod s3_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+/// FTP as a `Fs`: what it can't do, and a live run against a server (`ftp_live`, ignored).
+#[cfg(test)]
+mod ftp_tests {
+    use super::*;
+
+    #[test]
+    fn ftp_has_no_modes_or_links_and_refuses_odd_names() {
+        let f = Fs::Ftp(Box::new(Ftp::new("h", 21, FtpTls::Explicit, "u", String::new()).unwrap()));
+        assert!(!f.can(Can::Modes) && !f.can(Can::Links) && f.can(Can::Rename) && f.can(Can::EmptyFolders));
+        assert_eq!(f.cannot(), [Can::Links, Can::Modes]);
+        assert_eq!(f.place("/a", "x y").unwrap(), "/a/x y");
+        for bad in ["", ".", "..", "a/b", "a\\b", "a\r\nDELE b", "a\0b"] {
+            assert!(f.place("/a", bad).is_err(), "{bad:?}");
+        }
+        assert!(not_a_share(&f, "/").is_err() && not_a_share(&f, "/a").is_ok());
+    }
+
+    /// `XT_FTP=<user>:<password>@<host>:<port> XT_FTP_TLS=explicit|implicit|none XT_FTP_ROOT=<the server's folder>
+    /// cargo test ftp_live -- --ignored --nocapture`. The server's folder holds `real/precious` and `walk/` with a
+    /// link `lnk` to `../real` and a file `f.txt`; a wrong password is tried too.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn ftp_live() {
+        let env = std::env::var("XT_FTP").expect("set XT_FTP");
+        let tls = match std::env::var("XT_FTP_TLS").unwrap_or_default().as_str() {
+            "implicit" => FtpTls::Implicit,
+            "explicit" => FtpTls::Explicit,
+            _ => FtpTls::None,
+        };
+        let (user, rest) = env.split_once(':').unwrap();
+        let (password, at) = rest.split_once('@').unwrap();
+        let (host, port) = at.rsplit_once(':').unwrap();
+        let port: u16 = port.parse().unwrap();
+        crate::config::set_key([7; 32]);
+        // Yes to every question, remembered in what they say.
+        let (prompt, rx) = Prompter::new();
+        let questions: Arc<Mutex<Vec<String>>> = Default::default();
+        let q = questions.clone();
+        std::thread::spawn(move || {
+            while let Ok(r) = rx.recv() {
+                q.lock().unwrap().push(r.title.clone());
+                let _ = r.reply.send(Some((String::new(), false)));
+            }
+        });
+        let wrong = Ftp::new(host, port, tls, user, "not-the-password".into()).unwrap();
+        let e = wrong.start(&prompt).await.unwrap_err();
+        println!("wrong password: {e}");
+        assert!(wrong.refused() && !e.contains("not-the-password"));
+        let ftp = Ftp::new(host, port, tls, user, password.into()).unwrap();
+        ftp.start(&prompt).await.unwrap();
+        println!("questions: {:?}", questions.lock().unwrap());
+        let fs = Arc::new(Fs::Ftp(Box::new(ftp)));
+        let (done, total) = Default::default();
+        let m = Meter::new(&done, &total, &|| {});
+        let home = fs.home().await;
+        let home = home.trim_end_matches('/');
+        let top = format!("{home}/xt-live");
+        let top = top.as_str();
+        if fs.stat(top, false).await.unwrap().is_some() {
+            delete_tree(&fs, top, &m).await.unwrap();
+        }
+        let names = |v: &[Entry]| v.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        println!("home {} lists {:?}", fs.home().await, names(&fs.list("/").await.unwrap()));
+        let dir = crate::config::dir().join("ftp-live");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/Sub/deep")).unwrap();
+        let data = |n: usize| (0..n as u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect::<Vec<u8>>();
+        // (pyftpdlib's TLS stalls on a burst of records: XT_FTP_BIG=0 for a small one there.)
+        let big = data(if std::env::var("XT_FTP_BIG").is_ok_and(|v| v == "0") { 32 << 10 } else { 8 << 20 });
+        std::fs::write(dir.join("src/Sub/deep/big.bin"), &big).unwrap();
+        for n in ["a b", "a+b", "a%b", "é", "a;b", "-dash"] {
+            std::fs::write(dir.join("src").join(n), n).unwrap();
+        }
+        let (here, src) = (this_computer(), dir.join("src").to_string_lossy().into_owned());
+        fs.mkdir(top, 0).await.unwrap();
+        let up = format!("{top}/up");
+        copy_tree(&here, &fs, &src, &up, false, &m).await.unwrap().verdict(String::new()).unwrap();
+        let shown = fs.list(&up).await.unwrap();
+        println!("up lists {:?}", names(&shown));
+        assert!(fs.stat(&format!("{up}/nowhere/x"), false).await.unwrap().is_none() && fs.stat(&format!("{up}/nothing"), false).await.unwrap().is_none());
+        assert_eq!(fs.stat(&format!("{up}/Sub/deep/big.bin"), false).await.unwrap().unwrap().size, big.len() as u64);
+        let back = dir.join("back").to_string_lossy().into_owned();
+        copy_tree(&fs, &here, &up, &back, false, &m).await.unwrap().verdict(String::new()).unwrap();
+        assert!(std::fs::read(dir.join("back/Sub/deep/big.bin")).unwrap() == big, "what came back differs");
+        for n in ["a b", "a+b", "a%b", "é", "a;b", "-dash"] {
+            assert_eq!(std::fs::read_to_string(dir.join("back").join(n)).unwrap(), n);
+        }
+        // Rename, and a rename never over a name.
+        fs.rename(&format!("{up}/a b"), &format!("{up}/c d")).await.unwrap();
+        assert!(fs.stat(&format!("{up}/a b"), false).await.unwrap().is_none() && fs.stat(&format!("{up}/c d"), false).await.unwrap().is_some());
+        assert!(fs.rename_over(&format!("{up}/a+b"), &format!("{up}/c d")).await.unwrap());
+        assert_eq!(fs.stat(&format!("{up}/c d"), false).await.unwrap().unwrap().size, 3);
+        assert!(fs.stat(&format!("{up}/c d.xtermium-old"), false).await.unwrap().is_none());
+        // A stopped upload of a new file leaves nothing; a stopped replace leaves half and says so first.
+        let huge = dir.join("huge.bin");
+        std::fs::write(&huge, data(300 << 20)).unwrap();
+        for (target, replace) in [(format!("{top}/new.bin"), false), (format!("{up}/c d"), true)] {
+            let (stop, over) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            let (flag, seen) = (stop.clone(), over.clone());
+            let watcher = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let asked = seen.load(Relaxed);
+                flag.store(true, Relaxed);
+                asked
+            });
+            let (d2, t2) = Default::default();
+            let m2 = Meter::new(&d2, &t2, &|| {}).until(&stop, &over);
+            let r = copy_tree(&here, &fs, &huge.to_string_lossy(), &target, replace, &m2).await.unwrap();
+            println!("stopped {target}: {:?} after {} bytes, over was {}", r.verdict(String::new()), d2.load(Relaxed), watcher.await.unwrap());
+            assert!(d2.load(Relaxed) < 300 << 20);
+            if replace {
+                assert!(fs.stat(&target, false).await.unwrap().is_some());
+            } else {
+                assert!(fs.stat(&target, false).await.unwrap().is_none(), "a stopped new upload is deleted");
+            }
+        }
+        // The connection is in step after those.
+        assert!(!fs.list(&up).await.unwrap().is_empty());
+        // A folder holding a link: the link goes, what it leads to stays.
+        if std::env::var("XT_FTP_ROOT").is_ok() {
+            let list = fs.list(&format!("{home}/walk")).await.unwrap();
+            println!("walk lists {:?}", list.iter().map(|e| (e.name.clone(), e.dir, e.link)).collect::<Vec<_>>());
+            delete_tree(&fs, &format!("{home}/walk"), &m).await.unwrap();
+            assert!(fs.stat(&format!("{home}/walk"), false).await.unwrap().is_none());
+            assert!(fs.stat(&format!("{home}/real/precious"), false).await.unwrap().is_some(), "what the link led to is still there");
+        }
+        // A folder with something in it never reports success with it left.
+        assert!(fs.delete(&up, true, false).await.is_err());
+        assert!(fs.stat(&up, false).await.unwrap().is_some());
+        delete_tree(&fs, top, &m).await.unwrap();
+        assert!(fs.stat(top, false).await.unwrap().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+

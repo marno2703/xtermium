@@ -768,6 +768,30 @@ mod tests {
         Kind::Files { how: FilesHow::Sftp, target: Endpoint { host: host.into(), port, ..Default::default() }, jump: None, endpoint: String::new(), region: String::new(), bucket: String::new(), path_style: false, tls: Default::default(), start: String::new(), local: Default::default() }
     }
 
+    /// An FTP server is its host and port, whichever encryption the session asks for or an address
+    /// is typed with: a rule on the saved session holds for all of them.
+    #[test]
+    fn an_ftp_server_is_one_place_whatever_the_encryption() {
+        use crate::config::FtpTls;
+        let ftp = |host: &str, port: u16, tls: FtpTls| match sftp(host, port) {
+            Kind::Files { how: _, target, jump, endpoint, region, bucket, path_style, start, local, .. } => {
+                Kind::Files { how: crate::config::FilesHow::Ftp, target, jump, endpoint, region, bucket, path_style, tls, start, local }
+            }
+            _ => unreachable!(),
+        };
+        let (rest, none) = (Store::default(), Tabs::new());
+        let saved = named("files", ftp("Ftp.example", 21, FtpTls::Explicit), Read);
+        let store = Store { sessions: vec![saved], ..Default::default() };
+        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        let rule = |k: Kind| w.rule(None, &w.places(&k));
+        for tls in [FtpTls::Explicit, FtpTls::None] {
+            assert_eq!(rule(ftp("ftp.example", 21, tls)), Read, "{tls:?}");
+        }
+        assert_eq!(rule(ftp("FTP.EXAMPLE", 21, FtpTls::None)), Read, "typed in capitals");
+        assert_eq!(rule(ftp("ftp.example", 990, FtpTls::Implicit)), Allow, "another port is another place");
+        assert_eq!(rule(ftp("other.example", 21, FtpTls::Explicit)), Allow);
+    }
+
     /// A rule for one bucket doesn't close the provider's other buckets; an SFTP Files session is
     /// the same place as an SSH session to that host and port.
     #[test]

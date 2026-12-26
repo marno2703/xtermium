@@ -1785,5 +1785,6 @@
   "The server address starts with http:// or https://": "सर्वर का पता http:// या https:// से शुरू होता है",
   "Leave the user name out of the server address. The access key ID has its own field.": "सर्वर के पते से यूज़र नाम हटा दें। एक्सेस की ID का अपना अलग खाना है।",
   "The server address is just a name and a port. The bucket has its own field.": "सर्वर का पता सिर्फ़ एक नाम और एक पोर्ट है। बकेट का अपना अलग खाना है।",
-  "{n} names in this folder can't be shown.": "इस फ़ोल्डर के {n} नाम दिखाए नहीं जा सकते।"
+  "{n} names in this folder can't be shown.": "इस फ़ोल्डर के {n} नाम दिखाए नहीं जा सकते।",
+  "Sends the password unencrypted": "पासवर्ड बिना एन्क्रिप्शन के भेजता है"
 }

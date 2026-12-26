@@ -1785,5 +1785,6 @@
   "The server address starts with http:// or https://": "Serveradressen börjar med http:// eller https://",
   "Leave the user name out of the server address. The access key ID has its own field.": "Ta bort användarnamnet ur serveradressen. Åtkomstnyckelns ID har ett eget fält.",
   "The server address is just a name and a port. The bucket has its own field.": "Serveradressen är bara ett namn och en port. Bucketen har ett eget fält.",
-  "{n} names in this folder can't be shown.": "{n} namn i den här mappen kan inte visas."
+  "{n} names in this folder can't be shown.": "{n} namn i den här mappen kan inte visas.",
+  "Sends the password unencrypted": "Skickar lösenordet okrypterat"
 }

@@ -15,6 +15,7 @@ mod config;
 mod coop;
 mod explorer;
 mod files;
+mod ftp;
 mod flow;
 mod handoff;
 mod formats;
@@ -1392,10 +1393,12 @@ fn known_keys() -> Res<config::Known> {
 fn forget_key(kind: String, id: String) -> Res<()> {
     config::Known::with(|k| {
         match kind.as_str() {
-            "rdp" => k.rdp.remove(&id),
-            "https" => k.https.remove(&id),
-            "ca" => k.ca.remove(&id),
-            _ => k.ssh.remove(&id),
+            "rdp" => drop(k.rdp.remove(&id)),
+            "https" => drop(k.https.remove(&id)),
+            "ftp" => drop(k.ftp.remove(&id)),
+            "ftp_plain" => drop(k.ftp_plain.remove(&id)),
+            "ca" => drop(k.ca.remove(&id)),
+            _ => drop(k.ssh.remove(&id)),
         };
     })
     .map_err(fail)
@@ -2064,7 +2067,7 @@ fn files_tab(app: State<App>, handle: AppHandle, mut session: Session) -> Res<Fi
 fn files_ready(kind: &Kind) -> Res<()> {
     match kind {
         Kind::Files { how: config::FilesHow::S3, endpoint, region, bucket, .. } => s3::S3::new(endpoint, region, bucket, true, "k".into(), "s".into()).map(drop),
-        Kind::Files { how: config::FilesHow::Ftp, .. } => Err("FTP sessions come in a later version of xtermium.".into()),
+        Kind::Files { how: config::FilesHow::Ftp, target, tls, .. } => ftp::Ftp::new(&target.host, target.port, *tls, "u", String::new()).map(drop),
         _ => Ok(()),
     }
 }
@@ -2072,13 +2075,13 @@ fn files_ready(kind: &Kind) -> Res<()> {
 /// A Files session's server column, opened as its way says (with `id` the number of the tab it
 /// belongs to). The login is the session's shared one, else a remembered one, else asked.
 fn files_server(app: &App, handle: AppHandle, kind: &Kind, id: u32) -> Res<files::Browser> {
-    let Kind::Files { how, target, jump, endpoint, region, bucket, path_style, start, .. } = kind else { return Err("not a Files session".into()) };
+    let Kind::Files { how, target, jump, endpoint, region, bucket, path_style, tls, start, .. } = kind else { return Err("not a Files session".into()) };
     match how {
         config::FilesHow::Sftp => Ok(files::Browser::sftp_alone(target.clone(), jump.clone(), start.clone(), app.prompter.clone(), handle, id)),
         config::FilesHow::S3 => {
             Ok(files::Browser::s3(target.clone(), endpoint.clone(), region.clone(), bucket.clone(), *path_style, start.clone(), app.prompter.clone(), handle, id))
         }
-        config::FilesHow::Ftp => Err("FTP sessions come in a later version of xtermium.".into()),
+        config::FilesHow::Ftp => Ok(files::Browser::ftp(target.clone(), *tls, start.clone(), app.prompter.clone(), handle, id)),
     }
 }
 
@@ -3205,7 +3208,7 @@ pub(crate) mod tests {
 
     /// A Files tab over SFTP: each column opens in its folder, a paste between them uploads or
     /// downloads (and between them never moves), a download goes to the folder it's told, and
-    /// closing the tab closes both. FTP isn't here yet, and says so.
+    /// closing the tab closes both.
     #[cfg(any(windows, target_os = "linux"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_files_tab_has_two_columns() {
@@ -3239,10 +3242,10 @@ pub(crate) mod tests {
         files_tab_close(state(), handle.clone(), id);
         assert!(files_of(&state(), id).is_none() && files_of(&state(), local).is_none());
         assert!(!state().tabs.lock().unwrap().contains_key(&local));
-        // Not yet: FTP. An S3 address that doesn't parse is said, and nothing opens.
+        // An FTP or S3 address that doesn't parse is said, and nothing opens.
         let files = |how, endpoint: &str| Kind::Files { how, target: Default::default(), jump: None, endpoint: endpoint.into(), region: String::new(), bucket: String::new(), path_style: false, tls: Default::default(), start: String::new(), local: Default::default() };
-        let said = super::files_tab(state(), handle.clone(), Session::new("later", "", files(config::FilesHow::Ftp, ""))).err().unwrap();
-        assert!(said.contains("later version"), "{said}");
+        let said = super::files_tab(state(), handle.clone(), Session::new("no host", "", files(config::FilesHow::Ftp, ""))).err().unwrap();
+        assert!(said.contains("name or address"), "{said}");
         let said = super::files_tab(state(), handle.clone(), Session::new("bad", "", files(config::FilesHow::S3, "https://host/path"))).err().unwrap();
         assert!(said.contains("only its name and port"), "{said}");
         std::fs::remove_dir_all(&dir).unwrap();
