@@ -7,6 +7,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { bytes, COOP_MSG_TEXT, type Session } from "./api";
+  import { LANGS, langOf, paint, type Lang, type Span } from "./highlight";
   import { _ } from "./i18n.svelte";
   import Icon from "./Icon.svelte";
   import { dialogTakesKeys } from "./Modal.svelte";
@@ -73,7 +74,11 @@
   let conflict = $state(false);
   /** The file is no longer there: the text here is all there is of it. */
   let gone = $state(false);
-  const unsaved = $derived(stamp !== 0 && (text !== kept || eol !== keptEol || gone));
+  /** The file isn't text (or, on a server, is too long to tell): its strings can be shown. */
+  let binary = $state(false);
+  /** What is shown is the strings found in a file that isn't text: to read, and to save elsewhere. */
+  let strings = $state(false);
+  const unsaved = $derived(stamp !== 0 && !strings && (text !== kept || eol !== keptEol || gone));
   $effect(() => onunsaved(unsaved));
   // The backend hears at once (not with the text, a moment later): closing the window asks by it.
   $effect(() => {
@@ -94,13 +99,30 @@
     try {
       const o = await invoke<Opened>("text_open", { path: p, tab: on });
       [text, kept, eol, keptEol, encoding, stamp] = [o.text, o.text, o.eol, o.eol, o.encoding, o.stamp];
-      [error, conflict, gone] = ["", false, false];
+      [error, conflict, gone, binary, strings] = ["", false, false, false, false];
     } catch (e) {
       if (String(e) === "not found" && ask) return void (await choose(p));
       error = String(e) === "not found" ? _("{path} isn't there any more.", { path: p }) : String(e);
-      stamp = 0;
+      [stamp, strings] = [0, false];
+      // The words textfile.rs `NOT_TEXT` starts with; a server's file over the editor's limit may be one too.
+      binary = String(e).startsWith("this file isn't") || (far && / is over the \d+ MB /.test(String(e)));
       // A server just connected to isn't ready at once (it is still signing in): tried again.
-      if (far && tries++ < 20) retry = setTimeout(() => !stamp && load(p, false), 3000);
+      if (far && !binary && tries++ < 20) retry = setTimeout(() => !stamp && load(p, false), 3000);
+    } finally {
+      busy = false;
+    }
+  }
+
+  /** Shows the strings in a file that isn't text, as `strings` prints them: nothing of it can be
+   *  changed here, and Save as… keeps the list in a file of its own. */
+  async function showStrings() {
+    busy = true;
+    try {
+      const found = await invoke<string>("text_strings", { path, tab: on });
+      [text, kept, eol, keptEol, encoding, stamp] = [found, found, "lf", "lf", "utf-8", 1];
+      [error, conflict, gone, binary, strings] = ["", false, false, false, true];
+    } catch (e) {
+      error = String(e);
     } finally {
       busy = false;
     }
@@ -148,7 +170,8 @@
       error = _("{name} isn't open, so the file can't be saved there. Open it again, or use Save as… for a copy here.", { name: where || needs });
       return false;
     }
-    if (!path) return saveAs();
+    // The strings found in a file are never written over that file.
+    if (!path || strings) return saveAs();
     if (!over && !gone) {
       const now = await invoke<number | null>("text_stamp", { path, tab: on }).catch(() => null);
       if (now !== null && now !== stamp) {
@@ -161,15 +184,18 @@
 
   export async function saveAs() {
     // A server's file is saved as a copy on this computer, which the tab edits from then on.
-    const to = await invoke<string | null>("pick_save", { start: far ? (path.split("/").pop() ?? "") : path }).catch(() => null);
+    const name = far ? (path.split("/").pop() ?? "") : path;
+    const to = await invoke<string | null>("pick_save", { start: strings ? `${name}.strings.txt` : name }).catch(() => null);
     if (!to || !(await write(to, null))) return false;
-    onpath(to);
+    // A list of strings is a copy to keep: the tab stays on the file it was read from.
+    if (strings) toast(_("Saved to {path}.", { path: to }));
+    else onpath(to);
     return true;
   }
 
   /** Looks whether the file changed elsewhere: taken up at once when nothing was typed here. */
   async function look() {
-    if (!stamp || !path || busy || conflict || document.hidden || (far && on === null)) return;
+    if (!stamp || !path || busy || conflict || strings || document.hidden || (far && on === null)) return;
     // A server that can't be asked just now says nothing about the file.
     const now = await invoke<number | null>("text_stamp", { path, tab: on }).catch(() => stamp);
     if (now === stamp) return;
@@ -209,8 +235,7 @@
     // (Counted in place: a slice and a split would copy megabytes for one number.)
     let line = 0;
     for (let i = text.indexOf("\n"); i >= 0 && i < hits[at]; i = text.indexOf("\n", i + 1)) line++;
-    const tall = parseFloat(getComputedStyle(field).lineHeight) || 18;
-    field.scrollTop = Math.max(0, line * tall - field.clientHeight / 2);
+    field.scrollTop = Math.max(0, line * lineHeight - field.clientHeight / 2);
   }
   /** Typing starts again at the first match from the caret on. */
   function search() {
@@ -228,6 +253,54 @@
     else return;
     e.preventDefault();
   }
+
+  // ---- line numbers and syntax colours ----
+  // The text stays in a plain text field (`wrap="off"`, so line n is n line-heights down). The
+  // numbers stand beside it, and for a known language the same lines are drawn in colour under
+  // it while the field's own letters are see-through. Only the lines on screen are made.
+  /** Picked in the bar; null: the one the file's name or first line says. */
+  let chosen = $state<Lang | null>(null);
+  const lang = $derived(chosen ?? (strings ? "" : langOf(path || session.name, text.slice(0, 200))));
+  const lines = $derived(text.split("\n"));
+  /** How far the field is scrolled, how tall it is and how tall a line in it is. */
+  let [top, left, tall, lineHeight] = $state([0, 0, 0, 18]);
+  function scrolled() {
+    if (field) [top, left] = [field.scrollTop, field.scrollLeft];
+  }
+  // A whole number of pixels, which the field and the lines drawn under it then share (`--line`):
+  // two layers that each rounded 18.2 px their own way would drift apart down a long file.
+  $effect(() => {
+    const around = field?.closest(".editor");
+    if (around) lineHeight = Math.round(parseFloat(getComputedStyle(around).lineHeight)) || 18;
+  });
+  // The state each line starts in (highlight.ts `paint`), as far down as was needed so far. A
+  // change keeps what's above the first line that differs, so typing at the end of a long file
+  // doesn't read it all again.
+  let states: string[] = [""];
+  let seen: string[] = [];
+  let seenLang: Lang = "";
+  const view = $derived.by(() => {
+    const first = Math.max(0, Math.floor(top / lineHeight) - 8);
+    const last = Math.min(lines.length, Math.ceil((top + tall) / lineHeight) + 8);
+    const rows: { n: number; spans: Span[] }[] = [];
+    if (!lang) return { first, last, rows };
+    if (lang !== seenLang) states = [""];
+    else if (lines !== seen) {
+      let same = 0;
+      while (same < seen.length && same < lines.length && seen[same] === lines[same]) same++;
+      states.length = Math.min(states.length, same + 1);
+    }
+    [seen, seenLang] = [lines, lang];
+    for (let i = states.length - 1; i < first; i++) states[i + 1] = paint(lang, lines[i], states[i])[1];
+    for (let i = first; i < last; i++) {
+      const [spans, next] = paint(lang, lines[i], states[i]);
+      states[i + 1] = next;
+      rows.push({ n: i, spans });
+    }
+    return { first, last, rows };
+  });
+  /** The numbers beside the lines on screen. */
+  const numbers = $derived(Array.from({ length: Math.max(0, view.last - view.first) }, (_, i) => view.first + i + 1));
 
   /** Escape was the last key in the text: the next Tab moves on to the next control, as anywhere
    *  else, where it otherwise types a tab (there'd be no way out of the text by keyboard). */
@@ -384,7 +457,12 @@
     {#if !far}<button class="flat" title={unsaved ? _("Save or reload first") : _("Open another file in this tab")} disabled={busy || unsaved} onclick={() => choose()}>{_("Open…")}</button>{/if}
     <span class="path grow" title={path}>{#if far}<span class="where">{where || needs}</span>{/if}{path || _("No file chosen")}</span>
     {#if unsaved}<span class="weak">{gone ? _("deleted on disk, not saved") : _("not saved")}</span>{/if}
-    {#if stamp}
+    {#if strings}<span class="weak">{_("Text found in this file. You can't change it here.")}</span>{/if}
+    {#if stamp && !strings}
+      <select value={lang} title={_("Language for the colours")} aria-label={_("Language for the colours")} onchange={(e) => (chosen = e.currentTarget.value as Lang)}>
+        <option value="">{_("Plain text")}</option>
+        {#each LANGS as [value, name] (value)}<option {value}>{name}</option>{/each}
+      </select>
       <div class="seg" role="group" title={_("Line ends, as the file is saved")} aria-label={_("Line ends, as the file is saved")}>
         <button class:selected={eol === "lf"} aria-pressed={eol === "lf"} onclick={() => (eol = "lf")}>LF</button>
         <button class:selected={eol === "crlf"} aria-pressed={eol === "crlf"} onclick={() => (eol = "crlf")}>CRLF</button>
@@ -416,7 +494,12 @@
       <button onclick={() => save(true)}>{_("Keep mine, overwrite the file")}</button>
     </div>
   {/if}
-  {#if error}<div class="note error" role="alert"><Icon name="x-circle" /><span class="grow">{error}</span></div>{/if}
+  {#if error}
+    <div class="note error" role="alert">
+      <Icon name="x-circle" /><span class="grow">{error}</span>
+      {#if binary}<button disabled={busy} title={_("Lists the readable text in the file, like the strings command.")} onclick={showStrings}>{_("Show its strings")}</button>{/if}
+    </div>
+  {/if}
   {#if finding && stamp}
     <div class="find" role="search">
       <input bind:this={findInput} bind:value={query} placeholder={_("Find")} aria-label={_("Find in the file")} spellcheck="false" oninput={() => tick().then(search)} onkeydown={findKey} />
@@ -428,21 +511,37 @@
     </div>
   {/if}
   {#if stamp}
-    <!-- svelte-ignore a11y_autofocus -->
-    <textarea
-      bind:this={field}
-      bind:value={text}
-      tabindex="0"
-      aria-label={_("The file's text")}
-      readonly={!!remote && !mine}
-      oninput={() => remote && sendDoc()}
-      spellcheck="false"
-      autocomplete="off"
-      autocapitalize="off"
-      wrap="off"
-      onkeydown={key}
-      {onfocus}
-    ></textarea>
+    <!-- Left to right whatever the interface's language: the numbers and the colours are laid out so. -->
+    <div class="editor" dir="ltr" style:--line="{lineHeight}px">
+      <div class="numbers" aria-hidden="true" style:width="calc({String(lines.length).length}ch + 21px)">
+        <div style:transform="translateY({view.first * lineHeight - top}px)">{#each numbers as n (n)}<div>{n}</div>{/each}</div>
+      </div>
+      <div class="code" bind:clientHeight={tall}>
+        {#if lang}
+          <div class="paint" aria-hidden="true">
+            <div style:transform="translate({-left}px, {view.first * lineHeight - top}px)">
+              {#each view.rows as r (r.n)}<div>{#each r.spans as [cls, run], i (i)}<span class={cls}>{run}</span>{/each}</div>{/each}
+            </div>
+          </div>
+        {/if}
+        <textarea
+          bind:this={field}
+          bind:value={text}
+          class:painted={!!lang}
+          tabindex="0"
+          aria-label={_("The file's text")}
+          readonly={(!!remote && !mine) || strings}
+          oninput={() => remote && sendDoc()}
+          onscroll={scrolled}
+          spellcheck="false"
+          autocomplete="off"
+          autocapitalize="off"
+          wrap="off"
+          onkeydown={key}
+          {onfocus}
+        ></textarea>
+      </div>
+    </div>
   {:else}
     <div class="empty">
       {#if busy || remote}
@@ -500,20 +599,118 @@
   .note {
     animation: fade-in var(--move) var(--ease-out);
   }
-  textarea {
+  .editor {
     flex: 1;
     min-height: 0;
+    display: flex;
+    font-family: var(--mono);
+    font-size: var(--t);
+    line-height: var(--dense);
+    /* syntax colours: the session kinds' hues, which already read on both themes */
+    --syn-comment: var(--weak);
+    --syn-string: var(--ok);
+    --syn-keyword: var(--k-rdp);
+    --syn-number: var(--k-telnet);
+    --syn-name: var(--k-ssh);
+    --syn-type: var(--k-shell);
+    --syn-function: var(--k-browser);
+  }
+  .numbers {
+    flex: none;
+    box-sizing: border-box;
+    overflow: hidden;
+    padding: 8px 8px 0 0;
+    border-inline-end: 1px solid var(--line);
+    color: var(--weak);
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .numbers div div,
+  .paint div div {
+    height: var(--line);
+    line-height: var(--line);
+    white-space: pre;
+  }
+  .code {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+  }
+  /* the same lines as the field's, in colour, exactly under them */
+  .paint {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    padding: 8px 13px;
+    tab-size: 4;
+    pointer-events: none;
+  }
+  .paint .c {
+    color: var(--syn-comment);
+  }
+  .paint .s {
+    color: var(--syn-string);
+  }
+  .paint .k {
+    color: var(--syn-keyword);
+  }
+  .paint .n {
+    color: var(--syn-number);
+  }
+  .paint .p {
+    color: var(--syn-name);
+  }
+  .paint .t {
+    color: var(--syn-type);
+  }
+  .paint .f {
+    color: var(--syn-function);
+  }
+  /* CSV columns, one hue after another */
+  .paint .v1 {
+    color: var(--syn-name);
+  }
+  .paint .v2 {
+    color: var(--syn-string);
+  }
+  .paint .v3 {
+    color: var(--syn-number);
+  }
+  .paint .v4 {
+    color: var(--syn-keyword);
+  }
+  .paint .v5 {
+    color: var(--syn-type);
+  }
+  textarea {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    box-sizing: border-box;
     padding: 8px 13px;
     border: 0;
     border-radius: 0;
     background: none;
     color: var(--fg);
-    font-family: var(--mono);
-    font-size: var(--t);
-    line-height: var(--dense);
+    font: inherit;
+    line-height: var(--line);
     tab-size: 4;
     resize: none;
     outline: none;
+    /* its own text runs left to right too (app.css sets fields the other way round in Arabic) */
+    text-align: left;
+    unicode-bidi: normal;
+  }
+  /* The letters are the coloured ones under it; the caret and the selection stay its own. */
+  textarea.painted {
+    color: transparent;
+    caret-color: var(--fg);
+  }
+  textarea.painted::selection {
+    color: transparent;
   }
   /* the terminal's find bar (Terminal.svelte), under this tab's own bar */
   .find {

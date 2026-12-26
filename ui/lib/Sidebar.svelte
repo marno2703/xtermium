@@ -31,6 +31,7 @@
     winrm: "WinRM",
     browser: N_("Website"),
     agent: N_("AI agent"),
+    file: N_("File"),
   };
 
   /** The hover hint on a session: its type, who and where it connects, and the rest worth knowing. */
