@@ -1792,5 +1792,7 @@
   "FTP password": "FTP-salasana",
   "FTP user": "FTP-käyttäjä",
   "Access key ID": "Käyttöavaimen tunnus",
-  "Secret key": "Salainen avain"
+  "Secret key": "Salainen avain",
+  "Leave the password out of the address": "Jätä salasana pois osoitteesta",
+  "xtermium asks for it when it connects": "xtermium kysyy sitä yhdistettäessä"
 }

@@ -1792,5 +1792,7 @@
   "FTP password": "FTP 密码",
   "FTP user": "FTP 用户",
   "Access key ID": "访问密钥 ID",
-  "Secret key": "私有密钥"
+  "Secret key": "私有密钥",
+  "Leave the password out of the address": "不要在地址里写密码",
+  "xtermium asks for it when it connects": "连接时 xtermium 会询问"
 }

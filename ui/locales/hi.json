@@ -1792,5 +1792,7 @@
   "FTP password": "FTP पासवर्ड",
   "FTP user": "FTP उपयोगकर्ता",
   "Access key ID": "एक्सेस की ID",
-  "Secret key": "गुप्त कुंजी"
+  "Secret key": "गुप्त कुंजी",
+  "Leave the password out of the address": "पते में पासवर्ड न डालें",
+  "xtermium asks for it when it connects": "कनेक्ट करते समय xtermium उसे पूछता है"
 }

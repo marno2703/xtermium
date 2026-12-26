@@ -1792,5 +1792,7 @@
   "FTP password": "FTP パスワード",
   "FTP user": "FTP ユーザー",
   "Access key ID": "アクセスキー ID",
-  "Secret key": "シークレットキー"
+  "Secret key": "シークレットキー",
+  "Leave the password out of the address": "アドレスにパスワードを含めないでください",
+  "xtermium asks for it when it connects": "接続するときに xtermium が尋ねます"
 }

@@ -230,18 +230,48 @@ export function find<T extends { label: string; hint: string; tags?: string; in?
     .map(([it]) => it);
 }
 
-export type Address = { type: "ssh" | "rdp" | "telnet" | "vnc"; host: string; port: number; user: string };
+/** Where an address leads. `sftp`, `ftp` and `s3` open a File transfer tab: `start` is the folder its server's column
+ *  opens in, and an S3 address's `bucket` is all it names (its `host` is empty). */
+export type Address = { type: "ssh" | "rdp" | "telnet" | "vnc" | "sftp" | "ftp" | "s3"; host: string; port: number; user: string; bucket?: string; start?: string };
 
 /** Each protocol's usual port; a bare `host:port` with one of these picks the protocol. */
-const PORTS: Record<Address["type"], number> = { ssh: 22, rdp: 3389, telnet: 23, vnc: 5900 };
+const PORTS: Record<"ssh" | "rdp" | "telnet" | "vnc", number> = { ssh: 22, rdp: 3389, telnet: 23, vnc: 5900 };
+/** The File transfer ways' usual ports. Only their words pick them: `host:21` stays an SSH address, as it was. */
+const FILES_PORTS = { sftp: 22, ftp: 21, s3: 443 };
+
+/** Whether `q` is a File transfer address with a password in it (`ftp://me:pw@host`): never taken, the password is asked for. */
+export const passwordIn = (q: string) => /^(?:sftp|ftp|s3)(?:\s+|:\/\/)[^/@\s:]+:[^/@\s]*@/i.test(q.trim());
+
+/** How an address reads in the palette and names its tab: `user@host:port`, and a File transfer one as it was typed, without its default port or folder. */
+export function addressLabel(a: Address): string {
+  if (a.type === "s3") return `s3://${a.bucket}`;
+  const user = a.user ? a.user + "@" : "";
+  if (a.type === "sftp" || a.type === "ftp") return `${a.type}://${user}${a.host}${a.port === FILES_PORTS[a.type] ? "" : ":" + a.port}`;
+  return `${user}${a.host}:${a.port}`;
+}
+
+/** `sftp://me@host:2222/folder`, `ftp://host`, `s3://bucket/prefix` (or `sftp host`), as a File transfer address. */
+function filesAddress(q: string): Address | null {
+  const m = /^(sftp|ftp|s3)(?:\s+|:\/\/)(?:([^@\s/:]+)@)?(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9._-]+)(?::(\d{1,5}))?(\/\S*)?$/i.exec(q.trim());
+  if (!m) return null;
+  const type = m[1].toLowerCase() as "sftp" | "ftp" | "s3";
+  const port = m[4] ? +m[4] : FILES_PORTS[type];
+  if (!port || port > 65535) return null;
+  const start = m[5] === "/" ? "" : (m[5] ?? "");
+  // A bucket is a name, never a user, a port or a host to reach.
+  if (type === "s3") return m[2] || m[4] ? null : { type, host: "", port, user: "", bucket: m[3].toLowerCase(), start };
+  return { type, host: m[3].replace(/^\[|\]$/g, ""), port, user: m[2] ?? "", start };
+}
 
 /** Quick connect: "ssh me@host:2222", "rdp://192.0.2.19", "telnet switch1", "me@host" or
  *  "vnc host:5901", "host:3389" → where to connect. Null when the query isn't an address: a bare word like
  *  "prod" is a search. */
 export function quickConnect(q: string): Address | null {
+  // A word of the File transfer ways is theirs alone: "s3://key@bucket" is no SSH login named "s3://key".
+  if (/^(?:sftp|ftp|s3)(?:\s|:\/\/)/i.test(q.trim())) return filesAddress(q);
   const m = /^(?:(ssh|rdp|telnet|vnc)(?:\s+|:\/\/))?((?:[^@\s]+@)?(?:\[[0-9a-fA-F:.]+\]|[A-Za-z0-9._-]+)(?::\d{1,5})?)$/i.exec(q.trim());
   if (!m) return null;
-  const proto = m[1]?.toLowerCase() as Address["type"] | undefined;
+  const proto = m[1]?.toLowerCase() as keyof typeof PORTS | undefined;
   const at = m[2].lastIndexOf("@");
   const user = at >= 0 ? m[2].slice(0, at) : "";
   let rest = m[2].slice(at + 1);
@@ -251,7 +281,7 @@ export function quickConnect(q: string): Address | null {
   const host = rest.replace(/^\[|\]$/g, "");
   if (!proto && !user && !port && !/[.:]/.test(host)) return null;
   if (port > 65535) return null;
-  const type = proto ?? ((Object.keys(PORTS) as Address["type"][]).find((t) => PORTS[t] === port) || "ssh");
+  const type = proto ?? ((Object.keys(PORTS) as (keyof typeof PORTS)[]).find((t) => PORTS[t] === port) || "ssh");
   return { type, host, port: port || PORTS[type], user };
 }
 

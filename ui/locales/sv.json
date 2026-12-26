@@ -1792,5 +1792,7 @@
   "FTP password": "FTP-lösenord",
   "FTP user": "FTP-användare",
   "Access key ID": "Åtkomstnyckelns ID",
-  "Secret key": "Hemlig nyckel"
+  "Secret key": "Hemlig nyckel",
+  "Leave the password out of the address": "Lämna lösenordet utanför adressen",
+  "xtermium asks for it when it connects": "xtermium frågar efter det när det ansluter"
 }

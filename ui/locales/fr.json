@@ -1792,5 +1792,7 @@
   "FTP password": "Mot de passe FTP",
   "FTP user": "Utilisateur FTP",
   "Access key ID": "ID de clé d'accès",
-  "Secret key": "Clé secrète"
+  "Secret key": "Clé secrète",
+  "Leave the password out of the address": "Laissez le mot de passe hors de l'adresse",
+  "xtermium asks for it when it connects": "xtermium le demande à la connexion"
 }

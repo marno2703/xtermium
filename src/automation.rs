@@ -121,7 +121,7 @@ pub fn tools() -> Value {
         tool("restore_point_take", "Keep a restore point of everything now.", none.clone(), &[]),
         tool(
             "tabs",
-            "Open tabs: id, session name, type, whether connected, title (websites and BMC consoles: their address too).",
+            "Open tabs: id, session name, type, whether connected, title (websites and BMC consoles: their address too). \"files\": file transfer, its id the server's side.",
             none.clone(),
             &[],
         ),
@@ -139,7 +139,7 @@ pub fn tools() -> Value {
                 "shell": s("A local shell: a program with arguments, \"\" for the default one"),
                 "dir": s("The shell's starting folder"),
                 "url": s("A website tab, browsing privately"),
-                "address": s("Without a saved session: \"user@host:2222\", \"rdp://host\", \"vnc host:5901\", \"telnet host\""),
+                "address": s("Without a saved session: \"user@host:2222\", \"rdp://host\", \"vnc host:5901\", \"telnet host\"; file transfer: \"sftp://user@host/folder\", \"ftp://host\", \"s3://bucket\""),
                 "window": s("A window `tabs` names, or \"new\" (default: the one used last)")
             }),
             &[],
@@ -235,37 +235,37 @@ pub fn tools() -> Value {
         ),
         tool(
             "files",
-            "List a folder on an SSH tab's host (SFTP, on the tab's connection).",
+            "List a folder on an SSH tab's host (SFTP, on the tab's connection) or a file transfer tab's server.",
             json!({ "tab": tab, "path": s("Default: the home folder"), "limit": int("Most entries (default 200)") }),
             &["tab"],
         ),
         tool(
             "upload",
-            "Copy a file from this computer to an SSH tab's host.",
+            "Copy a file from this computer to an SSH or file transfer tab's host.",
             json!({ "tab": tab, "local": s("Absolute path"), "remote": s("A file path, or a folder ending in \"/\" (default: the home folder)") }),
             &["tab", "local"],
         ),
         tool(
             "download",
-            "Copy a file from an SSH tab's host to this computer.",
+            "Copy a file from an SSH or file transfer tab's host to this computer.",
             json!({ "tab": tab, "remote": s(""), "local": s("Absolute path: a file, or a folder there is") }),
             &["tab", "remote", "local"],
         ),
         tool(
             "file_read",
-            "The text of a file on an SSH tab's host, up to 1 MB (download a bigger or binary one).",
+            "The text of a file on an SSH or file transfer tab's host, up to 1 MB (download a bigger or binary one).",
             json!({ "tab": tab, "remote": s("Its path") }),
             &["tab", "remote"],
         ),
         tool(
             "file_write",
-            "Write a text file on an SSH tab's host, over the one there is.",
+            "Write a text file on an SSH or file transfer tab's host, over the one there is.",
             json!({ "tab": tab, "remote": s("Its path"), "text": s("") }),
             &["tab", "remote", "text"],
         ),
         tool(
             "file_manage",
-            "On an SSH tab's host: make a folder, move or rename something, or delete a file or an empty folder.",
+            "On an SSH or file transfer tab's host: make a folder, move or rename something, or delete a file or an empty folder.",
             json!({ "tab": tab, "do": { "type": "string", "enum": ["folder", "move", "delete"] }, "remote": s("Its path"), "to": s("Where a move goes") }),
             &["tab", "do", "remote"],
         ),
@@ -424,15 +424,67 @@ pub(crate) fn asked_session(store: &Store, args: &Value) -> Result<(Session, boo
         Session::new(u.host_str().unwrap_or("website"), "", kind)
     } else {
         let address = text("address").ok_or("give a session, a shell, a url or an address")?;
+        // Not repeated: it is a password.
+        if without_password(address) != address {
+            return Err("an address can't hold a password: leave it out, and the person is asked for it when xtermium connects".into());
+        }
         quick_connect(address).ok_or("not an address xtermium can connect to")?
     };
     Ok((session, false))
 }
 
+/// A File transfer address (`sftp://`, `ftp://`, `s3://`, or the word and a space) with its password
+/// taken out: `ftp://me:pw@host` is `ftp://me@host`. What is the same comes back as it was.
+pub(crate) fn without_password(q: &str) -> String {
+    static PASSWORD: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^(\s*(?:sftp|ftp|s3)(?:\s+|://)[^/@\s:]+):[^/@\s]*@").unwrap());
+    PASSWORD.replace(q, "$1@").into_owned()
+}
+
+/// A File transfer session for `sftp://me@host:2222/folder`, `ftp://host` or `s3://bucket/prefix` (or
+/// the word and a space), as ui/lib/actions.ts `filesAddress`. The path is the folder the server's
+/// column opens in. `ftp://` is plain FTP: the tab asks before a password goes out (ftp.rs `agree`),
+/// and a saved session picks `explicit` or `implicit` TLS. An S3 address is a bucket at AWS: the access
+/// key ID and the secret are asked for (files.rs `s3`), so it takes no user, port or host.
+fn files_address(q: &str) -> Option<Session> {
+    static SHAPE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^(sftp|ftp|s3)(?:\s+|://)(?:([^@\s/:]+)@)?(\[[0-9a-f:.]+\]|[a-z0-9._-]+)(?::(\d{1,5}))?(/\S*)?$").unwrap()
+    });
+    use crate::config::{Endpoint, FilesHow, FtpTls};
+    let m = SHAPE.captures(q.trim())?;
+    let part = |i: usize| m.get(i).map(|g| g.as_str());
+    let how = match part(1)?.to_lowercase().as_str() {
+        "sftp" => FilesHow::Sftp,
+        "ftp" => FilesHow::Ftp,
+        _ => FilesHow::S3,
+    };
+    let port: u16 = part(4).map_or(Some(match how { FilesHow::Sftp => 22, FilesHow::Ftp => 21, FilesHow::S3 => 443 }), |p| p.parse().ok().filter(|p| *p != 0))?;
+    let (user, host) = (part(2).unwrap_or_default(), part(3)?.trim_matches(['[', ']']));
+    let start = part(5).filter(|p| *p != "/").unwrap_or_default().to_string();
+    let (target, bucket, label) = match how {
+        FilesHow::S3 if !user.is_empty() || part(4).is_some() => return None,
+        FilesHow::S3 => (Endpoint { port, ..Default::default() }, host.to_lowercase(), format!("s3://{}", host.to_lowercase())),
+        _ => {
+            let (word, usual) = if how == FilesHow::Sftp { ("sftp", 22) } else { ("ftp", 21) };
+            let shown = if port == usual { String::new() } else { format!(":{port}") };
+            (Endpoint { host: host.into(), port, user: user.into(), ..Default::default() }, String::new(), format!("{word}://{}{host}{shown}", if user.is_empty() { String::new() } else { format!("{user}@") }))
+        }
+    };
+    let tls = if how == FilesHow::Ftp { FtpTls::None } else { FtpTls::Explicit };
+    let kind = Kind::Files { how, target, jump: None, endpoint: String::new(), region: String::new(), bucket, path_style: false, tls, start, local: Default::default() };
+    Some(Session::new(label, "", kind))
+}
+
 /// A session for an address as the palette takes them (ui/lib/actions.ts `quickConnect`, whose
-/// test has the same cases): "user@host:2222", "rdp://host", "vnc host:5901". Read here, not in
-/// the window, so the address whose rule is checked (agent_guard.rs) is the one that opens.
+/// test has the same cases): "user@host:2222", "rdp://host", "vnc host:5901", "sftp://host/folder",
+/// "ftp://host", "s3://bucket". Read here, not in the window, so the address whose rule is checked
+/// (agent_guard.rs) is the one that opens.
 fn quick_connect(q: &str) -> Option<Session> {
+    // A word of the File transfer ways is theirs alone: "s3://key@bucket" is no SSH login named "s3://key".
+    static WORD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^(sftp|ftp|s3)(\s|://)").unwrap());
+    if WORD.is_match(q.trim()) {
+        return files_address(q);
+    }
     static SHAPE: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^(?:(ssh|rdp|telnet|vnc)(?:\s+|://))?(?:([^@\s]+)@)?(\[[0-9a-f:.]+\]|[a-z0-9._-]+)(?::(\d{1,5}))?$").unwrap());
     const PORTS: [(&str, u16); 4] = [("ssh", 22), ("rdp", 3389), ("telnet", 23), ("vnc", 5900)];
@@ -2191,6 +2243,7 @@ mod tests {
                 Kind::Rdp { host, port, user, .. } => format!("rdp {user}@{host}:{port}"),
                 Kind::Telnet { host, port } => format!("telnet {host}:{port}"),
                 Kind::Vnc { host, port, .. } => format!("vnc {host}:{port}"),
+                Kind::Files { how, target, bucket, start, tls, .. } => format!("{how:?} {} {}:{} {bucket} {start} {tls:?}", target.user, target.host, target.port),
                 _ => unreachable!(),
             })
         };
@@ -2203,6 +2256,47 @@ mod tests {
         assert_eq!(at("vnc://kiosk:5901").as_deref(), Some("vnc kiosk:5901"));
         assert_eq!(at("192.0.2.17:5900").as_deref(), Some("vnc 192.0.2.17:5900"));
         assert!(at("prod").is_none() && at("open settings").is_none() && at("host:99999").is_none());
+        assert_eq!(at("192.0.2.11:21").as_deref(), Some("ssh 192.0.2.11:21"), "21 doesn't pick FTP");
+        // A File transfer address (ui/lib/actions.test.ts has the same cases); a path is where the server's column opens.
+        assert_eq!(at("sftp://sotiris@web1:2222").as_deref(), Some("Sftp sotiris web1:2222   Explicit"));
+        assert_eq!(at("sftp web1").as_deref(), Some("Sftp  web1:22   Explicit"));
+        assert_eq!(at("SFTP://[::1]/var/www").as_deref(), Some("Sftp  ::1:22  /var/www Explicit"));
+        assert_eq!(at("ftp://Files.Example").as_deref(), Some("Ftp  Files.Example:21   None"), "plain: asked about before a password goes out");
+        assert_eq!(at("ftp://me@192.0.2.9:2121/in/").as_deref(), Some("Ftp me 192.0.2.9:2121  /in/ None"));
+        assert_eq!(at("s3://Backups").as_deref(), Some("S3  :443 backups  Explicit"));
+        assert_eq!(at("s3://backups/2026/logs/").as_deref(), Some("S3  :443 backups /2026/logs/ Explicit"));
+        assert_eq!(at("ftp://files.example/").as_deref(), Some("Ftp  files.example:21   None"), "a bare slash is the top");
+        let name = |q: &str| quick_connect(q).unwrap().name;
+        assert_eq!((name("sftp://me@web1:2222/x").as_str(), name("sftp web1").as_str(), name("ftp://files.example:21").as_str(), name("s3://Backups/x").as_str()), ("sftp://me@web1:2222", "sftp://web1", "ftp://files.example", "s3://backups"));
+        // No password in an address, no user or port on a bucket; and no falling back to an SSH login named "s3://key".
+        for q in ["ftp://me:pw@files.example", "sftp://me:@web1", "s3://key:secret@backups", "s3://AKIA@backups", "s3://backups:9000", "s3://", "sftp://", "sftp", "sftp://web1:99999", "sftp://web1:0", "ftp://a@b@c"] {
+            assert!(at(q).is_none(), "{q}");
+        }
+    }
+
+    /// An address with a password in it is refused without repeating it, and the activity log
+    /// never has it.
+    #[test]
+    fn an_address_holds_no_password() {
+        let store = Store::default();
+        for q in ["ftp://me:hunter2@files.example", "sftp://me:hunter2@web1/x", "S3://key:hunter2@backups", "sftp me:hunter2@web1"] {
+            let Err(said) = asked_session(&store, &json!({ "address": q })) else { panic!("{q} was taken") };
+            assert!(said.contains("password") && !said.contains("hunter2"), "{q}: {said}");
+            assert!(!without_password(q).contains("hunter2") && without_password(q).contains('@'), "{q}");
+        }
+        assert_eq!(without_password("ftp://me:pw@files.example"), "ftp://me@files.example");
+        for q in ["ftp://me@files.example", "sftp://web1/a:b@c", "sftp://[::1]:22", "me@192.0.2.15:2222", "ssh://me@web1"] {
+            assert_eq!(without_password(q), q);
+            assert!(asked_session(&store, &json!({ "address": q })).is_ok(), "{q}");
+        }
+        let s = asked_session(&store, &json!({ "address": "ftp://me@files.example/in" })).unwrap();
+        assert!(!s.1, "it's no saved session");
+        // Kept as a session the way an address tab is (`session_save` with what the tab was opened as), it's
+        // a plain Files session with nothing secret in it.
+        let (_, kept) = session_patched(&store, &json!({ "session": { "name": "files.example", "kind": serde_json::to_value(&s.0.kind).unwrap() } })).unwrap();
+        assert!(kept.kind == s.0.kind);
+        let text = toml::to_string(&Store { sessions: vec![kept], ..Default::default() }).unwrap();
+        assert!(text.contains("how = \"ftp\"") && text.contains("tls = \"none\"") && text.contains("start = \"/in\"") && !text.contains("pass"), "{text}");
     }
 
     fn a_note() -> String {

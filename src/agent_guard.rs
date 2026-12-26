@@ -832,6 +832,60 @@ mod tests {
         assert_eq!(rule(s3("http://other:9000", "", "typed-by-hand", true)), Allow, "another server");
     }
 
+    /// `open` with `sftp://`, `ftp://` or `s3://` is held to the rule of the place before anything connects:
+    /// whatever the case or the port written, and a stricter rule on a saved session that reaches it
+    /// (an SSH one, an FTP one, an S3 key with a login of its own) holds; else the default, and "ask
+    /// first" is asked before the tab exists, so nothing is asked of the server, nor of the person
+    /// for a password, until they said yes.
+    #[test]
+    fn a_typed_file_address_is_held_to_its_place() {
+        use crate::config::FtpTls;
+        let (rest, none) = (Store::default(), Tabs::new());
+        let key = |endpoint: &str, bucket: &str, rule| {
+            let target = Endpoint { port: 443, user: "AKIA".into(), credential: "login1".into(), ..Default::default() };
+            named("key", Kind::Files { how: FilesHow::S3, target, jump: None, endpoint: endpoint.into(), region: String::new(), bucket: bucket.into(), path_style: false, tls: Default::default(), start: String::new(), local: Default::default() }, rule)
+        };
+        let ftp = match sftp("Ftp.example", 21) {
+            Kind::Files { target, jump, endpoint, region, bucket, path_style, start, local, .. } => {
+                Kind::Files { how: FilesHow::Ftp, target, jump, endpoint, region, bucket, path_style, tls: FtpTls::Explicit, start, local }
+            }
+            _ => unreachable!(),
+        };
+        let store = Store { sessions: vec![named("db1", ssh("db1.example", 22), Read), named("old", ftp, Read), key("", "", Read), named("logs", s3("https://minio.lan:9000", "", "logs", true), Ask)], ..Default::default() };
+        let on = |default, address: &str| met(&store, &rest, default, &none, "open", json!({ "address": address }));
+        // The SSH session's host and port, however it is spelled, and not another port.
+        for same in ["sftp://root@db1.example", "SFTP://ROOT@DB1.Example:22", "sftp db1.example", "sftp://db1.example/var/www"] {
+            assert_eq!(on(Allow, same), Read, "{same}");
+        }
+        assert_eq!(on(Allow, "sftp://db1.example:2222"), Allow, "another port is another server");
+        // The FTP session's: plain or not is no other place, nor is the case or the written port.
+        for same in ["ftp://ftp.example", "FTP://FTP.EXAMPLE:21", "ftp://me@ftp.example/in"] {
+            assert_eq!(on(Allow, same), Read, "{same}");
+        }
+        assert_eq!((on(Allow, "ftp://ftp.example:990"), on(Allow, "ftp://other.example")), (Allow, Allow));
+        // An S3 key's rule holds for every bucket it reaches at that server, one typed after its name.
+        for same in ["s3://other", "S3://OTHER", "s3://logs-2026"] {
+            assert_eq!(on(Allow, same), Read, "{same}");
+        }
+        let store = Store { sessions: vec![named("logs", s3("https://s3.amazonaws.com", "eu-west-1", "logs", false), Ask)], ..Default::default() };
+        let on = |default, address: &str| met(&store, &rest, default, &none, "open", json!({ "address": address }));
+        assert_eq!((on(Allow, "s3://logs"), on(Allow, "s3://LOGS"), on(Allow, "s3://other")), (Ask, Ask, Allow), "a rule on one bucket closes no other");
+        // The default says what an address without a saved session does: ask first.
+        for address in ["sftp://new.example", "ftp://new.example", "s3://new"] {
+            assert_eq!((on(Ask, address), on(Read, address), on(Allow, address)), (Ask, Read, Allow), "{address}");
+        }
+    }
+
+    /// An assistant has no tool to answer what a connection asks the person: a password, a secret
+    /// key, a key or certificate to trust, plain FTP. Those questions go to the window alone.
+    #[test]
+    fn no_tool_answers_a_connection_question() {
+        for t in crate::automation::tools().as_array().unwrap() {
+            let name = t["name"].as_str().unwrap();
+            assert!(!["answer", "prompt", "approve", "trust", "accept", "confirm", "agree", "remember"].iter().any(|w| name.contains(w)), "{name}");
+        }
+    }
+
     /// "Always" holds for that tool, there, and for exactly that when that was the answer; never over
     /// "Read only".
     #[test]

@@ -291,6 +291,46 @@ Still to see:
   saved File session; two people typing in a shared editor tab at once overwrite each other; no
   undo across a reload; no line numbers or syntax colours.
 
+## File transfer tabs
+
+Seen working on Windows 11 over the webview's DevTools: a File transfer session over SFTP
+(against a throwaway SSH server), over S3 (against a local Garage server, plain HTTP, path
+style) and over FTP (against a local vsftpd, plain and with explicit TLS on a self-signed
+certificate); the two columns, the copies between them, Stop, Replace and Keep both, the bin on
+this computer, the Transfers list; the palette's `sftp://` and `ftp://` addresses (each to its
+listing, `ftp://` through its question about plain FTP) and `s3://` up to the key ID and the
+secret key questions (cancelled there: no server on the internet); an assistant's `open` with
+each, its question, `files` and `file_read` on the server's column through the test copy's own
+command line and MCP port. Still to see:
+
+- The bins on macOS and Linux (`trash` on the Trash folder and the freedesktop one): not compiled
+  here. On macOS the tests of the bin leave their items in the real Trash, because the crate
+  can't list it there.
+- macOS and Linux as a whole: the two columns, the drives list (Windows only), the delete that
+  is refused where the system has no bin (a network drive, some mounts).
+- A real UNC share (`\\nas\share`) in the left column, listed and copied, and a slow mapped
+  drive while the drives are listed.
+- A drop of files from the desktop onto a column (the rig can't make one).
+- A real AWS bucket, Cloudflare R2 and MinIO: the signature, `eu-west-1` and the other regions,
+  the 16 MB multipart upload and an aborted one, a copy over 5 GB, the clock-is-off message, a
+  key's first run with Remember ticked and the access key ID question. Host-style addresses
+  (`bucket.s3.amazonaws.com`) and https on a real S3 server (rustls) are only unit-tested.
+- An FTP server on the internet, a Windows one (IIS: the DOS-style list is only parsed from
+  samples), ProFTPD and Pure-FTPd (their links), a certificate the system vouches for, a server
+  that insists on TLS 1.3 only, names that aren't UTF-8, and the trusted fingerprints kept
+  between two computers (`Known` sync).
+- The question before plain FTP (`ftp://host` from the palette, a session set to None) and its
+  answer remembered for that host: seen against local test servers only.
+- Assistants on a File transfer tab: seen through the test copy's command line and MCP port, over
+  SFTP; not with a real assistant, S3 or FTP, nor an upload or a download.
+- `ftp://`, `sftp://` and `s3://` tabs reopened with your tabs, and an address tab kept as a
+  session (only `session_save` does that today, as for an SSH address).
+- The session editor keeping what was typed across the three ways (SFTP, S3, FTP).
+- A File transfer tab moved to a window of its own, reopened with your tabs, and a tab that was
+  open from an address saved as a session, on a second computer.
+- The two tests that start a real Tauri app (the Files tab's end-to-end ones) need a display on
+  Linux (GTK): they are built on Windows and Linux only, and nothing runs them on Linux here.
+
 ## Bug hunt of 2026-12-26
 
 About 60 fixes, most with a test of their own. Seen in the app on Windows: a sync that meets an edit asks, the cloud copy

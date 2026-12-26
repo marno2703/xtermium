@@ -1,5 +1,6 @@
 // Types mirroring the Rust side (src/config.rs, src/settings.rs) and thin command wrappers.
 
+import { type Address, addressLabel } from "./actions";
 import { alphas } from "./backdrop";
 import { invoke } from "@tauri-apps/api/core";
 import type { TabGroup } from "./groups";
@@ -743,9 +744,14 @@ export const RDP_QUALITY = [
 ];
 
 /** A session for an address typed in the palette (actions.ts `quickConnect`; automation's: src/automation.rs `quick_connect`). */
-export function addressSession(a: { type: "ssh" | "rdp" | "telnet" | "vnc"; host: string; port: number; user: string }): Session {
-  const label = `${a.user ? a.user + "@" : ""}${a.host}:${a.port}`;
-  const s = newSession(a.type, "", label);
+export function addressSession(a: Address): Session {
+  if (a.type === "sftp" || a.type === "ftp" || a.type === "s3") {
+    // A File transfer tab. FTP from here is plain: it asks before a password goes out (src/ftp.rs `agree`).
+    const s = newSession("files", "", addressLabel(a));
+    Object.assign(s.kind, { how: a.type, host: a.host, port: a.port, user: a.user, bucket: a.bucket ?? "", start: a.start ?? "", tls: a.type === "ftp" ? "none" : "explicit" });
+    return s;
+  }
+  const s = newSession(a.type, "", addressLabel(a));
   Object.assign(s.kind, { host: a.host, port: a.port }, "user" in s.kind && { user: a.user });
   return s;
 }

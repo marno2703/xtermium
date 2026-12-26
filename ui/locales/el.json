@@ -1792,5 +1792,7 @@
   "FTP password": "Κωδικός FTP",
   "FTP user": "Χρήστης FTP",
   "Access key ID": "Αναγνωριστικό κλειδιού πρόσβασης",
-  "Secret key": "Μυστικό κλειδί"
+  "Secret key": "Μυστικό κλειδί",
+  "Leave the password out of the address": "Αφήστε τον κωδικό έξω από τη διεύθυνση",
+  "xtermium asks for it when it connects": "Το xtermium τον ζητά όταν συνδέεται"
 }

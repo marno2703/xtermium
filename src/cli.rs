@@ -21,7 +21,7 @@ Terminals
   xtermium open --shell [program] [--dir <folder>]
                                          open a local shell (the default one without a program),
                                          in a folder if given
-  xtermium open --address <address>      connect without a saved session: user@host, rdp://host, …
+  xtermium open --address <address>      connect without a saved session: user@host, rdp://host, sftp://host, s3://bucket, …
   xtermium open --url <address>          open a website tab at an http(s) address
                                          --window <name>, with any of them: the window it opens
                                          in, as tabs names them, or new for a new one
@@ -68,7 +68,7 @@ or --text and the name the element shows)
                                          \"() => document.title\"; prints what it returns
   screenshot works on website tabs too (Windows).
 
-Files of an SSH tab's host, over SFTP
+Files of an SSH tab's host (SFTP), or a file transfer tab's server (SFTP, S3, FTP)
   xtermium files <tab> [path] [--limit <n>]
                                          a folder's entries (the home folder without a path)
   xtermium upload <tab> <file> [remote]  copy a file there: to a path, a folder ending in /,

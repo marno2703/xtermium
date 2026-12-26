@@ -97,7 +97,7 @@ fn summary(tool: &str, args: &Value) -> (String, Option<usize>) {
         "open" if args.get("session").is_some() => text("session").into(),
         "open" if args.get("shell").is_some() => text("shell").into(),
         "open" if args.get("url").is_some() => bare(text("url")),
-        "open" => text("address").into(),
+        "open" => crate::automation::without_password(text("address")),
         "files" => text("path").into(),
         "file_read" => text("remote").into(),
         "file_write" => return (text("remote").into(), long("text")),
@@ -261,6 +261,10 @@ mod tests {
             assert_eq!(chars, Some(secret.len()), "{tool}");
         }
         assert_eq!(summary("web_fill", &json!({ "ref": 12, "value": "x" })).0, "#12");
+        for address in ["ftp://me:hunter2@files.lan", "sftp://me:hunter2@web1/x", "s3://key:hunter2@backups"] {
+            assert!(!summary("open", &json!({ "address": address })).0.contains("hunter2"), "{address}");
+        }
+        assert_eq!(summary("open", &json!({ "address": "ftp://me@files.lan" })).0, "ftp://me@files.lan");
         let url = "https://me:hunter2@pve.lan:8006/ui?token=hunter2#hunter2";
         for (tool, args) in [("web_go", json!({ "to": url })), ("open", json!({ "url": url }))] {
             assert_eq!(summary(tool, &args), ("https://pve.lan:8006/ui?…".into(), None));
