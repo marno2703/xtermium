@@ -93,7 +93,10 @@
   /** "tiles": a pane for every ticked tab, sized to fit however many there are (broadcast ticks them all).
    *  "dynamic": panes split in two on demand (split.ts, `split`). */
   type Layout = "single" | "columns" | "rows" | "grid" | "tiles" | "dynamic";
-  type Prompt = { id: number; title: string; text: string; input: boolean | null; answer: string; remember: boolean };
+  type Prompt = { id: number; title: string; text: string; input: boolean | null; answer: string; remember: boolean; yes?: string | null; no?: string | null; /** The checkbox's words, when the backend says the answer can be kept. */ keep?: string | null };
+
+  /** Words the backend's questions bring (button labels, a checkbox's words): kept here so they are translated. */
+  const ASKED = [N_("Connect unencrypted"), N_("Remember the secret key")];
 
   /** The layouts to pick from, and their columns and rows. */
   const GRID: Record<Exclude<Layout, "tiles" | "dynamic">, [number, number]> = { single: [1, 1], columns: [2, 1], rows: [1, 2], grid: [2, 2] };
@@ -250,7 +253,10 @@
     Promise.all([opens, takes]).then(() => invoke("window_ready"));
   });
   matchMedia("(prefers-color-scheme: dark)").addEventListener("change", (e) => (systemDark = e.matches));
-  listen<Omit<Prompt, "answer" | "remember">>("prompt", (e) => prompts.push({ ...e.payload, answer: "", remember: false }));
+  listen<Omit<Prompt, "answer" | "remember"> & { remember?: string | null }>("prompt", (e) => {
+    const { remember: keep, ...rest } = e.payload;
+    prompts.push({ ...rest, keep, answer: "", remember: false });
+  });
   // Its tab closed (or its tunnel stopped) first: nobody waits for the answer.
   listen<number>("prompt-gone", ({ payload: id }) => {
     const at = prompts.findIndex((p) => p.id === id);
@@ -3338,13 +3344,18 @@
       </div>
       {#if p.input !== null}
         <input type={p.input ? "password" : "text"} bind:value={p.answer} {@attach (el) => el.focus()} onkeydown={(e) => e.key === "Enter" && (e.preventDefault(), answer(true))} />
-        {#if p.input && p.title === "Password"}
+        {#if p.input && p.keep}
+          <label class="check"><input type="checkbox" bind:checked={p.remember} />{_(p.keep)}</label>
+        {:else if p.input && p.title === "Password"}
           <label class="check"><input type="checkbox" bind:checked={p.remember} />{_("Remember the password")}</label>
         {/if}
         <div class="row"><button class="primary" onclick={() => answer(true)}>{_("Continue")}</button><button onclick={() => answer(false)}>{_("Cancel")}</button></div>
       {:else if p.title === "Touch your security key"}
         <!-- Nothing to answer here, only on the key (fido.rs): it closes by itself once touched. -->
         <div class="row"><Icon name="loader-alt" spin /><span class="weak grow">{_("Waiting for the security key…")}</span><button onclick={() => answer(false)}>{_("Cancel")}</button></div>
+      {:else if p.yes && p.no}
+        <!-- A question that sets its own buttons is one where yes costs something: Enter takes the no. -->
+        <div class="row"><button data-enter {@attach (el) => el.focus()} onclick={() => answer(false)}>{_(p.no)}</button><button onclick={() => answer(true)}>{_(p.yes)}</button></div>
       {:else}
         <!-- Enter trusts a host, server or BMC seen for the first time, as ssh's "yes" does (the
              owner's call), and the new key of one that changed, whose question shows the old and

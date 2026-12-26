@@ -1786,5 +1786,7 @@
   "Leave the user name out of the server address. The access key ID has its own field.": "Retirez le nom d'utilisateur de l'adresse du serveur. L'ID de clé d'accès a son propre champ.",
   "The server address is just a name and a port. The bucket has its own field.": "L'adresse du serveur n'est qu'un nom et un port. Le bucket a son propre champ.",
   "{n} names in this folder can't be shown.": "{n} noms de ce dossier ne peuvent pas être affichés.",
-  "Sends the password unencrypted": "Envoie le mot de passe sans chiffrement"
+  "Sends the password unencrypted": "Envoie le mot de passe sans chiffrement",
+  "Connect unencrypted": "Se connecter sans chiffrement",
+  "Remember the secret key": "Retenir la clé secrète"
 }

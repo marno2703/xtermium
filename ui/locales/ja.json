@@ -1786,5 +1786,7 @@
   "Leave the user name out of the server address. The access key ID has its own field.": "サーバーのアドレスにユーザー名は入れないでください。アクセスキー ID には専用の欄があります。",
   "The server address is just a name and a port. The bucket has its own field.": "サーバーのアドレスは名前とポートだけです。バケットには専用の欄があります。",
   "{n} names in this folder can't be shown.": "このフォルダー内の {n} 件の名前は表示できません。",
-  "Sends the password unencrypted": "パスワードを暗号化せずに送ります"
+  "Sends the password unencrypted": "パスワードを暗号化せずに送ります",
+  "Connect unencrypted": "暗号化せずに接続",
+  "Remember the secret key": "シークレットキーを記憶する"
 }

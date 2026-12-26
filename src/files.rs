@@ -843,17 +843,26 @@ impl Fs {
             Fs::S3(_) => Ok(false),
             // Servers differ on a rename onto a name that is there: the old one is put aside, and gone only once the new one is in.
             Fs::Ftp(f) => {
-                let aside = format!("{to}.xtermium-old");
-                if f.stat(&aside, false).await?.is_some() {
-                    return Err(format!("{aside} is there already: delete it first"));
+                // A name that is taken is never used: the next free one.
+                let mut aside = None;
+                for i in 0..10 {
+                    let name = if i == 0 { format!("{to}.xtermium-old") } else { format!("{to}.xtermium-old{i}") };
+                    if f.stat(&name, false).await?.is_none() {
+                        aside = Some(name);
+                        break;
+                    }
                 }
+                let aside = aside.ok_or_else(|| format!("{to}.xtermium-old and the next nine names are taken: delete them first"))?;
                 f.rename(to, &aside).await?;
                 match f.rename(from, to).await {
-                    Ok(()) => f.remove(&aside).await.map(|()| true),
-                    Err(e) => {
-                        let _ = f.rename(&aside, to).await;
-                        Err(e)
-                    }
+                    Ok(()) => match f.remove(&aside).await {
+                        Ok(()) => Ok(true),
+                        Err(e) => Err(format!("{to} was replaced, but the old file couldn't be removed: it is left as {aside} ({e})")),
+                    },
+                    Err(e) => match f.rename(&aside, to).await {
+                        Ok(()) => Err(e),
+                        Err(back) => Err(format!("{e}. The old file couldn't be put back either: it is now {aside} ({back})")),
+                    },
                 }
             }
             // A rename here takes the place of a file that is there, on every system.
@@ -1475,6 +1484,9 @@ async fn same_file(from: &Arc<Fs>, to: &Arc<Fs>, path: &str, e: &Entry, dst: &st
             }
         },
         (_, Fs::Local) => false,
+        // Two columns on one FTP server, each with its own login, can't be told apart by size and time (the
+        // time is often unknown): the same path is the same file.
+        (Fs::Ftp(a), Fs::Ftp(b)) if a.server() == b.server() => path.trim_matches('/') == dst.trim_matches('/'),
         // (A time that isn't known, as an FTP listing's often isn't, tells nothing.)
         _ => there.secs != 0 && (there.size, there.secs) == (e.size, e.secs),
     }
@@ -1791,7 +1803,7 @@ impl Browser {
                     (None, Some(p)) => (p, false, true),
                     (None, None) => {
                         let text = format!("{note}Secret key for {user} at {place}:");
-                        match prompt.ask("Secret key", text, true).await {
+                        match prompt.ask_remember("Secret key", text, true, "Remember the secret key").await {
                             Some((p, r)) => (p, r, false),
                             None => return Err("cancelled".to_string()),
                         }
@@ -1848,7 +1860,7 @@ impl Browser {
                 let (secret, remember, kept) = match (shared.take(), stored.take()) {
                     (Some(p), _) => (p, false, false),
                     (None, Some(p)) => (p, false, true),
-                    (None, None) => match prompt.ask("Password", format!("{note}Password for {user} at {place}:"), true).await {
+                    (None, None) => match prompt.ask_remember("FTP password", format!("{note}Password for {user} at {place}:"), true, "Remember the password").await {
                         Some((p, r)) => (p, r, false),
                         None => return Err("cancelled".to_string()),
                     },
@@ -2125,7 +2137,16 @@ impl Browser {
     /// `from`: the panel a paste takes its files from, when that isn't this one.
     pub fn cmd(&self, c: Cmd, from: Option<Browser>) {
         match c {
-            Cmd::Cd { path } => self.run(|_, _| async { Ok(()) }, Some(path)),
+            Cmd::Cd { path } => {
+                // Looking again (Refresh is a Cd) is how a column that was told the server is busy comes back.
+                {
+                    let mut st = self.state.lock().unwrap();
+                    if st.error.ends_with(ftp::BUSY_SAYS) {
+                        st.error.clear();
+                    }
+                }
+                self.run(|_, _| async { Ok(()) }, Some(path))
+            }
             Cmd::Open { path } => {
                 let Some(fs) = self.state.lock().unwrap().fs.clone() else { return };
                 let b = self.clone();
@@ -2327,7 +2348,7 @@ impl Browser {
                 };
                 let tick = || b.publish_progress();
                 tick();
-                let r = job.run(&fs, path, &Meter::new(&done, &total, &tick).until(&stop, &over)).await;
+                let r = ftp::JOB.scope(true, job.run(&fs, path, &Meter::new(&done, &total, &tick).until(&stop, &over))).await;
                 // One word, whatever else went wrong on the way.
                 let r = if r.is_err() && stop.load(Relaxed) { Err(STOPPED.into()) } else { r };
                 // What's gone, or has moved, is seen in the listing: only a failure keeps its row.
@@ -3868,6 +3889,51 @@ mod ftp_tests {
         assert!(not_a_share(&f, "/").is_err() && not_a_share(&f, "/a").is_ok());
     }
 
+    async fn on_stub(o: crate::ftp::tests::Opts) -> Arc<Fs> {
+        use crate::ftp::tests::{answers, ftp, stub};
+        let s = stub(o).await;
+        let (p, _) = answers(vec![true]);
+        let f = ftp(&s, FtpTls::None);
+        f.start(&p).await.unwrap();
+        Arc::new(Fs::Ftp(Box::new(f)))
+    }
+
+    #[tokio::test]
+    async fn a_replace_says_where_the_old_file_is_when_it_cannot_put_it_back() {
+        use std::sync::atomic::AtomicUsize;
+        // Worked, but the old file wouldn't go: said, with where it is.
+        let fs = on_stub(crate::ftp::tests::Opts { dele_fails: true, ..Default::default() }).await;
+        let e = fs.rename_over("/a", "/b").await.unwrap_err();
+        assert!(e.contains("/b was replaced") && e.contains("left as /b.xtermium-old"), "{e}");
+        // The rename fails and the old file goes back: only the rename's own failure.
+        let fs = on_stub(crate::ftp::tests::Opts { rnto_b_fails: Arc::new(AtomicUsize::new(1)), ..Default::default() }).await;
+        assert_eq!(fs.rename_over("/a", "/b").await.unwrap_err(), "Rename failed.");
+        // The rename fails and the old file can't go back: where it is now.
+        let fs = on_stub(crate::ftp::tests::Opts { rnto_b_fails: Arc::new(AtomicUsize::new(9)), ..Default::default() }).await;
+        let e = fs.rename_over("/a", "/b").await.unwrap_err();
+        assert!(e.contains("couldn't be put back") && e.contains("it is now /b.xtermium-old"), "{e}");
+        // A name taken by an earlier aside file is never used.
+        let fs = on_stub(crate::ftp::tests::Opts { list_lines: vec!["-rw-r--r-- 1 u g 7 Jan  5 12:01 b.xtermium-old".into()], ..Default::default() }).await;
+        assert!(fs.rename_over("/a", "/b").await.unwrap());
+        let fs = on_stub(crate::ftp::tests::Opts { list_lines: vec!["-rw-r--r-- 1 u g 7 Jan  5 12:01 b.xtermium-old".into()], dele_fails: true, ..Default::default() }).await;
+        assert!(fs.rename_over("/a", "/b").await.unwrap_err().contains("left as /b.xtermium-old1"));
+    }
+
+    #[test]
+    fn two_columns_on_one_ftp_server_are_told_by_their_path() {
+        let one = |user: &str| Arc::new(Fs::Ftp(Box::new(Ftp::new("Same.example", 21, FtpTls::Explicit, user, String::new()).unwrap())));
+        let (a, b) = (one("x"), one("y"));
+        let e = Entry { name: "f".into(), size: 5, ..Default::default() };
+        let there = Entry { name: "f".into(), size: 5, ..Default::default() };
+        let run = |a: Arc<Fs>, b: Arc<Fs>, p: &'static str, q: &'static str| {
+            let (e, there) = (e.clone(), there.clone());
+            async move { same_file(&a, &b, p, &e, q, &there).await }
+        };
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        assert!(rt.block_on(run(a.clone(), b.clone(), "/d/f", "/d/f")), "one file by two logins");
+        assert!(!rt.block_on(run(a, b, "/d/f", "/d/g")));
+    }
+
     /// `XT_FTP=<user>:<password>@<host>:<port> XT_FTP_TLS=explicit|implicit|none XT_FTP_ROOT=<the server's folder>
     /// cargo test ftp_live -- --ignored --nocapture`. The server's folder holds `real/precious` and `walk/` with a
     /// link `lnk` to `../real` and a file `f.txt`; a wrong password is tried too.
@@ -3932,6 +3998,8 @@ mod ftp_tests {
         println!("up lists {:?}", names(&shown));
         assert!(fs.stat(&format!("{up}/nowhere/x"), false).await.unwrap().is_none() && fs.stat(&format!("{up}/nothing"), false).await.unwrap().is_none());
         assert_eq!(fs.stat(&format!("{up}/Sub/deep/big.bin"), false).await.unwrap().unwrap().size, big.len() as u64);
+        // A name that differs only by case counts as taken, whatever the server does.
+        assert!(fs.stat(&format!("{top}/UP"), false).await.unwrap().is_some());
         let back = dir.join("back").to_string_lossy().into_owned();
         copy_tree(&fs, &here, &up, &back, false, &m).await.unwrap().verdict(String::new()).unwrap();
         assert!(std::fs::read(dir.join("back/Sub/deep/big.bin")).unwrap() == big, "what came back differs");

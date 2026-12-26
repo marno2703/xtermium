@@ -1786,5 +1786,7 @@
   "Leave the user name out of the server address. The access key ID has its own field.": "اترك اسم المستخدم خارج عنوان الخادم. لمعرّف مفتاح الوصول حقل خاص به.",
   "The server address is just a name and a port. The bucket has its own field.": "عنوان الخادم هو اسم ومنفذ فقط. للحاوية (bucket) حقل خاص بها.",
   "{n} names in this folder can't be shown.": "تعذّر عرض {n} من الأسماء في هذا المجلد.",
-  "Sends the password unencrypted": "يرسل كلمة المرور دون تشفير"
+  "Sends the password unencrypted": "يرسل كلمة المرور دون تشفير",
+  "Connect unencrypted": "الاتصال دون تشفير",
+  "Remember the secret key": "تذكّر المفتاح السري"
 }

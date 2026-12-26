@@ -1786,5 +1786,7 @@
   "Leave the user name out of the server address. The access key ID has its own field.": "Αφήστε το όνομα χρήστη έξω από τη διεύθυνση του διακομιστή. Το αναγνωριστικό του κλειδιού πρόσβασης έχει δικό του πεδίο.",
   "The server address is just a name and a port. The bucket has its own field.": "Η διεύθυνση του διακομιστή είναι μόνο όνομα και θύρα. Το bucket έχει δικό του πεδίο.",
   "{n} names in this folder can't be shown.": "{n} ονόματα σε αυτόν τον φάκελο δεν μπορούν να εμφανιστούν.",
-  "Sends the password unencrypted": "Στέλνει τον κωδικό χωρίς κρυπτογράφηση"
+  "Sends the password unencrypted": "Στέλνει τον κωδικό χωρίς κρυπτογράφηση",
+  "Connect unencrypted": "Σύνδεση χωρίς κρυπτογράφηση",
+  "Remember the secret key": "Απομνημόνευση του μυστικού κλειδιού"
 }

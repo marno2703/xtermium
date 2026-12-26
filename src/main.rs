@@ -1385,18 +1385,23 @@ fn ssh_key_delete(name: String) -> Res<()> {
 
 /// Trusted SSH host keys and RDP server keys.
 #[tauri::command]
-fn known_keys() -> Res<config::Known> {
-    config::Known::with(|k| k.clone()).map_err(fail)
+fn known_keys() -> Res<serde_json::Value> {
+    let mut known = serde_json::to_value(config::Known::with(|k| k.clone()).map_err(fail)?).map_err(|e| e.to_string())?;
+    // What was agreed on this computer alone (config.rs `plain_list`), shown beside the keys.
+    known["ftp_plain"] = serde_json::json!(config::plain_list());
+    Ok(known)
 }
 
 #[tauri::command]
 fn forget_key(kind: String, id: String) -> Res<()> {
+    if kind == "ftp_plain" {
+        return config::plain_forget(&id).map_err(fail);
+    }
     config::Known::with(|k| {
         match kind.as_str() {
             "rdp" => drop(k.rdp.remove(&id)),
             "https" => drop(k.https.remove(&id)),
             "ftp" => drop(k.ftp.remove(&id)),
-            "ftp_plain" => drop(k.ftp_plain.remove(&id)),
             "ca" => drop(k.ca.remove(&id)),
             _ => drop(k.ssh.remove(&id)),
         };
@@ -2632,6 +2637,9 @@ struct PromptMsg {
     title: String,
     text: String,
     input: Option<bool>,
+    yes: Option<String>,
+    no: Option<String>,
+    remember: Option<String>,
 }
 
 /// Commands answer xtermium's own windows only (ui/main.ts `ownWindow`), never a website tab's view
@@ -2778,7 +2786,7 @@ fn main() {
             std::thread::spawn(move || {
                 for (id, req) in (1..).zip(prompts) {
                     replies.lock().unwrap().insert(id, req.reply);
-                    let _ = handle.emit("prompt", PromptMsg { id, title: req.title, text: req.text, input: req.input });
+                    let _ = handle.emit("prompt", PromptMsg { id, title: req.title, text: req.text, input: req.input, yes: req.extra.yes, no: req.extra.no, remember: req.extra.remember });
                     // Nobody waits for the answer any more (its tab closed, its tunnel stopped):
                     // the question leaves the screen.
                     let (replies, handle) = (replies.clone(), handle.clone());

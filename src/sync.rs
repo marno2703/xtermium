@@ -645,8 +645,7 @@ impl Device {
             && k.ca.is_empty()
             && k.rdp.is_empty()
             && k.https.is_empty()
-            && k.ftp.is_empty()
-            && k.ftp_plain.is_empty())
+            && k.ftp.is_empty())
     }
 }
 

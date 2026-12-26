@@ -1021,7 +1021,7 @@ fn sweep(base: &Path) {
 static KEY: Mutex<Option<Key>> = Mutex::new(None);
 
 /// Encrypted files: `<name>.xtm` in the config dir.
-const FILES: [&str; 12] = ["sessions", "settings", "known", "tabs", "sync", "logins", "background", "automation-cert", "lock", "reach", "agent-log", "handoffs"];
+const FILES: [&str; 13] = ["sessions", "settings", "known", "tabs", "sync", "logins", "background", "automation-cert", "lock", "reach", "agent-log", "handoffs", "ftp-plain"];
 
 /// Every encrypted file there can be: `FILES`, and the workspaces' own backgrounds
 /// (`background-<workspace id>`, `Settings::background_of`).
@@ -1720,9 +1720,6 @@ pub struct Known {
     /// `host:port` → SHA-256 of the certificate of an FTP server the system's roots don't vouch for (ftp.rs)
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ftp: BTreeMap<String, String>,
-    /// `host:port` of FTP servers the person agreed to send a password to unencrypted (ftp.rs `agree`)
-    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
-    pub ftp_plain: std::collections::BTreeSet<String>,
     /// Certificate authorities the person added for SSH servers: `algorithm base64` → the hosts
     /// each may vouch for, `*.example.com,!old.example.com` (certs.rs)
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1751,6 +1748,57 @@ impl Known {
         }
         Ok(r)
     }
+}
+
+// ---- FTP servers the person agreed to send a password to unencrypted ----
+
+static PLAIN: Mutex<()> = Mutex::new(());
+
+/// The `host:port` of every FTP server this computer's person said yes to. A file of its own
+/// (`ftp-plain.xtm`), not part of `Known`: an agreement given on one computer is not given on the
+/// others, so it is never synced, exported or counted as data, and a sync that brings another
+/// computer's keys leaves it alone.
+pub fn plain_list() -> Vec<String> {
+    let _one = PLAIN.lock().unwrap();
+    plain_read()
+}
+
+fn plain_read() -> Vec<String> {
+    #[derive(Deserialize, Default)]
+    struct Kept {
+        #[serde(default)]
+        ids: Vec<String>,
+    }
+    read("ftp-plain").ok().and_then(|t| toml::from_str::<Kept>(&t).ok()).unwrap_or_default().ids
+}
+
+fn plain_write(ids: &[String]) -> Result<()> {
+    #[derive(Serialize)]
+    struct Kept<'a> {
+        ids: &'a [String],
+    }
+    write("ftp-plain", &toml::to_string(&Kept { ids })?)
+}
+
+pub fn plain_known(id: &str) -> bool {
+    plain_list().iter().any(|i| i == id)
+}
+
+pub fn plain_allow(id: &str) -> Result<()> {
+    let _one = PLAIN.lock().unwrap();
+    let mut ids = plain_read();
+    if !ids.iter().any(|i| i == id) {
+        ids.push(id.into());
+        plain_write(&ids)?;
+    }
+    Ok(())
+}
+
+pub fn plain_forget(id: &str) -> Result<()> {
+    let _one = PLAIN.lock().unwrap();
+    let mut ids = plain_read();
+    ids.retain(|i| i != id);
+    plain_write(&ids)
 }
 
 // ---- the workspace in use, and passwords remembered when asked for (Settings > Saved logins) ----
@@ -2074,14 +2122,28 @@ mod tests {
     fn known_keeps_ftp_trust_and_old_stores_still_load() {
         // A store from before FTP has no such fields, and writes none back while it has nothing in them.
         let old: Known = toml::from_str("[ssh]\n\"h:22\" = \"ssh-ed25519 AAAA\"\n[rdp]\n").unwrap();
-        assert!(old.ftp.is_empty() && old.ftp_plain.is_empty());
+        assert!(old.ftp.is_empty());
         let text = toml::to_string(&old).unwrap();
         assert!(!text.contains("ftp"), "{text}");
         let mut k = Known::default();
         k.ftp.insert("h:21".into(), "ab".repeat(32));
-        k.ftp_plain.insert("h:21".into());
         let back: Known = toml::from_str(&toml::to_string(&k).unwrap()).unwrap();
-        assert!(back.ftp == k.ftp && back.ftp_plain == k.ftp_plain);
+        assert!(back.ftp == k.ftp, "fingerprints go on syncing like rdp's");
+    }
+
+    #[test]
+    fn the_unencrypted_agreement_stays_on_this_computer() {
+        set_key([7; 32]);
+        plain_allow("plain-test.example:21").unwrap();
+        // Not in Known, so not in what sync sends, an export, a backup, or `has_data`.
+        let sent = Known::with(|k| toml::to_string(k).unwrap()).unwrap();
+        assert!(!sent.contains("plain-test"), "{sent}");
+        // A sync that brings another computer's Known replaces ours; the agreement stays.
+        Known::with(|k| *k = Known::default()).unwrap();
+        assert!(plain_known("plain-test.example:21"));
+        assert!(files().contains(&"ftp-plain".to_string()), "it is sealed and re-sealed with the other files");
+        plain_forget("plain-test.example:21").unwrap();
+        assert!(!plain_known("plain-test.example:21"));
     }
 
     #[test]

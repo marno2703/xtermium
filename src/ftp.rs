@@ -11,6 +11,13 @@
 //! refuses `AUTH TLS` gets no `USER`. Data connections are encrypted too and verified the same way as
 //! the control one.
 //!
+//! A certificate pinned in `Known.ftp` is accepted by its fingerprint alone: no name or date is
+//! checked (as for an RDP server or a BMC), so a renewed one asks again. TLS is 1.2 (a server that
+//! wants each data connection to reuse the control session can't be given a TLS 1.3 ticket twice),
+//! and a server that takes only 1.3 is told so. A name holding a `\` isn't shown (a Windows server
+//! takes it for a folder), and a folder holding one can't be copied or deleted: a walk stops.
+//! What isn't a job waits a few seconds for the connection and is told the server is busy.
+//!
 //! The password is never in an error or a prompt. (suppaftp traces its commands, `PASS` too, through
 //! the `log` crate; the app installs no logger. If one is ever installed, keep it below trace.)
 
@@ -438,11 +445,12 @@ pub struct Ftp {
 
 /// Runs `body` on the connection (named `c` in it), on one made now if there is none: a command. A
 /// server that closed an idle connection (421, or hung up) is connected to again once, without a
-/// word. (A macro and not a closure: an async closure here makes every future that holds one
+/// word. (That retry can answer a false failure: a command that took effect before its answer was
+/// lost, a delete say, is sent again and the server says there is nothing to delete.) (A macro and not a closure: an async closure here makes every future that holds one
 /// "not general enough" to be sent between threads.)
 macro_rules! run {
     ($self:ident, $c:ident => $body:expr) => {{
-        let mut g = $self.conn.lock().await;
+        let mut g = $self.grab().await?;
         let mut again = true;
         loop {
             let (mut $c, new) = match g.take() {
@@ -472,7 +480,7 @@ macro_rules! run {
 /// connection is out of the lock while it runs.)
 macro_rules! once {
     ($self:ident, $c:ident => $body:expr) => {{
-        let mut g = $self.conn.lock().await;
+        let mut g = $self.grab().await?;
         let mut $c = match g.take() {
             Some(c) => c,
             None => $self.connect(None).await.map_err(|e| $self.clean(e.say()))?,
@@ -490,6 +498,19 @@ macro_rules! once {
 
 const GAP: u64 = 30;
 
+/// How long what isn't a job waits for the connection while a transfer holds it.
+#[cfg(not(test))]
+const BUSY: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const BUSY: Duration = Duration::from_millis(400);
+
+tokio::task_local! {
+    /// Set while a job of the Transfers list runs: it waits its turn for the connection as long as it takes.
+    pub static JOB: bool;
+}
+
+pub const BUSY_SAYS: &str = "this server is busy with a transfer; try again when it has finished";
+
 impl Ftp {
     pub fn new(host: &str, port: u16, tls: FtpTls, user: &str, secret: String) -> Result<Ftp, String> {
         let host = host.trim();
@@ -502,6 +523,21 @@ impl Ftp {
         line_ok(user).and_then(|()| line_ok(&secret)).map_err(|_| "a user name or a password with a line break in it can't go to an FTP server".to_string())?;
         let pin = Known::with(|k| k.ftp.get(&format!("{}:{port}", host.to_lowercase())).cloned()).ok().flatten();
         Ok(Ftp { host: host.into(), port, tls, user: user.into(), secret, pin: Mutex::new(pin), refused: AtomicBool::new(false), home: Default::default(), conn: Default::default() })
+    }
+
+    /// The connection. A job queues for it as long as it takes; a listing, a look or an assistant's
+    /// tool waits a few seconds and then says the server is busy (the column lists again by itself
+    /// when the job is over, or at Refresh).
+    async fn grab(&self) -> Result<tokio::sync::MutexGuard<'_, Option<Conn>>, String> {
+        if JOB.try_with(|j| *j).unwrap_or(false) {
+            return Ok(self.conn.lock().await);
+        }
+        tokio::time::timeout(BUSY, self.conn.lock()).await.map_err(|_| BUSY_SAYS.to_string())
+    }
+
+    /// `host:port` of the server, whoever logs in.
+    pub fn server(&self) -> String {
+        self.id()
     }
 
     /// `host:port`, as `Known` keeps a server.
@@ -526,14 +562,15 @@ impl Ftp {
             return Ok(());
         }
         let id = self.id();
-        if Known::with(|k| k.ftp_plain.contains(&id)).unwrap_or(false) {
+        if crate::config::plain_known(&id) {
             return Ok(());
         }
-        let text = format!("This server takes your password unencrypted, and your files too: anyone on the way can read them.\n\n{id}\n\nConnect anyway?");
-        if !prompt.confirm("Unencrypted FTP", text).await {
+        let text = format!("This server takes your password unencrypted, and your files too: anyone on the way can read them.\n\n{id}");
+        // Its own buttons, with Cancel the one Enter takes: yes here costs something.
+        if !prompt.confirm_with("Unencrypted FTP", text, "Connect unencrypted", "Cancel").await {
             return Err("cancelled".into());
         }
-        Known::with(|k| k.ftp_plain.insert(id)).map_err(|e| e.to_string())?;
+        crate::config::plain_allow(&id).map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -549,7 +586,7 @@ impl Ftp {
 
     async fn connect(&self, ask: Option<&Prompter>) -> Result<Conn, Fail> {
         // What is settled before a byte goes out: plain only where the person agreed.
-        if self.tls == FtpTls::None && !Known::with(|k| k.ftp_plain.contains(&self.id())).unwrap_or(false) {
+        if self.tls == FtpTls::None && !crate::config::plain_known(&self.id()) {
             return Err(Fail::Msg("this server takes your password unencrypted, and that isn't agreed to".into()));
         }
         let seen: Arc<Mutex<Option<String>>> = Default::default();
@@ -595,6 +632,10 @@ impl Ftp {
             (Some(fp), _) => Fail::Cert(fp),
             // The server said no to AUTH TLS, PBSZ or PROT P: no USER has gone, and nothing falls back.
             (None, FtpError::UnexpectedResponse(r)) if answer(&r).0 != 421 => Fail::Msg("this server refused encryption".into()),
+            // A server that takes only TLS 1.3 sends a protocol_version alert to our 1.2 hello.
+            (None, FtpError::SecureError(s)) if s.to_lowercase().contains("protocolversion") || s.to_lowercase().contains("protocol version") => {
+                Fail::Msg("this server only takes TLS 1.3, which FTP in xtermium doesn't use yet".into())
+            }
             (None, e) => fail(e),
         };
         let connector = || {
@@ -731,29 +772,32 @@ impl Ftp {
         }
         let ((mut items, hidden), by_facts) = match done {
             Some(d) => d,
-            None => {
-                // `-a` shows what starts with a dot, which some servers leave out; one that takes it for a name says no.
-                let bytes = match Self::data(c, "LIST -a").await {
-                    Ok(b) => b,
-                    Err(Fail::No(..)) => Self::data(c, "LIST").await?,
-                    Err(e) => return Err(e),
-                };
-                (read_list(&bytes, false), false)
-            }
+            None => (read_list(&Self::long(c).await?, false), false),
         };
         if links && by_facts && !items.iter().any(|i| i.link) {
-            // ProFTPD and others show a link as what it leads to, unless set to say otherwise.
-            if let Ok(bytes) = Self::data(c, "LIST -a").await {
-                let (seen, _) = read_list(&bytes, false);
-                for l in seen.iter().filter(|l| l.link) {
-                    if let Some(i) = items.iter_mut().find(|i| i.name == l.name) {
-                        i.link = true;
-                        i.dir = false;
-                    }
+            // ProFTPD and others show a link as what it leads to, unless set to say otherwise. A walk
+            // that can't find out what is a link doesn't go on: it would go through one.
+            let (seen, odd) = read_list(&Self::long(c).await?, false);
+            if odd > 0 {
+                return Err(Fail::Msg(format!("{odd} line{} of the server's LIST can't be read, so what is a link can't be told", if odd == 1 { "" } else { "s" })));
+            }
+            for l in seen.iter().filter(|l| l.link) {
+                if let Some(i) = items.iter_mut().find(|i| i.name == l.name) {
+                    i.link = true;
+                    i.dir = false;
                 }
             }
         }
         Ok((items, hidden))
+    }
+
+    /// `LIST` of the folder the connection is in. `-a` shows what starts with a dot, which some
+    /// servers leave out; one that takes it for a name says no.
+    async fn long(c: &mut Conn) -> Result<Vec<u8>, Fail> {
+        match Self::data(c, "LIST -a").await {
+            Err(Fail::No(..)) => Self::data(c, "LIST").await,
+            other => other,
+        }
     }
 
     /// What a command that answers on the data connection sends, whole, or an error: a listing cut
@@ -789,13 +833,23 @@ impl Ftp {
             return Ok(Some(Item { dir: true, ..Default::default() }));
         }
         let dir = if dir.is_empty() { "/" } else { dir };
-        // A folder that isn't there (the server says no to going into it) has nothing in it.
         let listed = run!(self, c => match within(GAP, c.s.cwd(dir)).await {
             Ok(()) => Self::contents(&mut c, links).await.map(Some),
             Err(Fail::No(..)) => Ok(None),
             Err(e) => Err(e),
         })?;
-        let found = listed.and_then(|(items, _)| items.into_iter().find(|i| i.name == name));
+        let Some((items, _)) = listed else {
+            // The server said no to going into the folder: that is "nothing there" only if its own folder
+            // doesn't list it (a name that differs by case counts as listed). A folder you may not enter,
+            // or a server that won't say, is an error, never an empty place to write into.
+            if self.listed_in_its_folder(dir).await? {
+                return Err(format!("{dir} can't be opened on the server"));
+            }
+            return Ok(None);
+        };
+        // A name that differs only by case counts as taken (IIS ignores case): never "nothing there".
+        let found = items.iter().position(|i| i.name == name).or_else(|| items.iter().position(|i| i.name.to_lowercase() == name.to_lowercase()));
+        let found = found.map(|i| items[i].clone());
         let Some(mut item) = found else { return Ok(None) };
         // LIST has no zone: a file's time, where the server can say it in UTC.
         if item.secs == 0 && !item.dir && !item.link {
@@ -805,6 +859,18 @@ impl Ftp {
             }
         }
         Ok(Some(item))
+    }
+
+    /// Whether the folder `dir` is in its parent's list (any case).
+    async fn listed_in_its_folder(&self, dir: &str) -> Result<bool, String> {
+        let p = dir.trim_end_matches('/');
+        let Some((up, name)) = p.rsplit_once('/') else { return Ok(true) };
+        if name.is_empty() {
+            return Ok(true);
+        }
+        let up = if up.is_empty() { "/" } else { up };
+        let (items, _) = self.list(up).await?;
+        Ok(items.iter().any(|i| i.name.to_lowercase() == name.to_lowercase()))
     }
 
     // ---- changes ----
@@ -894,7 +960,7 @@ impl Ftp {
 
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use tokio::io::{AsyncBufReadExt, BufReader};
@@ -962,27 +1028,43 @@ mod tests {
     // ---- a stub server ----
 
     #[derive(Clone, Default)]
-    struct Opts {
-        refuse_auth: bool,
-        tls: bool,
-        wrong_password: bool,
+    pub(crate) struct Opts {
+        pub(crate) refuse_auth: bool,
+        pub(crate) tls: bool,
+        pub(crate) wrong_password: bool,
         /// The first session hangs up when it gets PWD.
-        drop_first_pwd: bool,
+        pub(crate) drop_first_pwd: bool,
         /// TLS from the first byte.
-        implicit: bool,
+        pub(crate) implicit: bool,
         /// PROT P gets a no.
-        refuse_prot: bool,
+        pub(crate) refuse_prot: bool,
+        /// The TLS server takes only 1.3.
+        pub(crate) tls13_only: bool,
+        /// What `LIST` says (default: one file).
+        pub(crate) list_lines: Vec<String>,
+        /// `LIST` gets a 550.
+        pub(crate) list_fails: bool,
+        /// FEAT lists MLST, and `MLSD` answers with a file `m.txt` (what it says of links: nothing).
+        pub(crate) mlst: bool,
+        /// `CWD` of these paths gets a 550.
+        pub(crate) cwd_refuses: Vec<String>,
+        /// How many `RNTO /b` get a 550 (the rest are fine).
+        pub(crate) rnto_b_fails: Arc<AtomicUsize>,
+        /// `DELE` gets a 550.
+        pub(crate) dele_fails: bool,
+        /// `RETR` sends a little and then waits for this before it ends.
+        pub(crate) hold: Arc<tokio::sync::Notify>,
     }
 
-    struct Stub {
-        port: u16,
+    pub(crate) struct Stub {
+        pub(crate) port: u16,
         log: Arc<Mutex<Vec<String>>>,
         sessions: Arc<AtomicUsize>,
         cert: Vec<u8>,
     }
 
     impl Stub {
-        fn said(&self, verb: &str) -> usize {
+        pub(crate) fn said(&self, verb: &str) -> usize {
             self.log.lock().unwrap().iter().filter(|l| l.as_str() == verb).count()
         }
     }
@@ -1014,7 +1096,17 @@ mod tests {
                 "USER" => "331 Password please.\r\n".into(),
                 "PASS" if o.wrong_password => "530 Login incorrect.\r\n".into(),
                 "PASS" => "230 Welcome.\r\n".into(),
+                "FEAT" if o.mlst => "211-Features:\r\n UTF8\r\n MLST type*;size*;modify*;\r\n211 End\r\n".into(),
                 "FEAT" => "211-Features:\r\n UTF8\r\n211 End\r\n".into(),
+                "CWD" if o.cwd_refuses.iter().any(|p| line == format!("CWD {p}")) => "550 Failed to change directory.\r\n".into(),
+                "RNFR" => "350 Ready.\r\n".into(),
+                "RNTO" if line == "RNTO /b" && o.rnto_b_fails.load(SeqCst) > 0 => {
+                    o.rnto_b_fails.fetch_sub(1, SeqCst);
+                    "550 Rename failed.\r\n".into()
+                }
+                "RNTO" => "250 Renamed.\r\n".into(),
+                "DELE" if o.dele_fails => "550 Can't delete.\r\n".into(),
+                "DELE" => "250 Deleted.\r\n".into(),
                 "PROT" if o.refuse_prot => "534 No private data.\r\n".into(),
                 "TYPE" | "PBSZ" | "PROT" | "OPTS" | "CWD" => "200 Ok.\r\n".replace("200", if verb == "CWD" { "250" } else { "200" }),
                 // (The first PWD is the session's own, to know its home.)
@@ -1031,10 +1123,27 @@ mod tests {
                     // An address that is another computer's: not to be gone to.
                     format!("227 Entering Passive Mode (10,255,255,1,{},{}).\r\n", p / 256, p % 256)
                 }
-                "LIST" => {
+                "LIST" if o.list_fails => "550 No listing.\r\n".into(),
+                "LIST" | "MLSD" => {
                     w.write_all(b"150 Here it comes.\r\n").await.unwrap();
                     let (mut d, _) = data.take().unwrap().accept().await.unwrap();
-                    d.write_all(b"-rw-r--r-- 1 u g 7 Jan  5 12:01 one.txt\r\n").await.unwrap();
+                    if verb == "MLSD" {
+                        d.write_all(b"type=file;size=1; m.txt\r\n").await.unwrap();
+                    } else if o.list_lines.is_empty() {
+                        d.write_all(b"-rw-r--r-- 1 u g 7 Jan  5 12:01 one.txt\r\n").await.unwrap();
+                    } else {
+                        for l in &o.list_lines {
+                            d.write_all(format!("{l}\r\n").as_bytes()).await.unwrap();
+                        }
+                    }
+                    drop(d);
+                    "226 Done.\r\n".into()
+                }
+                "RETR" => {
+                    w.write_all(b"150 Sending.\r\n").await.unwrap();
+                    let (mut d, _) = data.take().unwrap().accept().await.unwrap();
+                    d.write_all(&[b'x'; 1000]).await.unwrap();
+                    o.hold.notified().await;
                     drop(d);
                     "226 Done.\r\n".into()
                 }
@@ -1045,7 +1154,7 @@ mod tests {
         }
     }
 
-    async fn stub(o: Opts) -> Stub {
+    pub(crate) async fn stub(o: Opts) -> Stub {
         crate::config::set_key([7; 32]);
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
@@ -1057,8 +1166,9 @@ mod tests {
         let acceptor = o.tls.then(|| {
             #[allow(deprecated)]
             let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let versions: &[&rustls::SupportedProtocolVersion] = if o.tls13_only { &[&rustls::version::TLS13] } else { &[&rustls::version::TLS12, &rustls::version::TLS13] };
             let config = rustls::ServerConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
+                .with_protocol_versions(versions)
                 .unwrap()
                 .with_no_client_auth()
                 .with_single_cert(vec![cert.clone().into()], rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(key)))
@@ -1090,23 +1200,24 @@ mod tests {
     }
 
     /// Answers the questions the prompter gets, one answer each (true: yes), and keeps their texts.
-    type Asked = Arc<Mutex<Vec<(String, String)>>>;
+    pub(crate) type Asked = Arc<Mutex<Vec<(String, String)>>>;
 
-    fn answers(yes: Vec<bool>) -> (Prompter, Asked) {
+    pub(crate) fn answers(yes: Vec<bool>) -> (Prompter, Asked) {
         let (p, rx) = Prompter::new();
         let seen: Asked = Default::default();
         let s = seen.clone();
         std::thread::spawn(move || {
             let mut yes = yes.into_iter();
             while let Ok(req) = rx.recv() {
-                s.lock().unwrap().push((req.title.clone(), req.text.clone()));
+                let labels = req.extra.yes.as_ref().map(|y| format!("\n<{y}|{}>", req.extra.no.clone().unwrap_or_default())).unwrap_or_default();
+                s.lock().unwrap().push((req.title.clone(), req.text.clone() + &labels));
                 let _ = req.reply.send(yes.next().unwrap_or(false).then(|| (String::new(), false)));
             }
         });
         (p, seen)
     }
 
-    fn ftp(s: &Stub, tls: FtpTls) -> Ftp {
+    pub(crate) fn ftp(s: &Stub, tls: FtpTls) -> Ftp {
         Ftp::new("127.0.0.1", s.port, tls, "sotiris", "pw".into()).unwrap()
     }
 
@@ -1131,6 +1242,8 @@ mod tests {
         ftp(&s, FtpTls::None).start(&p).await.unwrap();
         assert_eq!(asked.lock().unwrap().len(), 2);
         assert!(asked.lock().unwrap()[1].1.contains("unencrypted"));
+        // Its own buttons, with the no as the one Enter takes (the page does that for a question that sets labels).
+        assert!(asked.lock().unwrap()[1].1.ends_with("<Connect unencrypted|Cancel>"), "{:?}", asked.lock().unwrap()[1]);
         // The second time, nothing.
         ftp(&s, FtpTls::None).start(&p).await.unwrap();
         assert_eq!(asked.lock().unwrap().len(), 2);
@@ -1227,5 +1340,77 @@ mod tests {
         let (p, _) = answers(vec![true]);
         assert_eq!(ftp(&s, FtpTls::Explicit).start(&p).await.unwrap_err(), "this server refused encryption");
         assert_eq!(s.said("USER"), 0);
+    }
+
+    #[tokio::test]
+    async fn what_is_not_a_job_waits_a_moment_for_a_transfer_and_a_job_waits_its_turn() {
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let s = stub(Opts { hold: hold.clone(), ..Default::default() }).await;
+        let (p, _) = answers(vec![true]);
+        let f = Arc::new(ftp(&s, FtpTls::None));
+        f.start(&p).await.unwrap();
+        let sink: Step = &|_| Ok(());
+        let (g, jobs) = (f.clone(), f.clone());
+        let transfer = tokio::spawn(async move { g.get("/x", tokio::io::sink(), sink).await });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        // A listing, a look: told, not left waiting.
+        assert_eq!(f.list("/").await.unwrap_err(), BUSY_SAYS);
+        assert_eq!(f.stat("/a/b", false).await.unwrap_err(), BUSY_SAYS);
+        // A job of the Transfers list queues behind it.
+        let job = tokio::spawn(JOB.scope(true, async move { jobs.list("/").await }));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(!job.is_finished(), "a job keeps waiting");
+        hold.notify_one();
+        transfer.await.unwrap().unwrap();
+        assert_eq!(job.await.unwrap().unwrap().0.len(), 1);
+        // And the column lists again by itself once it is over.
+        assert_eq!(f.list("/").await.unwrap().0.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_only_takes_tls_13_is_told_so() {
+        let s = stub(Opts { tls: true, tls13_only: true, ..Default::default() }).await;
+        let (p, _) = answers(vec![true, true]);
+        let e = ftp(&s, FtpTls::Explicit).start(&p).await.unwrap_err();
+        assert_eq!(e, "this server only takes TLS 1.3, which FTP in xtermium doesn't use yet");
+        assert_eq!(s.said("USER"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_says_no_is_not_nothing_and_a_name_in_another_case_is_taken() {
+        let lines = vec!["drwxr-xr-x 2 u g 4096 Jan  1 00:00 Secret".to_string(), "-rw-r--r-- 1 u g 7 Jan  5 12:01 One.TXT".to_string()];
+        let s = stub(Opts { list_lines: lines, cwd_refuses: vec!["/secret".into(), "/nothere".into()], ..Default::default() }).await;
+        let (p, _) = answers(vec![true]);
+        let f = ftp(&s, FtpTls::None);
+        f.start(&p).await.unwrap();
+        // A folder you may not enter is an error (an upload there would have been taken for a new file).
+        assert!(f.stat("/secret/x", false).await.unwrap_err().contains("can't be opened"));
+        // One that isn't in its folder's list isn't there.
+        assert_eq!(f.stat("/nothere/x", false).await.unwrap(), None);
+        // A name that differs only by case is the file there: asked about, never fresh.
+        let found = f.stat("/one.txt", false).await.unwrap().unwrap();
+        assert_eq!(found.name, "One.TXT");
+    }
+
+    #[tokio::test]
+    async fn finding_links_fails_closed() {
+        // MLSD names no links; LIST says no.
+        let s = stub(Opts { mlst: true, list_fails: true, ..Default::default() }).await;
+        let (p, _) = answers(vec![true; 3]);
+        let f = ftp(&s, FtpTls::None);
+        f.start(&p).await.unwrap();
+        assert!(f.list("/").await.is_ok(), "browsing needs no links told");
+        assert_eq!(f.walk("/").await.unwrap_err(), "No listing.", "a walk that can't find the links stops");
+        // LIST answers, but a line of it can't be read.
+        let s = stub(Opts { mlst: true, list_lines: vec!["-rw-r--r-- 1 u g 7 Jan  5 12:01 m.txt".into(), "what is this".into()], ..Default::default() }).await;
+        let f = ftp(&s, FtpTls::None);
+        f.start(&p).await.unwrap();
+        assert!(f.walk("/").await.unwrap_err().contains("what is a link can't be told"));
+        // All readable: fine.
+        let s = stub(Opts { mlst: true, list_lines: vec!["lrwxrwxrwx 1 u g 2 Jan  5 12:01 m.txt -> /x".into()], ..Default::default() }).await;
+        let f = ftp(&s, FtpTls::None);
+        f.start(&p).await.unwrap();
+        let items = f.walk("/").await.unwrap();
+        assert!(items[0].link && !items[0].dir, "MLSD said file; LIST said link");
     }
 }
