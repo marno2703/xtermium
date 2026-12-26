@@ -41,6 +41,7 @@
     for (const s of app.store.session) {
       const k = s.kind;
       if (k.type === "ssh") n += +(k.credential === id || k.jump?.credential === id);
+      else if (k.type === "files") n += +(k.credential === id || k.jump?.credential === id);
       else if (k.type === "rdp" || k.type === "vnc" || k.type === "browser" || k.type === "kvm" || k.type === "winrm") n += +(k.credential === id);
     }
     return n;

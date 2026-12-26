@@ -196,6 +196,7 @@ impl Store {
                     }
                     if *how == FilesHow::S3 {
                         *server = host(server);
+                        target.host.clear();
                         *region = host(region).to_lowercase();
                         *bucket = host(bucket);
                         target.key = Default::default();
@@ -310,6 +311,12 @@ impl Store {
                 Kind::Ssh(ssh) => {
                     keep(&mut ssh.target.credential);
                     if let Some(j) = &mut ssh.jump {
+                        keep(&mut j.credential);
+                    }
+                }
+                Kind::Files { target, jump, .. } => {
+                    keep(&mut target.credential);
+                    if let Some(j) = jump {
                         keep(&mut j.credential);
                     }
                 }
@@ -572,7 +579,7 @@ mod tests {
                 Session::new("", "", files(FilesHow::Sftp, " db 1 ", 0, FtpTls::None)),
                 Session::new("", "", files(FilesHow::Ftp, "ftp.example", 0, FtpTls::Implicit)),
                 Session::new("", "", files(FilesHow::Ftp, "ftp.example", 0, FtpTls::None)),
-                Session::new("", "", files(FilesHow::S3, "", 0, FtpTls::Implicit)),
+                Session::new("", "", files(FilesHow::S3, "stale.example", 0, FtpTls::Implicit)),
             ],
             ..Default::default()
         };
@@ -590,8 +597,24 @@ mod tests {
         assert_eq!((at(1).1.port, at(1).7), (990, FtpTls::Implicit), "implicit FTP is on 990");
         assert_eq!((at(2).1.port, at(2).7, at(2).2.is_none()), (21, FtpTls::None, true), "FTP has no jump host");
         let (_, t, _, e, r, b, p, tls, ..) = at(3);
+        assert_eq!(t.host, "", "S3 has no host of its own");
         assert_eq!((t.port, e.as_str(), r.as_str(), b.as_str(), p, tls), (443, "https://s3.example", "eu-west-1", "mybucket", true, FtpTls::Explicit));
         assert_eq!(store.sessions[3].name, "mybucket");
+        // A shared login that is gone is dropped from the session and from its jump host; one that is there stays.
+        let login = |id: &str| crate::config::Credential { id: id.into(), name: id.into(), ..Default::default() };
+        let with = |names: [&str; 2]| {
+            let mut k = files(FilesHow::Sftp, "h", 22, FtpTls::Explicit);
+            if let Kind::Files { target, jump, .. } = &mut k {
+                target.credential = names[0].into();
+                jump.as_mut().unwrap().credential = names[1].into();
+            }
+            let mut s = Store { sessions: vec![Session::new("x", "", k)], credentials: vec![login("kept")], ..Default::default() };
+            s.sanitize();
+            let Kind::Files { target, jump, .. } = &s.sessions[0].kind else { panic!() };
+            (target.credential.clone(), jump.as_ref().unwrap().credential.clone())
+        };
+        assert_eq!(with(["gone", "gone"]), (String::new(), String::new()));
+        assert_eq!(with(["kept", "gone"]), ("kept".to_string(), String::new()));
         // A port out of range never gets this far (u16), and one in range is kept.
         let mut s = Store { sessions: vec![Session::new("x", "", files(FilesHow::Ftp, "h", 65535, FtpTls::Explicit))], ..Default::default() };
         s.sanitize();

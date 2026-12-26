@@ -94,6 +94,9 @@
   /** Another way brings its usual port, unless a port of the person's own is set. */
   function setHow(f: Files, how: FilesHow) {
     if ([21, 22, 443, 990].includes(f.port)) f.port = { sftp: 22, s3: 443, ftp: 21 }[how];
+    // A user typed for one way isn't the other's access key id, and a jump host is SFTP's alone.
+    if ((f.how === "s3") !== (how === "s3")) f.user = "";
+    if (how !== "sftp") f.jump = null;
     f.how = how;
   }
   /** FTP over TLS from the first byte is on 990, the rest on 21. */
