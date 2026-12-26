@@ -1788,5 +1788,9 @@
   "{n} names in this folder can't be shown.": "इस फ़ोल्डर के {n} नाम दिखाए नहीं जा सकते।",
   "Sends the password unencrypted": "पासवर्ड बिना एन्क्रिप्शन के भेजता है",
   "Connect unencrypted": "बिना एन्क्रिप्शन के जुड़ें",
-  "Remember the secret key": "गुप्त कुंजी याद रखें"
+  "Remember the secret key": "गुप्त कुंजी याद रखें",
+  "FTP password": "FTP पासवर्ड",
+  "FTP user": "FTP उपयोगकर्ता",
+  "Access key ID": "एक्सेस की ID",
+  "Secret key": "गुप्त कुंजी"
 }

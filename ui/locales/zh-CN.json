@@ -1788,5 +1788,9 @@
   "{n} names in this folder can't be shown.": "此文件夹中有 {n} 个名称无法显示。",
   "Sends the password unencrypted": "不加密发送密码",
   "Connect unencrypted": "不加密连接",
-  "Remember the secret key": "记住密钥"
+  "Remember the secret key": "记住密钥",
+  "FTP password": "FTP 密码",
+  "FTP user": "FTP 用户",
+  "Access key ID": "访问密钥 ID",
+  "Secret key": "私有密钥"
 }

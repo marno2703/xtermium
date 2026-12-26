@@ -96,7 +96,7 @@
   type Prompt = { id: number; title: string; text: string; input: boolean | null; answer: string; remember: boolean; yes?: string | null; no?: string | null; /** The checkbox's words, when the backend says the answer can be kept. */ keep?: string | null };
 
   /** Words the backend's questions bring (button labels, a checkbox's words): kept here so they are translated. */
-  const ASKED = [N_("Connect unencrypted"), N_("Remember the secret key")];
+  const ASKED = [N_("Connect unencrypted"), N_("Remember the secret key"), N_("FTP password"), N_("FTP user"), N_("Secret key")];
 
   /** The layouts to pick from, and their columns and rows. */
   const GRID: Record<Exclude<Layout, "tiles" | "dynamic">, [number, number]> = { single: [1, 1], columns: [2, 1], rows: [1, 2], grid: [2, 2] };

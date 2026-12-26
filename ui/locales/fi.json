@@ -1788,5 +1788,9 @@
   "{n} names in this folder can't be shown.": "{n} nimeä tässä kansiossa ei voi näyttää.",
   "Sends the password unencrypted": "Lähettää salasanan salaamattomana",
   "Connect unencrypted": "Yhdistä salaamattomana",
-  "Remember the secret key": "Muista salainen avain"
+  "Remember the secret key": "Muista salainen avain",
+  "FTP password": "FTP-salasana",
+  "FTP user": "FTP-käyttäjä",
+  "Access key ID": "Käyttöavaimen tunnus",
+  "Secret key": "Salainen avain"
 }

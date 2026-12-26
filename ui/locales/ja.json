@@ -1788,5 +1788,9 @@
   "{n} names in this folder can't be shown.": "このフォルダー内の {n} 件の名前は表示できません。",
   "Sends the password unencrypted": "パスワードを暗号化せずに送ります",
   "Connect unencrypted": "暗号化せずに接続",
-  "Remember the secret key": "シークレットキーを記憶する"
+  "Remember the secret key": "シークレットキーを記憶する",
+  "FTP password": "FTP パスワード",
+  "FTP user": "FTP ユーザー",
+  "Access key ID": "アクセスキー ID",
+  "Secret key": "シークレットキー"
 }

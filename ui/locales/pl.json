@@ -1788,5 +1788,9 @@
   "{n} names in this folder can't be shown.": "{n} nazw w tym folderze nie można pokazać.",
   "Sends the password unencrypted": "Wysyła hasło bez szyfrowania",
   "Connect unencrypted": "Połącz bez szyfrowania",
-  "Remember the secret key": "Zapamiętaj klucz tajny"
+  "Remember the secret key": "Zapamiętaj klucz tajny",
+  "FTP password": "Hasło FTP",
+  "FTP user": "Użytkownik FTP",
+  "Access key ID": "Identyfikator klucza dostępu",
+  "Secret key": "Klucz tajny"
 }

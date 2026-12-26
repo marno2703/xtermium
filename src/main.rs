@@ -3214,6 +3214,54 @@ pub(crate) mod tests {
         (ids.id, ids.local)
     }
 
+    /// On an S3 tab, every way of writing onto a name that is a file and a folder at once (the tools,
+    /// the page's commands) is refused with the plain message, and nothing is written.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_s3_tab_never_writes_to_a_name_that_is_a_file_and_a_folder() {
+        use super::*;
+        use files::{Clash, Cmd};
+        let handle = app();
+        let state = || handle.state::<App>();
+        let (store, serving) = crate::s3::stub::mem();
+        let (url, _) = crate::s3::stub::serve(serving).await;
+        for (k, v) in [("b/site", "file"), ("b/site/x", "1"), ("b/one", "o"), ("b/dir/k", "k")] {
+            store.lock().unwrap().insert(k.into(), v.as_bytes().to_vec());
+        }
+        let dir = config::dir().join("s3-tab-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("site"), "from here").unwrap();
+        let from = dir.join("site").to_string_lossy().into_owned();
+        let target = config::Endpoint { user: "AKIAFAKEFAKEFAKE".into(), password: Some("fake-secret-key".into()), ..Default::default() };
+        let kind = Kind::Files { how: config::FilesHow::S3, target, jump: None, endpoint: url, region: String::new(), bucket: "b".into(), path_style: true, tls: Default::default(), start: String::new(), local: dir.to_string_lossy().to_string().into() };
+        let ids = super::files_tab(state(), handle.clone(), Session::new("s3 test", "", kind)).unwrap();
+        shown(ids.id, |s| s["connected"] == true).await;
+        let b = files_of(&state(), ids.id).unwrap();
+        let both = |e: String| e.contains("both called site") && e.contains("nothing was done");
+        // The tools: upload, file_write (and the editor's save), file_manage, and what the page asks first.
+        assert!(both(b.put(&dir.join("site"), "/site").await.unwrap_err()));
+        assert!(both(b.set_text("/site", "text").await.unwrap_err()));
+        assert!(both(b.manage("move", "/one", "/site").await.unwrap_err()));
+        assert!(b.manage("folder", "/site", "").await.unwrap_err().contains("file"));
+        assert!(both(b.clashes("/", std::slice::from_ref(&from), true).await.unwrap_err()));
+        // A file where only a folder is, and a folder where only a file is.
+        assert!(b.put(&dir.join("site"), "/dir").await.unwrap_err().contains("folder"));
+        assert!(b.manage("folder", "/one", "").await.unwrap_err().contains("file"));
+        // The page's commands: upload, paste (F5, drag), with Replace and with Keep both.
+        for clash in [Clash::Replace, Clash::Keep] {
+            files(state(), ids.id, Cmd::Upload { paths: vec![from.clone()], to: "/".into(), clash }).unwrap();
+            files(state(), ids.id, Cmd::Paste { from: ids.local, paths: vec![from.clone()], to: "/".into(), cut: false, clash }).unwrap();
+        }
+        files(state(), ids.id, Cmd::Rename { from: "/one".into(), to: "/site".into() }).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let all: Vec<String> = store.lock().unwrap().keys().cloned().collect();
+        assert_eq!(all, ["b/dir/k", "b/one", "b/site", "b/site/x"], "nothing was written");
+        assert_eq!(store.lock().unwrap()["b/site"], b"file");
+        files_tab_close(state(), handle.clone(), ids.id);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A Files tab over SFTP: each column opens in its folder, a paste between them uploads or
     /// downloads (and between them never moves), a download goes to the folder it's told, and
     /// closing the tab closes both.

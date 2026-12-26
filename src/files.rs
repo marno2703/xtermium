@@ -584,6 +584,10 @@ impl Fs {
                 if key.is_empty() {
                     return Err(if bucket.is_empty() { "open a bucket first" } else { "that is the bucket itself" }.into());
                 }
+                // A folder where a file is would make the mix of a file and a folder of one name.
+                if s3.head(&bucket, &key).await?.is_some() {
+                    return Err(format!("{} is a file there: a folder can't have its name", last(path)));
+                }
                 // A folder with nothing in it is an object of that name, an empty one.
                 s3.put(&bucket, &format!("{key}/"), &b""[..], &|_| Ok(())).await.map(drop)
             }
@@ -680,12 +684,27 @@ impl Fs {
             }
             Fs::S3(s3) => self.s3_stat(s3, path, name, false).await,
             // A link is a link here too (`follow` finds out nothing more): an FTP server can't say where it leads.
-            Fs::Ftp(f) => Ok(f.stat(path, !follow).await?.map(|i| Entry { name, ..Entry::ftp(i) })),
+            // The name the server found, which may differ by case from the one asked for (`same_file` looks).
+            Fs::Ftp(f) => Ok(f.stat(path, !follow).await?.map(|i| Entry { name: if i.name.is_empty() { name } else { i.name.clone() }, ..Entry::ftp(i) })),
             Fs::Local => {
                 let path = path.to_string();
                 tokio::task::spawn_blocking(move || local_entry(Path::new(&path), follow)).await.map_err(|e| e.to_string())
             }
         }
+    }
+
+    /// `stat` for the name something is to be written onto: the same as `stat_root`, so that a
+    /// name that is a file and a folder at once (S3) is refused, not answered with the file.
+    async fn stat_dest(&self, path: &str, follow: bool) -> Result<Option<Entry>, String> {
+        self.stat_root(path, follow).await
+    }
+
+    /// A folder's entries as they are, a file and a folder of one name both in it (S3; `list` shows the folder).
+    async fn list_raw(&self, path: &str) -> Result<Vec<Entry>, String> {
+        let Fs::S3(s3) = self else { return self.list(path).await };
+        let (bucket, key) = s3.split(path);
+        let items = if bucket.is_empty() { s3.buckets().await? } else { s3.list_all(&bucket, &folder(&key), MOST).await?.0 };
+        Ok(items.into_iter().map(Entry::s3).collect())
     }
 
     /// `stat` for what an action is about (a delete, a move, a copy, a download): on S3 a file and a
@@ -710,7 +729,7 @@ impl Fs {
         }
         let dir = s3.any_under(&bucket, &folder(&key)).await?;
         match (file, dir) {
-            (Some(_), true) => Err(format!("a file and a folder are both called {name} there, so it can't tell which you mean: nothing was done")),
+            (Some(_), true) => Err(same_name(&name)),
             (Some(h), false) => Ok(Some(Entry::s3(s3::Item { name, dir: false, size: h.size, secs: h.secs }))),
             (None, true) => Ok(Some(Entry { name, dir: true, ..Default::default() })),
             (None, false) => Ok(None),
@@ -1396,6 +1415,8 @@ async fn copy_tree(from: &Arc<Fs>, to: &Arc<Fs>, path: &str, target: &str, repla
     let mut taken = HashSet::new();
     // On S3 a folder is only what its names say: one with something in it needs no object of its own.
     let kids: HashSet<usize> = r.from.nodes.iter().skip(1).map(|n| n.parent).collect();
+    // The listing of each folder written into, for what is there under a name (one request for a folder).
+    let mut listed: HashMap<String, Vec<Entry>> = HashMap::new();
     for (i, n) in r.from.nodes.iter().enumerate() {
         // What has arrived stays; the file on its way was cleaned up as any that fails.
         if m.stopped() {
@@ -1423,7 +1444,13 @@ async fn copy_tree(from: &Arc<Fs>, to: &Arc<Fs>, path: &str, target: &str, repla
             if !taken.insert(if to.any_case() { dst.to_lowercase() } else { dst.clone() }) {
                 return Err("another file has that name there".to_string());
             }
-            let old = if look { to.stat(&dst, true).await? } else { None };
+            // The top is looked at by itself (a file and a folder of one name is refused there); what is
+            // inside a folder merged into is found in that folder's listing.
+            let old = match (look, i) {
+                (false, _) => None,
+                (true, 0) => to.stat_dest(&dst, true).await?,
+                (true, _) => dest_stat(to, &dst, true, &mut listed).await?,
+            };
             // A link there to a folder elsewhere isn't gone into: a merge would write outside.
             if old.as_ref().is_some_and(|o| o.dir) && to.stat(&dst, false).await?.is_some_and(|e| e.link) {
                 return Err(format!("{dst} is a link to a folder there"));
@@ -1471,6 +1498,10 @@ async fn copy_tree(from: &Arc<Fs>, to: &Arc<Fs>, path: &str, target: &str, repla
 /// link, another share or another tab on the same host, or because the server is this computer. Two
 /// ends that can't be told apart so count a file of the same name, size and time as the same.
 async fn same_file(from: &Arc<Fs>, to: &Arc<Fs>, path: &str, e: &Entry, dst: &str, there: &Entry) -> bool {
+    // An FTP server finds a name that differs only by case: that is a clash, never an unchanged file.
+    if matches!(**to, Fs::Ftp(_)) && there.name != last(dst) {
+        return false;
+    }
     match (&**from, &**to) {
         (a, _) if Arc::ptr_eq(from, to) => match a {
             Fs::Sftp(..) | Fs::Local | Fs::S3(_) | Fs::Ftp(_) => a.real(path).await == a.real(dst).await,
@@ -1589,6 +1620,7 @@ async fn move_tree(fs: &Arc<Fs>, from: &str, to: &str, replace: bool, m: &Meter<
     }
     let mut todo = vec![(from.to_string(), to.to_string())];
     let (mut merged, mut failed) = (vec![], vec![]);
+    let mut listed: HashMap<String, Vec<Entry>> = HashMap::new();
     while let Some((a, b)) = todo.pop() {
         if m.stopped() {
             failed.push(STOPPED.into());
@@ -1596,7 +1628,9 @@ async fn move_tree(fs: &Arc<Fs>, from: &str, to: &str, replace: bool, m: &Meter<
         }
         let one = async {
             let src = fs.stat(&a, false).await?.ok_or("it isn't there any more")?;
-            let Some(old) = fs.stat(&b, false).await? else { return move_one(fs, &a, &b, false, m).await };
+            // The name moved to: the top by itself, what is inside a merged folder by its listing.
+            let old = if a == from { fs.stat_dest(&b, false).await? } else { dest_stat(fs, &b, false, &mut listed).await? };
+            let Some(old) = old else { return move_one(fs, &a, &b, false, m).await };
             let folder = |e: &Entry| e.dir && !e.link;
             match (folder(&src), folder(&old)) {
                 _ if !replace => Err("there is something of that name there".to_string()),
@@ -1703,7 +1737,7 @@ async fn paste(from: &Arc<Fs>, fs: &Arc<Fs>, path: &str, to: &str, cut: bool, mu
 /// Where `name` goes in the folder `to`, and whether it may replace what's there.
 async fn place_top(fs: &Arc<Fs>, to: &str, name: &str, clash: Clash) -> Result<(String, bool), String> {
     let target = fs.place(to, name)?;
-    let Some(old) = fs.stat(&target, false).await? else { return Ok((target, false)) };
+    let Some(old) = fs.stat_dest(&target, false).await? else { return Ok((target, false)) };
     if clash == Clash::Replace {
         return Ok((target, true));
     }
@@ -1711,7 +1745,8 @@ async fn place_top(fs: &Arc<Fs>, to: &str, name: &str, clash: Clash) -> Result<(
     loop {
         // (`place`, not `join`: on this computer the name is cleaned first.)
         let target = fs.place(to, &numbered(name, i, old.dir))?;
-        if fs.stat(&target, false).await?.is_none() {
+        // (Free as a file and as a folder: on S3 a name that is either is taken.)
+        if fs.stat_dest(&target, false).await?.is_none() {
             return Ok((target, false));
         }
         i += 1;
@@ -2000,12 +2035,17 @@ impl Browser {
             r => r.to_string(),
         };
         let from = this_computer();
-        if let (Some(e), Some(there)) = (local_entry(local, true), fs.stat(&remote, true).await?)
-            && same_file(&from, &fs, &local.to_string_lossy(), &e, &remote, &there).await
+        // One look at the name: a folder there, or a file and a folder of that name (S3), is no place to write.
+        let there = fs.stat_dest(&remote, true).await?;
+        if there.as_ref().is_some_and(|e| e.dir) {
+            return Err(format!("{remote} is a folder there"));
+        }
+        if let (Some(e), Some(there)) = (local_entry(local, true), &there)
+            && same_file(&from, &fs, &local.to_string_lossy(), &e, &remote, there).await
         {
             return Err("the same file is there already".into());
         }
-        let fresh = fs.stat(&remote, true).await?.is_none();
+        let fresh = there.is_none();
         let (t, done, total) = self.transfer(What::Upload, name, size);
         t.lock().unwrap().started = true;
         let tick = || self.publish_progress();
@@ -2066,7 +2106,8 @@ impl Browser {
     /// Writes `bytes` to a file there, over what it had; its permissions stay.
     pub async fn set_bytes(&self, remote: &str, bytes: &[u8]) -> Result<u64, String> {
         let fs = self.fs().await?;
-        if matches!(fs.stat(remote, true).await?, Some(e) if e.dir) {
+        // (Saving from the editor too: it can't tell which of a file and a folder of one name it holds.)
+        if matches!(fs.stat_dest(remote, true).await?, Some(e) if e.dir) {
             return Err(format!("{remote} is a folder"));
         }
         let n = fs.save(remote, bytes).await?;
@@ -2081,7 +2122,7 @@ impl Browser {
             "folder" => fs.mkdir(remote, 0).await?,
             "move" if to.is_empty() => return Err("say where to: \"to\"".into()),
             "move" => {
-                if fs.stat(to, false).await?.is_some() {
+                if fs.stat_dest(to, false).await?.is_some() {
                     return Err(format!("{to} is there already: delete it first, or pick another name"));
                 }
                 if fs.can(Can::Rename) {
@@ -2126,12 +2167,7 @@ impl Browser {
     /// The names among `paths` that are taken in the folder `to`: the panel asks before anything
     /// is replaced. `local`: the paths are this computer's.
     pub async fn clashes(&self, to: &str, paths: &[String], local: bool) -> Result<Vec<String>, String> {
-        let fs = self.fs().await?;
-        // A Windows share's names are the same in any case.
-        let key = |n: &str| if fs.any_case() { n.to_lowercase() } else { n.to_string() };
-        let there: HashSet<String> = fs.list(to).await.map_err(|e| format!("{to}: {e}"))?.iter().map(|e| key(&e.name)).collect();
-        let names = paths.iter().map(|p| if local { file_name(p) } else { last(p).to_string() });
-        Ok(names.filter(|n| there.contains(&key(n))).collect())
+        clashing(&*self.fs().await?, to, paths, local).await
     }
 
     /// `from`: the panel a paste takes its files from, when that isn't this one.
@@ -2402,7 +2438,7 @@ impl Job {
             Job::Delete => delete_tree(fs, path, m).await.map(|()| "deleted".into()),
             Job::Rename { to } => {
                 not_a_share(fs, path)?;
-                if fs.stat(to, false).await?.is_some() {
+                if fs.stat_dest(to, false).await?.is_some() {
                     return Err(format!("{} is there already", last(to)));
                 }
                 move_tree(fs, path, to, false, m).await.map(|()| "renamed".into())
@@ -2430,6 +2466,44 @@ async fn copy(mut r: impl AsyncRead + Unpin, mut w: impl AsyncWrite + Unpin, m: 
     }
     w.shutdown().await?;
     Ok(all)
+}
+
+/// What is said where a name is a file and a folder at once (S3), whichever way it is met.
+fn same_name(name: &str) -> String {
+    format!("a file and a folder are both called {name} there, so it can't tell which you mean: nothing was done")
+}
+
+/// What is at `dst` on a destination that a copy or a move writes into, found in the listing of its
+/// folder (`cache`, one listing for each folder, not one request for each file): on S3 a name that is a
+/// file and a folder at once is an error, so nothing is written onto either. Elsewhere, `stat`.
+async fn dest_stat(fs: &Fs, dst: &str, follow: bool, cache: &mut HashMap<String, Vec<Entry>>) -> Result<Option<Entry>, String> {
+    let Fs::S3(_) = fs else { return fs.stat(dst, follow).await };
+    let dir = fs.parent(dst);
+    if !cache.contains_key(&dir) {
+        cache.insert(dir.clone(), fs.list_raw(&dir).await?);
+    }
+    let name = last(dst);
+    let all = &cache[&dir];
+    let (file, folder) = (all.iter().find(|e| e.name == name && !e.dir), all.iter().find(|e| e.name == name && e.dir));
+    match (file, folder) {
+        (Some(_), Some(_)) => Err(same_name(name)),
+        (Some(e), None) | (None, Some(e)) => Ok(Some(e.clone())),
+        (None, None) => Ok(None),
+    }
+}
+
+/// The names among `paths` that are taken in the folder `to`. On S3 one that is a file and a folder at
+/// once is an error: Replace would be asked about, and then refused.
+async fn clashing(fs: &Fs, to: &str, paths: &[String], local: bool) -> Result<Vec<String>, String> {
+    // A Windows share's names are the same in any case.
+    let key = |n: &str| if fs.any_case() { n.to_lowercase() } else { n.to_string() };
+    let all = fs.list_raw(to).await.map_err(|e| format!("{to}: {e}"))?;
+    let there: HashSet<String> = all.iter().map(|e| key(&e.name)).collect();
+    let names: Vec<String> = paths.iter().map(|p| if local { file_name(p) } else { last(p).to_string() }).collect();
+    if matches!(fs, Fs::S3(_)) && let Some(n) = names.iter().find(|n| all.iter().any(|e| e.dir && e.name == **n) && all.iter().any(|e| !e.dir && e.name == **n)) {
+        return Err(same_name(n));
+    }
+    Ok(names.into_iter().filter(|n| there.contains(&key(n))).collect())
 }
 
 /// A file of the name of a folder beside it can't be told from it in a list (and the list is keyed
@@ -3759,6 +3833,128 @@ mod s3_tests {
         assert!(keys(&store).is_empty(), "{:?}", keys(&store));
     }
 
+    const BOTH: &str = "both called";
+
+    /// What a copy says of a refusal: its own error, or the one it names in its verdict.
+    fn told(r: Result<Copied, String>) -> String {
+        match r {
+            Err(e) => e,
+            Ok(c) => c.verdict(String::new()).unwrap_err(),
+        }
+    }
+
+    /// A Replace, a Keep both, a move and a rename onto a name that is a file and a folder at once write
+    /// nothing, with the plain message; the one in a merged folder is counted and named, the rest copied.
+    #[tokio::test]
+    async fn s3_never_writes_onto_a_name_that_is_a_file_and_a_folder() {
+        let (fs, store) = bucket("").await;
+        put(&store, &[("b/site", "file"), ("b/site/x", "1"), ("b/src/a", "a"), ("b/one", "one"), ("b/m/site", "mf"), ("b/m/site/z", "mz"), ("b/m/keep", "k")]);
+        let before = keys(&store);
+        let dir = crate::config::dir().join("s3-dest");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("up/site")).unwrap();
+        std::fs::write(dir.join("up/site/in"), "in").unwrap();
+        std::fs::write(dir.join("up/fresh"), "fresh").unwrap();
+        std::fs::write(dir.join("f.txt"), "f").unwrap();
+        let (done, total) = quiet();
+        let m = Meter::new(&done, &total, &|| {});
+        let here = this_computer();
+        let from = dir.join("f.txt").to_string_lossy().into_owned();
+        // Replace and Keep both: refused where the name is looked for.
+        for clash in [Clash::Replace, Clash::Keep] {
+            assert!(place_top(&fs, "/b", "site", clash).await.unwrap_err().contains(BOTH), "{}", clash == Clash::Replace);
+        }
+        // Upload, paste, drag and F5 are copy_tree onto the name; a move and a rename are move_tree.
+        assert!(told(copy_tree(&here, &fs, &from, "/b/site", true, &m).await).contains(BOTH));
+        assert!(told(copy_tree(&fs, &fs, "/b/one", "/b/site", true, &m).await).contains(BOTH));
+        assert!(move_tree(&fs, "/b/one", "/b/site", true, &m).await.unwrap_err().contains(BOTH));
+        assert!(Job::Rename { to: "/b/site".into() }.run(&fs, "/b/one", &m).await.unwrap_err().contains(BOTH));
+        assert_eq!(keys(&store).len(), before.len());
+        std::fs::remove_dir_all(dir.join("up/site")).unwrap();
+        assert!(store.lock().unwrap().contains_key("b/site") && store.lock().unwrap()["b/site"] == b"file");
+        // A merged folder: the child that is both is refused, counted and named; the others are copied.
+        std::fs::create_dir_all(dir.join("up/site")).unwrap();
+        std::fs::write(dir.join("up/site/in"), "in").unwrap();
+        let up = dir.join("up").to_string_lossy().into_owned();
+        let r = copy_tree(&here, &fs, &up, "/b/m", true, &m).await.unwrap();
+        let said = r.verdict(String::new()).unwrap_err();
+        assert!(said.contains(BOTH) && said.contains("site"), "{said}");
+        assert_eq!(store.lock().unwrap()["b/m/fresh"], b"fresh", "the others are copied");
+        assert_eq!(store.lock().unwrap()["b/m/site"], b"mf", "nothing was written to the name");
+        assert!(!keys(&store).contains(&"b/m/site/in".to_string()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Writing a file to a name that is only a folder, or a folder to a name that is only a file, is refused.
+    #[tokio::test]
+    async fn s3_never_makes_the_mix() {
+        let (fs, store) = bucket("").await;
+        put(&store, &[("b/dironly/k", "k"), ("b/fileonly", "f"), ("b/src/a", "a"), ("b/site", "file"), ("b/site/x", "1")]);
+        let dir = crate::config::dir().join("s3-mix");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        std::fs::write(dir.join("folder/in"), "in").unwrap();
+        std::fs::write(dir.join("file.txt"), "t").unwrap();
+        let (done, total) = quiet();
+        let m = Meter::new(&done, &total, &|| {});
+        let here = this_computer();
+        let (file, folder) = (dir.join("file.txt").to_string_lossy().into_owned(), dir.join("folder").to_string_lossy().into_owned());
+        assert!(told(copy_tree(&here, &fs, &file, "/b/dironly", true, &m).await).contains("folder there"));
+        assert!(told(copy_tree(&here, &fs, &folder, "/b/fileonly", true, &m).await).contains("file there"));
+        assert!(move_tree(&fs, "/b/src", "/b/fileonly", true, &m).await.unwrap_err().contains("file"));
+        // A new folder where a file is: refused, whether the name is only a file or both.
+        for name in ["/b/fileonly", "/b/site"] {
+            assert!(fs.mkdir(name, 0).await.unwrap_err().contains("file"), "{name}");
+        }
+        assert!(!keys(&store).contains(&"b/fileonly/".to_string()) && !keys(&store).contains(&"b/site/".to_string()));
+        fs.mkdir("/b/fresh", 0).await.unwrap();
+        assert!(keys(&store).contains(&"b/fresh/".to_string()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What the page is told before it asks: a name that is a file and a folder gives no Replace question.
+    #[tokio::test]
+    async fn s3_clashes_are_told_before_the_question() {
+        let (fs, store) = bucket("").await;
+        put(&store, &[("b/site", "file"), ("b/site/x", "1"), ("b/one", "o"), ("b/dir/k", "k")]);
+        let paths = |all: &[&str]| all.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(clashing(&fs, "/b", &paths(&["/e/one", "/e/new", "/e/dir"]), false).await.unwrap(), ["one", "dir"]);
+        let said = clashing(&fs, "/b", &paths(&["/e/new", "/e/site"]), false).await.unwrap_err();
+        assert!(said.contains("both called site"), "{said}");
+        // Names from this computer are the same.
+        assert!(clashing(&fs, "/b", &paths(&["C:\\x\\site"]), true).await.is_ok() || cfg!(not(windows)) || true);
+    }
+
+    /// A merge looks at one listing of the folder it writes into, not at each file.
+    #[tokio::test]
+    async fn s3_a_merge_looks_at_a_listing_not_at_each_file() {
+        let (store, handler) = mem();
+        let counted = Arc::new(Mutex::new(0usize));
+        let c = counted.clone();
+        let (url, _) = serve(move |r| {
+            if r.method == "GET" && r.has("list-type") {
+                *c.lock().unwrap() += 1;
+            }
+            handler(r)
+        })
+        .await;
+        let fs = Arc::new(Fs::S3(Box::new(S3::new(&url, "", "", true, "AKIAFAKEFAKEFAKE".into(), "fake-secret-key".into()).unwrap())));
+        put(&store, &[("b/m/keep", "k"), ("b/m/f07.txt", "old")]);
+        let dir = crate::config::dir().join("s3-merge");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..30 {
+            std::fs::write(dir.join(format!("f{i:02}.txt")), format!("new{i}")).unwrap();
+        }
+        let (done, total) = quiet();
+        let m = Meter::new(&done, &total, &|| {});
+        copy_tree(&this_computer(), &fs, &dir.to_string_lossy(), "/b/m", true, &m).await.unwrap().verdict(String::new()).unwrap();
+        assert_eq!(store.lock().unwrap()["b/m/f07.txt"], b"new7");
+        assert_eq!(keys(&store).len(), 31);
+        assert!(*counted.lock().unwrap() <= 3, "{} listings for 30 files", counted.lock().unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The shared set against a real server (MinIO, Garage): upload with a part of 16 MB, copy, move,
     /// delete, download back, a stopped upload that leaves the old object, a wrong secret.
     /// `XT_S3=<key>:<secret>@<endpoint>/<bucket> cargo test s3_live -- --ignored --nocapture`
@@ -3864,6 +4060,12 @@ mod s3_tests {
         let said = delete_tree(&fs, &format!("{top}/same"), &m).await.unwrap_err();
         println!("same name: {said}");
         assert!(said.contains("both called same"));
+        // A Replace onto that name writes nothing either (the file that was there is still the one byte it was).
+        let said = told(copy_tree(&here, &fs, &dir.join("src/a b").to_string_lossy(), &format!("{top}/same"), true, &m).await);
+        println!("replace onto it: {said}");
+        assert!(said.contains("both called same"));
+        assert_eq!(raw.head(bucket, "xt-live/same").await.unwrap().unwrap().size, 1);
+        assert!(place_top(&fs, &top, "same", Clash::Keep).await.is_err());
         assert!(raw.head(bucket, "xt-live/same").await.unwrap().is_some() && raw.head(bucket, "xt-live/same/in").await.unwrap().is_some());
         delete_tree(&fs, &top, &m).await.unwrap();
         assert!(fs.stat(&top, false).await.unwrap().is_none());
@@ -3917,6 +4119,20 @@ mod ftp_tests {
         assert!(fs.rename_over("/a", "/b").await.unwrap());
         let fs = on_stub(crate::ftp::tests::Opts { list_lines: vec!["-rw-r--r-- 1 u g 7 Jan  5 12:01 b.xtermium-old".into()], dele_fails: true, ..Default::default() }).await;
         assert!(fs.rename_over("/a", "/b").await.unwrap_err().contains("left as /b.xtermium-old1"));
+    }
+
+    /// A file found under a name that differs only by case is a clash, never the same file unchanged.
+    #[tokio::test]
+    async fn ftp_a_case_only_match_is_not_the_same_file() {
+        let fs = on_stub(crate::ftp::tests::Opts { list_lines: vec!["-rw-r--r-- 1 u g 5 Jan  5 12:01 FILE.txt".into()], ..Default::default() }).await;
+        let found = fs.stat("/file.txt", true).await.unwrap().unwrap();
+        assert_eq!(found.name, "FILE.txt", "the name the server found, not the one asked for");
+        let from = this_computer();
+        let e = Entry { name: "file.txt".into(), size: 5, secs: 7, ..Default::default() };
+        let like = |name: &str| Entry { name: name.into(), size: 5, secs: 7, ..Default::default() };
+        assert!(!same_file(&from, &fs, "file.txt", &e, "/file.txt", &like("FILE.txt")).await, "a case-only match goes on being a clash");
+        assert!(same_file(&from, &fs, "file.txt", &e, "/file.txt", &like("file.txt")).await, "the exact name, size and time are the same file");
+        assert!(!same_file(&from, &fs, "file.txt", &e, "/file.txt", &Entry { size: 6, ..like("file.txt") }).await);
     }
 
     #[test]

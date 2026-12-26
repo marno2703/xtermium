@@ -1788,5 +1788,9 @@
   "{n} names in this folder can't be shown.": "{n} ονόματα σε αυτόν τον φάκελο δεν μπορούν να εμφανιστούν.",
   "Sends the password unencrypted": "Στέλνει τον κωδικό χωρίς κρυπτογράφηση",
   "Connect unencrypted": "Σύνδεση χωρίς κρυπτογράφηση",
-  "Remember the secret key": "Απομνημόνευση του μυστικού κλειδιού"
+  "Remember the secret key": "Απομνημόνευση του μυστικού κλειδιού",
+  "FTP password": "Κωδικός FTP",
+  "FTP user": "Χρήστης FTP",
+  "Access key ID": "Αναγνωριστικό κλειδιού πρόσβασης",
+  "Secret key": "Μυστικό κλειδί"
 }

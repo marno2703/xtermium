@@ -1788,5 +1788,9 @@
   "{n} names in this folder can't be shown.": "{n} namn i den här mappen kan inte visas.",
   "Sends the password unencrypted": "Skickar lösenordet okrypterat",
   "Connect unencrypted": "Anslut okrypterat",
-  "Remember the secret key": "Kom ihåg den hemliga nyckeln"
+  "Remember the secret key": "Kom ihåg den hemliga nyckeln",
+  "FTP password": "FTP-lösenord",
+  "FTP user": "FTP-användare",
+  "Access key ID": "Åtkomstnyckelns ID",
+  "Secret key": "Hemlig nyckel"
 }

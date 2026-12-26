@@ -1788,5 +1788,9 @@
   "{n} names in this folder can't be shown.": "{n} navn i denne mappen kan ikke vises.",
   "Sends the password unencrypted": "Sender passordet ukryptert",
   "Connect unencrypted": "Koble til ukryptert",
-  "Remember the secret key": "Husk den hemmelige nøkkelen"
+  "Remember the secret key": "Husk den hemmelige nøkkelen",
+  "FTP password": "FTP-passord",
+  "FTP user": "FTP-bruker",
+  "Access key ID": "Tilgangsnøkkelens ID",
+  "Secret key": "Hemmelig nøkkel"
 }
