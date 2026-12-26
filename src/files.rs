@@ -1,11 +1,12 @@
 //! File browser panel: SFTP for SSH tabs (on the tab's own SSH connection) and VNC tabs (on one
 //! of its own to the desktop's host), and SMB for RDP tabs (the Windows host's shares). The UI's panel sends commands; every change is published back
-//! as a `files` event carrying the whole state. Paths are `/`-separated; on SMB the first part
-//! is the share and `/` lists the shares.
+//! as a `files` event carrying the whole state. Paths on a server are `/`-separated; on SMB the
+//! first part is the share and `/` lists the shares. This computer (`Fs::Local`) is one more `Fs`,
+//! with the system's own paths: on Windows `""` lists the drives.
 //!
 //! Downloads, uploads, copies, moves and deletes are jobs, done one after another in the order
-//! they were asked for, whole folders included. `copy_tree` is behind every copy, whichever side
-//! (`Side`) each end is on.
+//! they were asked for, whole folders included. `copy_tree` is behind every copy, between any two
+//! `Fs`: a download is a copy to `Fs::Local`, an upload one from it.
 
 use crate::config::Endpoint;
 use crate::prompt::Prompter;
@@ -198,6 +199,42 @@ pub enum Fs {
     /// With a way to run commands on the same connection.
     Sftp(Arc<SftpSession>, crate::ssh::Shell),
     Smb(Box<Smb>),
+    /// This computer. There is one, shared by every panel (`this_computer`).
+    Local,
+}
+
+/// What a backend may not be able to do (`Fs::can`).
+// The S3 and FTP backends are what lacks links, modes or empty folders; until they are here,
+// only `Rename` is asked.
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+pub enum Can {
+    /// It has links, and tells them apart.
+    Links,
+    /// It keeps Unix permissions.
+    Modes,
+    /// It renames in place, without a copy.
+    Rename,
+    /// A folder can be there with nothing in it.
+    EmptyFolders,
+}
+
+/// This computer, the same `Fs` for every panel and job, so two ends on it are seen to be one
+/// (`Arc::ptr_eq`).
+fn this_computer() -> Arc<Fs> {
+    static LOCAL: std::sync::LazyLock<Arc<Fs>> = std::sync::LazyLock::new(|| Arc::new(Fs::Local));
+    LOCAL.clone()
+}
+
+/// The drives this computer has, as folders: what Windows lists above `C:\`.
+// ponytail: each letter is looked at, so a mapped drive whose server is gone may take a while;
+// GetLogicalDrives (one more feature of the `windows` crate) if that's ever felt.
+fn drives() -> Vec<Entry> {
+    ('A'..='Z')
+        .map(|d| format!("{d}:"))
+        .filter(|d| Path::new(&format!("{d}\\")).exists())
+        .map(|name| Entry { name, dir: true, ..Default::default() })
+        .collect()
 }
 
 /// An SMB session to one server, with the shares it has opened.
@@ -283,6 +320,64 @@ impl Fs {
         match self {
             Fs::Sftp(s, _) => s.canonicalize(".").await.unwrap_or_else(|_| "/".into()),
             Fs::Smb(_) => "/".into(),
+            Fs::Local => directories::UserDirs::new()
+                .map_or_else(|| if cfg!(windows) { "" } else { "/" }.into(), |d| d.home_dir().to_string_lossy().into_owned()),
+        }
+    }
+
+    /// Whether it can do `what`.
+    pub fn can(&self, what: Can) -> bool {
+        match what {
+            // A share keeps none; Windows keeps access lists instead.
+            Can::Modes => matches!(self, Fs::Sftp(..)) || (cfg!(unix) && matches!(self, Fs::Local)),
+            Can::Links | Can::Rename | Can::EmptyFolders => true,
+        }
+    }
+
+    /// `name` in the folder `dir`.
+    pub fn join(&self, dir: &str, name: &str) -> String {
+        match self {
+            // A drive alone (`C:`) would be the folder Windows was last in on it.
+            Fs::Local if dir.is_empty() && cfg!(windows) => format!("{name}\\"),
+            Fs::Local => Path::new(dir).join(name).to_string_lossy().into_owned(),
+            _ => join(dir, name),
+        }
+    }
+
+    /// The folder `path` is in: above a drive (or a `\\server\share`), the drives.
+    pub fn parent(&self, path: &str) -> String {
+        match self {
+            Fs::Local => match Path::new(path).parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.to_string_lossy().into_owned(),
+                _ if cfg!(windows) => String::new(),
+                _ => "/".into(),
+            },
+            _ => parent(path).into(),
+        }
+    }
+
+    /// The last part of `path`.
+    fn name(&self, path: &str) -> String {
+        match self {
+            Fs::Local => file_name(path),
+            _ => last(path).into(),
+        }
+    }
+
+    /// Whether two names that differ only in case are one here.
+    fn any_case(&self) -> bool {
+        matches!(self, Fs::Smb(_)) || (cfg!(windows) && matches!(self, Fs::Local))
+    }
+
+    /// Where `name`, from a listing on another `Fs`, goes in `dir` here.
+    pub fn place(&self, dir: &str, name: &str) -> Result<String, String> {
+        match self {
+            Fs::Local if dir.is_empty() => Err("open a folder first".into()),
+            // Never outside `dir`, and never over another file: two names may become one here.
+            Fs::Local => Ok(unique(Path::new(dir).join(local_name(name))).to_string_lossy().into_owned()),
+            // (A colon would name a stream of another file there, not a file.)
+            Fs::Smb(_) if name.contains(['\\', ':']) => Err("a Windows share can't hold a name with a \\ or a : in it".into()),
+            _ => Ok(join(dir, name)),
         }
     }
 
@@ -325,6 +420,13 @@ impl Fs {
                     .map(|e| Entry::dated(e.is_link(), e.name, e.is_directory, e.size, e.modified.to_system_time()))
                     .collect(),
             },
+            Fs::Local if path.is_empty() && cfg!(windows) => drives(),
+            Fs::Local => {
+                // Off the async threads: a big folder, or one on a network drive, takes a while.
+                let path = path.to_string();
+                let read = move || std::fs::read_dir(&path).map(|all| all.flatten().filter_map(|e| local_entry(&e.path(), false)).collect());
+                tokio::task::spawn_blocking(read).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?
+            }
         };
         // A name with a `/` in it can't be one thing in this folder, whatever a hostile server
         // says: let through, a recursive delete or copy would work on a path outside it.
@@ -333,13 +435,23 @@ impl Fs {
         Ok(entries)
     }
 
-    async fn mkdir(&self, path: &str) -> Result<(), String> {
+    /// Makes a folder. `mode`: the permissions of the one it copies (0: none), which an SFTP
+    /// server gives it, as private as that one but ours to write in.
+    async fn mkdir(&self, path: &str, mode: u32) -> Result<(), String> {
         match self {
-            Fs::Sftp(s, _) => s.create_dir(path).await.map_err(|e| e.to_string()),
+            Fs::Sftp(s, _) => {
+                s.create_dir(path).await.map_err(|e| e.to_string())?;
+                if mode != 0 {
+                    // A server that won't is fine.
+                    let _ = s.set_metadata(path, permissions(mode | 0o700)).await;
+                }
+                Ok(())
+            }
             Fs::Smb(smb) => {
                 let (share, p) = in_share(path)?;
                 smb.on(share, async |c, t| c.create_directory(t, p).await).await
             }
+            Fs::Local => tokio::fs::create_dir(path).await.map_err(|e| e.to_string()),
         }
     }
 
@@ -350,6 +462,7 @@ impl Fs {
                 let ((share, a), (_, b)) = (in_share(from)?, in_share(to)?);
                 smb.on(share, async |c, t| c.rename(t, a, b).await).await
             }
+            Fs::Local => tokio::fs::rename(from, to).await.map_err(|e| e.to_string()),
         }
     }
 
@@ -367,6 +480,8 @@ impl Fs {
                 })
                 .await
             }
+            // ponytail: refused until a delete here goes to the system's bin; never for good.
+            Fs::Local => Err("not yet".into()),
         }
     }
 
@@ -400,6 +515,7 @@ impl Fs {
                 }
                 Ok(Some(e))
             }
+            Fs::Local => Ok(local_entry(Path::new(path), follow)),
         }
     }
 
@@ -411,7 +527,7 @@ impl Fs {
         let Fs::Smb(smb) = self else {
             let mut all = self.list(path).await?;
             for e in all.iter_mut().filter(|e| follow && e.link) {
-                if let Ok(Some(to)) = self.stat(&join(path, &e.name), true).await
+                if let Ok(Some(to)) = self.stat(&self.join(path, &e.name), true).await
                     && !to.dir
                 {
                     *e = to;
@@ -438,6 +554,11 @@ impl Fs {
             Fs::Sftp(s, _) => s.canonicalize(path).await.unwrap_or_else(|_| path.into()),
             // Windows names are the same in any case.
             Fs::Smb(_) => format!("/{}", path.trim_matches('/').to_lowercase()),
+            // `dunce`: Windows' `\\?\` only where a path needs it, so it compares with the others.
+            Fs::Local => {
+                let real = dunce::canonicalize(path).map_or_else(|_| path.into(), |p| p.to_string_lossy().into_owned());
+                if self.any_case() { real.to_lowercase() } else { real }
+            }
         }
     }
 
@@ -451,6 +572,11 @@ impl Fs {
                 Err(e) => Err(e.to_string()),
             },
             Fs::Smb(_) => self.rename_smb(from, to, RenameOptions::new()).await,
+            Fs::Local => match tokio::fs::rename(from, to).await {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => Ok(false),
+                Err(e) => Err(e.to_string()),
+            },
         }
     }
 
@@ -490,6 +616,8 @@ impl Fs {
                 }
             }
             Fs::Smb(_) => self.rename_smb(from, to, RenameOptions::new().replace_if_exists(true)).await,
+            // A rename here takes the place of a file that is there, on every system.
+            Fs::Local => self.rename_across(from, to).await,
         }
     }
 
@@ -548,6 +676,10 @@ impl Fs {
                 dst.shutdown().await.map_err(|e| e.to_string())?;
                 Ok(at)
             }
+            Fs::Local => {
+                let src = tokio::fs::File::open(remote).await.map_err(|e| e.to_string())?;
+                copy(src, dst, m).await.map_err(|e| e.to_string())
+            }
         }
     }
 
@@ -575,6 +707,16 @@ impl Fs {
                 }
                 w.finish().await.map_err(|e| e.to_string())
             }
+            Fs::Local => {
+                let mut open = tokio::fs::OpenOptions::new();
+                open.write(true).create(true).truncate(true);
+                #[cfg(unix)]
+                if mode != 0 {
+                    open.mode(mode & 0o777);
+                }
+                let dst = open.open(remote).await.map_err(|e| e.to_string())?;
+                copy(src, dst, m).await.map_err(|e| e.to_string())
+            }
         }
     }
 
@@ -587,7 +729,7 @@ impl Fs {
     /// ponytail: on a share (SMB), a Windows server, and where nothing can be made beside it, it's written
     /// straight away, as before: a connection lost then costs the old text, and so does a stop, which
     /// the panel therefore asks about (`there`: a file is at `remote` already).
-    async fn over(&self, remote: &str, from: &Side, path: &str, mode: u32, m: &Meter<'_>, there: bool) -> Result<u64, String> {
+    async fn over(&self, remote: &str, from: &Fs, path: &str, mode: u32, m: &Meter<'_>, there: bool) -> Result<u64, String> {
         let (Fs::Sftp(_, shell), Some(new)) = (self, self.beside(remote).await) else {
             m.writes_over(there);
             let r = self.take(remote, from, path, mode, m).await;
@@ -612,13 +754,15 @@ impl Fs {
     }
 
     /// Writes all of the file `path` on `from` to the file `to` here. From a server it's checked to be whole.
-    async fn take(&self, to: &str, from: &Side, path: &str, mode: u32, m: &Meter<'_>) -> Result<u64, String> {
-        let Side::Remote(a) = from else { return self.upload(Path::new(path), to, m).await };
+    async fn take(&self, to: &str, from: &Fs, path: &str, mode: u32, m: &Meter<'_>) -> Result<u64, String> {
+        if let Fs::Local = from {
+            return self.upload(Path::new(path), to, m).await;
+        }
         let (w, r) = tokio::io::duplex(1 << 20);
         let (done, total) = Default::default();
         let quiet = Meter::new(&done, &total, &|| {});
         // A read that fails ends both: the writer alone would take it for the file's end.
-        let size = tokio::try_join!(a.read_into(path, w, m), self.write_from(r, to, mode, &quiet))?.0;
+        let size = tokio::try_join!(from.read_into(path, w, m), self.write_from(r, to, mode, &quiet))?.0;
         self.whole(to, size).await
     }
 
@@ -675,7 +819,7 @@ impl Fs {
         let quiet = Meter::new(&done, &total, &|| {});
         let old = match self {
             Fs::Sftp(..) => self.held(remote).await.filter(|b| !b.is_empty()),
-            Fs::Smb(_) => None,
+            Fs::Smb(_) | Fs::Local => None,
         };
         let kept = match &old {
             Some(old) => self.keep(remote, old).await,
@@ -718,8 +862,9 @@ impl Fs {
     /// Downloads `remote` to `local`, over a file that's there only once all of it is here: a
     /// download that fails leaves that one as it was, and nothing of its own.
     async fn fetch(&self, remote: &str, local: &Path, m: &Meter<'_>) -> Result<u64, String> {
-        // A link stays, and the file it leads to is the one replaced.
-        let local = std::fs::canonicalize(local).unwrap_or_else(|_| local.to_path_buf());
+        // A link stays, and the file it leads to is the one replaced. (`dunce`: a message names it
+        // without Windows' `\\?\`, unless the path is long enough to need it.)
+        let local = dunce::canonicalize(local).unwrap_or_else(|_| local.to_path_buf());
         let old = std::fs::metadata(&local).ok();
         if old.as_ref().is_some_and(|o| !o.is_file()) {
             return self.download(remote, &local, m).await;
@@ -830,75 +975,6 @@ impl<'a> Meter<'a> {
     }
 }
 
-/// One end of a copy: this computer, or a server. Paths are text on both.
-#[derive(Clone)]
-enum Side {
-    Local,
-    Remote(Arc<Fs>),
-}
-
-impl Side {
-    fn smb(&self) -> bool {
-        matches!(self, Side::Remote(fs) if matches!(**fs, Fs::Smb(_)))
-    }
-
-    async fn stat(&self, path: &str, follow: bool) -> Result<Option<Entry>, String> {
-        match self {
-            Side::Local => Ok(local_entry(Path::new(path), follow)),
-            Side::Remote(fs) => fs.stat(path, follow).await,
-        }
-    }
-
-    async fn children(&self, path: &str, follow: bool) -> Result<(Vec<Entry>, Ids), String> {
-        match self {
-            Side::Local => Ok(std::fs::read_dir(path)
-                .map_err(|e| e.to_string())?
-                .flatten()
-                .filter_map(|e| match local_entry(&e.path(), false)? {
-                    l if l.link && follow => local_entry(&e.path(), true).filter(|to| !to.dir).or(Some(l)),
-                    l => Some(l),
-                })
-                .collect::<Vec<_>>())
-            .map(|all| (all, [None; 2])),
-            Side::Remote(fs) => fs.children(path, follow).await,
-        }
-    }
-
-    fn join(&self, dir: &str, name: &str) -> String {
-        match self {
-            Side::Local => Path::new(dir).join(name).to_string_lossy().into_owned(),
-            Side::Remote(_) => join(dir, name),
-        }
-    }
-
-    /// Where `name`, from a listing on the other side, goes in `dir` here.
-    fn place(&self, dir: &str, name: &str) -> Result<String, String> {
-        match self {
-            // Never outside `dir`, and never over another file: two names may become one here.
-            Side::Local => Ok(unique(Path::new(dir).join(local_name(name))).to_string_lossy().into_owned()),
-            // (A colon would name a stream of another file there, not a file.)
-            Side::Remote(_) if self.smb() && name.contains(['\\', ':']) => Err("a Windows share can't hold a name with a \\ or a : in it".into()),
-            Side::Remote(_) => Ok(join(dir, name)),
-        }
-    }
-
-    async fn mkdir(&self, path: &str, mode: u32) -> Result<(), String> {
-        match self {
-            Side::Local => std::fs::create_dir(path).map_err(|e| e.to_string()),
-            Side::Remote(fs) => {
-                fs.mkdir(path).await?;
-                if let Fs::Sftp(s, _) = &**fs
-                    && mode != 0
-                {
-                    // As private as the original, but ours to write in. A server that won't is fine.
-                    let _ = s.set_metadata(path, permissions(mode | 0o700)).await;
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
 /// What is at `path` on this computer. What's neither a file nor a folder (a link when not
 /// followed, a pipe, which would hang a read) counts as a link: not to be gone into.
 fn local_entry(path: &Path, follow: bool) -> Option<Entry> {
@@ -935,10 +1011,10 @@ struct Walked {
 /// the folder it's in, unless it was reached through a link: where the server numbers its files,
 /// that tells, but for a link beside what it leads to; so without `follow`, the folder the walk
 /// starts in counts as a link if another beside it has its number.
-async fn walk(side: &Side, path: &str, e: Entry, follow: bool, m: &Meter<'_>) -> Result<Walked, String> {
+async fn walk(fs: &Fs, path: &str, e: Entry, follow: bool, m: &Meter<'_>) -> Result<Walked, String> {
     let mut first = Node { parent: 0, depth: 0, path: path.into(), e, id: None };
-    if !follow && first.e.dir && side.smb() && !in_share(path)?.1.is_empty() {
-        let (all, [dot, _]) = side.children(parent(path), false).await?;
+    if !follow && first.e.dir && matches!(fs, Fs::Smb(_)) && !in_share(path)?.1.is_empty() {
+        let (all, [dot, _]) = fs.children(parent(path), false).await?;
         let me = all.iter().find(|e| e.name == first.e.name).and_then(|e| e.id);
         first.e.link |= me.is_some() && all.iter().filter(|e| e.id == me).count() > 1;
         first.id = dot;
@@ -956,11 +1032,11 @@ async fn walk(side: &Side, path: &str, e: Entry, follow: bool, m: &Meter<'_>) ->
             }
             // The first node's `id` is the number of the folder it's in.
             let above = if i == 0 { n.id } else { nodes[n.parent].id };
-            match side.children(&at, follow).await {
+            match fs.children(&at, follow).await {
                 Ok((_, [_, Some(up)])) if above.is_some_and(|a| a != up) => nodes[i].e.link = true,
                 Ok((all, [id, _])) => {
                     nodes[i].id = id;
-                    let own = |e: Entry| Node { parent: i, depth, path: side.join(&at, &e.name), e, id: None };
+                    let own = |e: Entry| Node { parent: i, depth, path: fs.join(&at, &e.name), e, id: None };
                     nodes.extend(all.into_iter().map(own));
                 }
                 Err(e) => failed.push(format!("{at}: {e}")),
@@ -1004,7 +1080,7 @@ fn failures(all: &[String]) -> String {
 /// Copies `path`, a file or a folder with everything in it, to `target`. One failure doesn't stop
 /// the rest. `replace`: `target` may be there, and files in it are overwritten and folders merged;
 /// otherwise the caller made sure it isn't.
-async fn copy_tree(from: &Side, to: &Side, path: &str, target: &str, replace: bool, m: &Meter<'_>) -> Result<Copied, String> {
+async fn copy_tree(from: &Arc<Fs>, to: &Arc<Fs>, path: &str, target: &str, replace: bool, m: &Meter<'_>) -> Result<Copied, String> {
     let root = from.stat(path, true).await?.ok_or("it isn't there any more")?;
     if root.link || root.special() {
         return Err("it is neither a file nor a folder".into());
@@ -1039,7 +1115,7 @@ async fn copy_tree(from: &Side, to: &Side, path: &str, target: &str, replace: bo
         let put = async {
             let dst = dst?;
             // A Windows share takes "A" and "a" for one name: the second would overwrite the first.
-            if !taken.insert(if to.smb() { dst.to_lowercase() } else { dst.clone() }) {
+            if !taken.insert(if matches!(**to, Fs::Smb(_)) { dst.to_lowercase() } else { dst.clone() }) {
                 return Err("another file has that name there".to_string());
             }
             let old = if look { to.stat(&dst, true).await? } else { None };
@@ -1053,11 +1129,9 @@ async fn copy_tree(from: &Side, to: &Side, path: &str, target: &str, replace: bo
                     Ok(size) => Ok((dst, false, size)),
                     Err(e) => {
                         // Half a file is nothing to keep, but what was there before isn't ours.
-                        if old.is_none() {
-                            let _ = match to {
-                                Side::Local => std::fs::remove_file(&dst).map_err(|e| e.to_string()),
-                                Side::Remote(fs) => fs.delete(&dst, false, false).await,
-                            };
+                        // (On this computer `fetch` leaves nothing of one that failed.)
+                        if old.is_none() && !matches!(**to, Fs::Local) {
+                            let _ = to.delete(&dst, false, false).await;
                         }
                         Err(e)
                     }
@@ -1086,10 +1160,10 @@ async fn copy_tree(from: &Side, to: &Side, path: &str, target: &str, replace: bo
 /// Whether the file `e` at `path` is the file `there` at `dst`, reached by another path: through a
 /// link, another share or another tab on the same host, or because the server is this computer. Two
 /// ends that can't be told apart so count a file of the same name, size and time as the same.
-async fn same_file(from: &Side, to: &Side, path: &str, e: &Entry, dst: &str, there: &Entry) -> bool {
-    match (from, to) {
-        (Side::Remote(a), Side::Remote(b)) if Arc::ptr_eq(a, b) => match &**a {
-            Fs::Sftp(..) => a.real(path).await == a.real(dst).await,
+async fn same_file(from: &Arc<Fs>, to: &Arc<Fs>, path: &str, e: &Entry, dst: &str, there: &Entry) -> bool {
+    match (&**from, &**to) {
+        (a, _) if Arc::ptr_eq(from, to) => match a {
+            Fs::Sftp(..) | Fs::Local => a.real(path).await == a.real(dst).await,
             Fs::Smb(smb) => {
                 let id = async |path: &str| {
                     let (share, p) = in_share(path).ok()?;
@@ -1099,31 +1173,27 @@ async fn same_file(from: &Side, to: &Side, path: &str, e: &Entry, dst: &str, the
                 one.is_some() && one == id(dst).await
             }
         },
-        (_, Side::Remote(_)) => (there.size, there.secs) == (e.size, e.secs),
-        _ => false,
+        (_, Fs::Local) => false,
+        _ => (there.size, there.secs) == (e.size, e.secs),
     }
 }
 
-/// Copies one file: how many bytes it was. A copy on a server is checked to be whole.
-async fn copy_file(from: &Side, to: &Side, n: &Node, dst: &str, m: &Meter<'_>, there: bool) -> Result<u64, String> {
-    let (a, b) = match (from, to) {
-        (Side::Remote(a), Side::Local) => {
-            let size = a.download(&n.path, Path::new(dst), m).await?;
-            // As private, or as runnable, as it is on the server (SFTP; SMB tells no mode).
-            #[cfg(unix)]
-            if n.e.mode & 0o777 != 0 {
-                let _ = std::fs::set_permissions(dst, std::os::unix::fs::PermissionsExt::from_mode(n.e.mode & 0o777));
-            }
-            return Ok(size);
+/// Copies one file: how many bytes it was. A copy on a server is checked to be whole; one to this
+/// computer arrives in a `.part` file first (`fetch`), so a failed one leaves nothing.
+async fn copy_file(from: &Arc<Fs>, to: &Arc<Fs>, n: &Node, dst: &str, m: &Meter<'_>, there: bool) -> Result<u64, String> {
+    if let Fs::Local = **to {
+        let size = from.fetch(&n.path, Path::new(dst), m).await?;
+        // As private, or as runnable, as it is on the server (SFTP; SMB tells no mode).
+        #[cfg(unix)]
+        if n.e.mode & 0o777 != 0 {
+            let _ = std::fs::set_permissions(dst, std::os::unix::fs::PermissionsExt::from_mode(n.e.mode & 0o777));
         }
-        (Side::Local, Side::Remote(b)) => return b.over(dst, from, &n.path, n.e.mode, m, there).await,
-        (Side::Remote(a), Side::Remote(b)) => (a, b),
-        (Side::Local, Side::Local) => return Err("both ends are this computer".into()),
-    };
-    let inside = if Arc::ptr_eq(a, b) { a.copy_inside(&n.path, dst, m).await? } else { None };
+        return Ok(size);
+    }
+    let inside = if Arc::ptr_eq(from, to) { from.copy_inside(&n.path, dst, m).await? } else { None };
     match inside {
-        Some(size) => b.whole(dst, size).await,
-        None => b.over(dst, from, &n.path, n.e.mode, m, there).await,
+        Some(size) => to.whole(dst, size).await,
+        None => to.over(dst, from, &n.path, n.e.mode, m, there).await,
     }
 }
 
@@ -1151,7 +1221,7 @@ async fn delete_nodes(fs: &Fs, nodes: &[Node], m: &Meter<'_>) -> Vec<String> {
 async fn delete_tree(fs: &Arc<Fs>, path: &str, m: &Meter<'_>) -> Result<(), String> {
     not_a_share(fs, path)?;
     let root = fs.stat(path, false).await?.ok_or("it isn't there any more")?;
-    let w = walk(&Side::Remote(fs.clone()), path, root, false, m).await?;
+    let w = walk(fs, path, root, false, m).await?;
     m.total.store(w.nodes.len() as u64, Relaxed);
     let mut failed = w.failed;
     failed.extend(delete_nodes(fs, &w.nodes, m).await);
@@ -1176,7 +1246,7 @@ async fn move_tree(fs: &Arc<Fs>, from: &str, to: &str, replace: bool, m: &Meter<
             match (folder(&src), folder(&old)) {
                 _ if !replace => Err("there is something of that name there".to_string()),
                 (true, true) => {
-                    todo.extend(fs.list(&a).await?.iter().map(|e| (join(&a, &e.name), join(&b, &e.name))));
+                    todo.extend(fs.list(&a).await?.iter().map(|e| (fs.join(&a, &e.name), fs.join(&b, &e.name))));
                     merged.push(a.clone());
                     Ok(())
                 }
@@ -1205,11 +1275,10 @@ async fn move_tree(fs: &Arc<Fs>, from: &str, to: &str, replace: bool, m: &Meter<
 /// Moves one thing to a name that's free, or a file onto another (`over`): a rename, or where the
 /// server can't, a copy whose source goes only once all of it has arrived.
 async fn move_one(fs: &Arc<Fs>, from: &str, to: &str, over: bool, m: &Meter<'_>) -> Result<(), String> {
-    if if over { fs.rename_over(from, to).await? } else { fs.rename_across(from, to).await? } {
+    if fs.can(Can::Rename) && if over { fs.rename_over(from, to).await? } else { fs.rename_across(from, to).await? } {
         return Ok(());
     }
-    let side = Side::Remote(fs.clone());
-    let r = copy_tree(&side, &side, from, to, over, m).await?;
+    let r = copy_tree(fs, fs, from, to, over, m).await?;
     let why = match (&r.from.failed[..], r.skipped, r.changed) {
         ([], 0, 0) => None,
         ([], 0, _) => Some("it changed while it was copied".to_string()),
@@ -1241,13 +1310,14 @@ fn not_a_share(fs: &Fs, path: &str) -> Result<(), String> {
 
 /// Copies (or with `cut`, on one server, moves) `path` into the folder `to`: where it ended up.
 async fn paste(from: &Arc<Fs>, fs: &Arc<Fs>, path: &str, to: &str, cut: bool, mut clash: Clash, m: &Meter<'_>) -> Result<String, String> {
-    let same = Arc::ptr_eq(from, fs);
+    let (same, name) = (Arc::ptr_eq(from, fs), from.name(path));
     if same {
-        let (dir, into) = (fs.real(parent(path)).await, fs.real(to).await);
+        let (dir, into) = (fs.real(&fs.parent(path)).await, fs.real(to).await);
         // A link can be moved into the folder it leads to; copied, it is that folder.
-        let me = if cut { join(&dir, last(path)) } else { fs.real(path).await };
-        let me = if Side::Remote(fs.clone()).smb() { me.to_lowercase() } else { me };
-        if into == me || into.starts_with(&format!("{me}/")) {
+        let me = if cut { fs.join(&dir, &name) } else { fs.real(path).await };
+        let me = if fs.any_case() { me.to_lowercase() } else { me };
+        let sep = if matches!(**fs, Fs::Local) { std::path::MAIN_SEPARATOR } else { '/' };
+        if into == me || into.starts_with(&format!("{me}{sep}")) {
             return Err("a folder can't go into itself".into());
         }
         if into == dir {
@@ -1257,24 +1327,24 @@ async fn paste(from: &Arc<Fs>, fs: &Arc<Fs>, path: &str, to: &str, cut: bool, mu
             clash = Clash::Keep;
         }
     }
-    let (target, replace) = place_top(fs, to, last(path), clash).await?;
+    let (target, replace) = place_top(fs, to, &name, clash).await?;
     if same && cut {
         return move_tree(fs, path, &target, replace, m).await.map(|()| format!("moved to {target}"));
     }
-    let r = copy_tree(&Side::Remote(from.clone()), &Side::Remote(fs.clone()), path, &target, replace, m).await?;
+    let r = copy_tree(from, fs, path, &target, replace, m).await?;
     r.verdict(format!("copied to {target}"))
 }
 
 /// Where `name` goes in the folder `to`, and whether it may replace what's there.
 async fn place_top(fs: &Arc<Fs>, to: &str, name: &str, clash: Clash) -> Result<(String, bool), String> {
-    let target = Side::Remote(fs.clone()).place(to, name)?;
+    let target = fs.place(to, name)?;
     let Some(old) = fs.stat(&target, false).await? else { return Ok((target, false)) };
     if clash == Clash::Replace {
         return Ok((target, true));
     }
     let mut i = 1;
     loop {
-        let target = join(to, &numbered(name, i, old.dir));
+        let target = fs.join(to, &numbered(name, i, old.dir));
         if fs.stat(&target, false).await?.is_none() {
             return Ok((target, false));
         }
@@ -1292,13 +1362,24 @@ pub struct Browser {
 impl Browser {
     /// Starts opening `fs` and publishes the state once it's there (or failed).
     pub fn new(fs: impl Future<Output = Result<Fs, String>> + Send + 'static, app: AppHandle, tab: u32) -> Self {
+        Self::open(async { fs.await.map(Arc::new) }, app, tab, String::new())
+    }
+
+    /// This computer's files, from the folder `start` ("": the home folder).
+    // Opened by the Files tab, which comes next.
+    #[allow(dead_code)]
+    pub fn local(app: AppHandle, tab: u32, start: String) -> Self {
+        Self::open(async { Ok(this_computer()) }, app, tab, start)
+    }
+
+    /// Opens `fs` and lists `start` there ("": its home folder).
+    fn open(fs: impl Future<Output = Result<Arc<Fs>, String>> + Send + 'static, app: AppHandle, tab: u32, start: String) -> Self {
         let b = Self { state: Default::default(), app, tab };
         let b2 = b.clone();
         tauri::async_runtime::spawn(async move {
             match fs.await {
                 Ok(fs) => {
-                    let fs = Arc::new(fs);
-                    let home = fs.home().await;
+                    let home = if start.is_empty() { fs.home().await } else { start };
                     b2.state.lock().unwrap().fs = Some(fs.clone());
                     b2.list(&fs, home).await;
                 }
@@ -1433,13 +1514,13 @@ impl Browser {
         let name = local.file_name().ok_or("name a file to upload")?.to_string_lossy().to_string();
         let size = std::fs::metadata(local).map_err(|e| format!("{}: {e}", local.display()))?.len();
         let remote = match remote {
-            "" => join(&fs.home().await, &name),
-            r if r.ends_with('/') => join(r, &name),
+            "" => fs.join(&fs.home().await, &name),
+            r if r.ends_with('/') => fs.join(r, &name),
             r => r.to_string(),
         };
-        let (from, to) = (Side::Local, Side::Remote(fs.clone()));
+        let from = this_computer();
         if let (Some(e), Some(there)) = (local_entry(local, true), fs.stat(&remote, true).await?)
-            && same_file(&from, &to, &local.to_string_lossy(), &e, &remote, &there).await
+            && same_file(&from, &fs, &local.to_string_lossy(), &e, &remote, &there).await
         {
             return Err("the same file is there already".into());
         }
@@ -1511,7 +1592,7 @@ impl Browser {
     pub async fn manage(&self, what: &str, remote: &str, to: &str) -> Result<(), String> {
         let fs = self.fs().await?;
         match what {
-            "folder" => Fs::mkdir(&fs, remote).await?,
+            "folder" => fs.mkdir(remote, 0).await?,
             "move" if to.is_empty() => return Err("say where to: \"to\"".into()),
             "move" => {
                 if fs.stat(to, false).await?.is_some() {
@@ -1548,7 +1629,7 @@ impl Browser {
     pub async fn clashes(&self, to: &str, paths: &[String], local: bool) -> Result<Vec<String>, String> {
         let fs = self.fs().await?;
         // A Windows share's names are the same in any case.
-        let key = |n: &str| if matches!(*fs, Fs::Smb(_)) { n.to_lowercase() } else { n.to_string() };
+        let key = |n: &str| if fs.any_case() { n.to_lowercase() } else { n.to_string() };
         let there: HashSet<String> = fs.list(to).await.map_err(|e| format!("{to}: {e}"))?.iter().map(|e| key(&e.name)).collect();
         let names = paths.iter().map(|p| if local { file_name(p) } else { last(p).to_string() });
         Ok(names.filter(|n| there.contains(&key(n))).collect())
@@ -1572,7 +1653,7 @@ impl Browser {
                     b.publish();
                 });
             }
-            Cmd::Mkdir { name } => self.run(move |fs, cwd| async move { fs.mkdir(&join(&cwd, &name)).await }, None),
+            Cmd::Mkdir { name } => self.run(move |fs, cwd| async move { fs.mkdir(&fs.join(&cwd, &name), 0).await }, None),
             Cmd::Rename { from, to } => self.run(
                 move |fs, _| async move {
                     not_a_share(&fs, &from)?;
@@ -1748,13 +1829,14 @@ impl Job {
                 let dir = directories::UserDirs::new()
                     .and_then(|d| d.download_dir().map(|p| p.to_path_buf()).or(Some(d.home_dir().to_path_buf())))
                     .unwrap_or_else(|| PathBuf::from("."));
-                let local = Side::Local.place(&dir.to_string_lossy(), last(path))?;
-                let r = copy_tree(&Side::Remote(fs.clone()), &Side::Local, path, &local, false, m).await?;
-                r.verdict(format!("saved to {local}"))
+                let here = this_computer();
+                let at = here.place(&dir.to_string_lossy(), &fs.name(path))?;
+                let r = copy_tree(fs, &here, path, &at, false, m).await?;
+                r.verdict(format!("saved to {at}"))
             }
             Job::Upload { to, clash } => {
                 let (target, replace) = place_top(fs, to, &file_name(path), *clash).await?;
-                let r = copy_tree(&Side::Local, &Side::Remote(fs.clone()), path, &target, replace, m).await?;
+                let r = copy_tree(&this_computer(), fs, path, &target, replace, m).await?;
                 r.verdict(format!("uploaded to {target}"))
             }
             Job::Delete => delete_tree(fs, path, m).await.map(|()| "deleted".into()),
@@ -1926,7 +2008,7 @@ mod tests {
     async fn held(fs: &Arc<Fs>, path: &str) -> Vec<(String, String)> {
         let Some(root) = fs.stat(path, false).await.unwrap() else { return vec![] };
         let mut all = vec![];
-        for n in walk(&Side::Remote(fs.clone()), path, root, false, &Meter::new(&Default::default(), &Default::default(), &|| {})).await.unwrap().nodes {
+        for n in walk(fs, path, root, false, &Meter::new(&Default::default(), &Default::default(), &|| {})).await.unwrap().nodes {
             let Fs::Sftp(s, _) = &**fs else { unreachable!() };
             let what = if n.e.link { "->".into() } else if n.e.dir { "/".into() } else { String::from_utf8(s.read(&n.path).await.unwrap()).unwrap() };
             all.push((n.path[path.len()..].to_string(), what));
@@ -1952,15 +2034,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let at = dir.to_string_lossy();
-        let local = Side::Local.place(&at, "src").unwrap();
-        let (here, there) = (Side::Local, Side::Remote(fs.clone()));
+        let local = this_computer().place(&at, "src").unwrap();
+        let (here, there) = (this_computer(), fs.clone());
         let r = copy_tree(&there, &here, "/src", &local, false, &m).await.unwrap();
         assert!(r.verdict("saved".into()).unwrap().starts_with("saved; 2 left out"));
         assert_eq!((done.load(Relaxed), total.load(Relaxed)), (10, 10));
         assert_eq!(std::fs::read(dir.join("src/sub/deep/c")).unwrap(), b"ccc");
         assert!(!dir.join("src/out").exists() && !dir.join("src/loop").exists());
         // Again: beside the first, not over it.
-        assert!(Side::Local.place(&at, "src").unwrap().ends_with("src (1)"));
+        assert!(here.place(&at, "src").unwrap().ends_with("src (1)"));
         // And back up, under a free name and then into a folder that's there.
         let (target, replace) = place_top(&fs, "/to", "src", Clash::Keep).await.unwrap();
         assert_eq!((target.as_str(), replace), ("/to/src (1)", false));
@@ -1983,14 +2065,14 @@ mod tests {
         let dir = crate::config::dir().join("stop-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let local = Side::Local.place(&dir.to_string_lossy(), "src").unwrap();
-        let there = Side::Remote(fs.clone());
+        let local = this_computer().place(&dir.to_string_lossy(), "src").unwrap();
+        let there = fs.clone();
         assert_eq!(walk(&there, "/src", fs.stat("/src", false).await.unwrap().unwrap(), false, &m).await.err().unwrap(), STOPPED);
         // Stopped once the folder is listed: the first tick comes then.
         stop.store(false, Relaxed);
         let tick = || stop.store(true, Relaxed);
         let late = Meter::new(&done, &total, &tick).until(&stop, &over);
-        let r = copy_tree(&there, &Side::Local, "/src", &local, false, &late).await.unwrap();
+        let r = copy_tree(&there, &this_computer(), "/src", &local, false, &late).await.unwrap();
         assert_eq!(r.verdict("saved".into()).unwrap_err(), STOPPED);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let before = held(&fs, "/src").await;
@@ -2005,7 +2087,7 @@ mod tests {
         let mid = Meter::new(&done, &total, &tick).until(&stop, &over);
         tokio::time::sleep(Duration::from_millis(120)).await;
         let one = dir.join("a.txt");
-        let r = copy_tree(&there, &Side::Local, "/src/a.txt", &one.to_string_lossy(), false, &mid).await.unwrap();
+        let r = copy_tree(&there, &this_computer(), "/src/a.txt", &one.to_string_lossy(), false, &mid).await.unwrap();
         assert_eq!(r.verdict("saved".into()).unwrap_err(), STOPPED);
         assert!(!one.exists());
         // A file written straight into (here an empty one, which has nothing to keep beside it)
@@ -2021,9 +2103,9 @@ mod tests {
             said.fetch_or(over.load(Relaxed), Relaxed);
         };
         let m = Meter::new(&done, &total, &tick).until(&stop, &over);
-        fs.over("/full", &Side::Local, &one.to_string_lossy(), 0, &m, true).await.unwrap();
+        fs.over("/full", &Fs::Local, &one.to_string_lossy(), 0, &m, true).await.unwrap();
         assert!(!said.load(Relaxed));
-        fs.over("/empty", &Side::Local, &one.to_string_lossy(), 0, &m, true).await.unwrap();
+        fs.over("/empty", &Fs::Local, &one.to_string_lossy(), 0, &m, true).await.unwrap();
         assert!(said.load(Relaxed) && !over.load(Relaxed));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2058,9 +2140,9 @@ mod tests {
     #[tokio::test]
     async fn a_file_isnt_uploaded_onto_itself() {
         let e = |size, secs| Entry { name: "a".into(), size, secs, ..Default::default() };
-        let to = Side::Remote(tree().await);
-        assert!(same_file(&Side::Local, &to, "a", &e(4, 9), "/a", &e(4, 9)).await);
-        assert!(!same_file(&Side::Local, &to, "a", &e(4, 9), "/a", &e(4, 8)).await);
+        let (from, to) = (this_computer(), tree().await);
+        assert!(same_file(&from, &to, "a", &e(4, 9), "/a", &e(4, 9)).await);
+        assert!(!same_file(&from, &to, "a", &e(4, 9), "/a", &e(4, 8)).await);
     }
 
     /// Lost after any number of changes, the connection leaves the old file or the new one, whole;
@@ -2085,7 +2167,7 @@ mod tests {
                 let r = if save {
                     fs.save("/f", b"new text").await.map(drop)
                 } else {
-                    copy_tree(&Side::Local, &Side::Remote(fs.clone()), &local.to_string_lossy(), "/f", true, &quiet).await.and_then(|r| r.verdict(String::new())).map(drop)
+                    copy_tree(&this_computer(), &fs, &local.to_string_lossy(), "/f", true, &quiet).await.and_then(|r| r.verdict(String::new())).map(drop)
                 };
                 // Once more, for a connection lost right after the last change.
                 let _ = fs.stat("/f", false).await;
@@ -2120,7 +2202,7 @@ mod tests {
         let local = crate::config::dir().join("in-place-test");
         std::fs::write(&local, "new").unwrap();
         for f in ["/link", "/theirs"] {
-            fs.over(f, &Side::Local, &local.to_string_lossy(), 0, &quiet, true).await.unwrap();
+            fs.over(f, &Fs::Local, &local.to_string_lossy(), 0, &quiet, true).await.unwrap();
         }
         std::fs::remove_file(&local).unwrap();
         let Fs::Sftp(s, _) = &*fs else { unreachable!() };
@@ -2128,7 +2210,7 @@ mod tests {
         assert_eq!((s.read("/f").await.unwrap(), s.read("/theirs").await.unwrap()), (b"new".to_vec(), b"new".to_vec()));
         assert_eq!(s.metadata("/theirs").await.unwrap().uid, Some(0));
         // A write that fails with the connection still there leaves the old one, and nothing else.
-        fs.over("/ours", &Side::Local, &local.to_string_lossy(), 0, &quiet, true).await.unwrap_err();
+        fs.over("/ours", &Fs::Local, &local.to_string_lossy(), 0, &quiet, true).await.unwrap_err();
         assert_eq!(s.read("/ours").await.unwrap(), b"old");
         assert_eq!(fs.list("/").await.unwrap().len(), 4);
     }
@@ -2149,7 +2231,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("in")).unwrap();
         let local = dir.join("in/src").to_string_lossy().into_owned();
-        let r = copy_tree(&Side::Remote(fs.clone()), &Side::Local, "/src", &local, false, &quiet).await.unwrap();
+        let r = copy_tree(&fs, &this_computer(), "/src", &local, false, &quiet).await.unwrap();
         // The made-up names can't be opened: said, three by name and the rest counted.
         let said = r.verdict(String::new()).unwrap_err();
         assert!(said.ends_with("and 3 more"), "{said}");
@@ -2215,6 +2297,114 @@ mod tests {
         assert_eq!(held(&fs, "/else").await, pairs(&[("", "/"), ("/keep", "keep")]));
     }
 
+    /// An empty scratch folder of this name.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = crate::config::dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// This computer is a backend like a server: its folders list as a server's do, and a tree
+    /// copied to it and back, or within it, is the same tree.
+    #[tokio::test]
+    async fn local_lists_and_copies() {
+        let (fs, here) = (tree().await, this_computer());
+        let (done, total) = Default::default();
+        let m = Meter::new(&done, &total, &|| {});
+        let dir = scratch("local-test");
+        let at = dir.to_string_lossy().into_owned();
+        let src = here.place(&at, "src").unwrap();
+        assert_eq!(here.parent(&src), at);
+        assert_eq!(here.join(&at, "src"), src);
+        copy_tree(&fs, &here, "/src", &src, false, &m).await.unwrap();
+        let listed = here.list(&src).await.unwrap();
+        let shape: Vec<_> = listed.iter().map(|e| (e.name.as_str(), e.dir, e.link)).collect();
+        assert_eq!(shape, [("sub", true, false), ("a.txt", false, false), ("file", false, false)]);
+        assert_eq!(listed.iter().filter(|e| !e.dir).map(|e| e.size).collect::<Vec<_>>(), [1, 4]);
+        assert!(listed.iter().all(|e| e.secs > 0), "every entry has its time");
+        copy_tree(&here, &fs, &src, "/to/back", false, &m).await.unwrap().verdict(String::new()).unwrap();
+        assert_eq!(held(&fs, "/to/back").await, pairs(&COPIED));
+        // Within this computer, and up again to compare.
+        let again = here.place(&at, "again").unwrap();
+        copy_tree(&here, &here, &src, &again, false, &m).await.unwrap().verdict(String::new()).unwrap();
+        copy_tree(&here, &fs, &again, "/to/again", false, &m).await.unwrap().verdict(String::new()).unwrap();
+        assert_eq!(held(&fs, "/to/again").await, pairs(&COPIED));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no .part file stays");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A link (a junction on Windows) to a folder elsewhere at `at`.
+    fn link_folder(to: &Path, at: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(to, at).unwrap();
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd").arg("/C").arg("mklink").arg("/J").arg(at).arg(to).output().unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        }
+    }
+
+    /// A link to a folder outside is listed as a link, never walked, and left out of a copy,
+    /// wherever the copy goes.
+    #[tokio::test]
+    async fn local_links_are_not_followed() {
+        let here = this_computer();
+        let (done, total) = Default::default();
+        let quiet = Meter::new(&done, &total, &|| {});
+        let dir = scratch("links-test");
+        std::fs::create_dir_all(dir.join("outside")).unwrap();
+        std::fs::write(dir.join("outside/secret"), "s").unwrap();
+        std::fs::create_dir_all(dir.join("inside")).unwrap();
+        std::fs::write(dir.join("inside/mine"), "m").unwrap();
+        // (mklink takes `\` alone.)
+        link_folder(&dir.join("outside"), &dir.join("inside").join("out"));
+        let inside = dir.join("inside").to_string_lossy().into_owned();
+        let listed = here.list(&inside).await.unwrap();
+        let out = listed.iter().find(|e| e.name == "out").unwrap();
+        assert!(out.link && !out.dir);
+        for follow in [false, true] {
+            let root = here.stat(&inside, follow).await.unwrap().unwrap();
+            let w = walk(&here, &inside, root, follow, &quiet).await.unwrap();
+            assert_eq!(w.nodes.len(), 3, "the folder, its file and the link");
+            assert!(w.nodes.iter().all(|n| !n.path.contains("secret")));
+        }
+        let fs = tree().await;
+        let r = copy_tree(&here, &fs, &inside, "/to/inside", false, &quiet).await.unwrap();
+        assert!(r.verdict("ok".into()).unwrap().contains("1 left out"));
+        assert_eq!(held(&fs, "/to/inside").await, pairs(&[("", "/"), ("/mine", "m")]));
+        let again = dir.join("again");
+        copy_tree(&here, &here, &inside, &again.to_string_lossy(), false, &quiet).await.unwrap();
+        assert!(again.join("mine").exists() && std::fs::symlink_metadata(again.join("out")).is_err());
+        assert_eq!(std::fs::read(dir.join("outside/secret")).unwrap(), b"s");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Above `C:\` are the drives, and a path past Windows' old 260 characters lists and copies.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_roots_and_long_paths() {
+        let here = this_computer();
+        assert!(here.list("").await.unwrap().iter().any(|e| e.name == "C:" && e.dir));
+        assert_eq!(here.join("", "C:"), r"C:\");
+        assert!(here.list(&here.join("", "C:")).await.unwrap().iter().any(|e| e.dir));
+        assert_eq!((here.parent(r"C:\Users"), here.parent(r"C:\")), (r"C:\".to_string(), String::new()));
+        assert_eq!((here.parent(r"\\nas\share\x"), here.parent(r"\\nas\share\")), (r"\\nas\share\".to_string(), String::new()));
+        let (done, total) = Default::default();
+        let quiet = Meter::new(&done, &total, &|| {});
+        let dir = scratch("long-test");
+        let deep = (0..6).fold(dir.clone(), |p, i| p.join(format!("{i}{}", "x".repeat(49))));
+        assert!(deep.as_os_str().len() > 300);
+        std::fs::create_dir_all(&deep).unwrap();
+        let sub = here.join(&deep.to_string_lossy(), "sub");
+        let fs = tree().await;
+        copy_tree(&fs, &here, "/src/sub", &sub, false, &quiet).await.unwrap().verdict(String::new()).unwrap();
+        assert_eq!(here.list(&sub).await.unwrap().iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["deep", "b"]);
+        copy_tree(&here, &fs, &sub, "/to/long", false, &quiet).await.unwrap().verdict(String::new()).unwrap();
+        assert_eq!(held(&fs, "/to/long").await, pairs(&[("", "/"), ("/b", "bb"), ("/deep", "/"), ("/deep/c", "ccc")]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The recursive jobs on SMB, against a Samba behind an SSH server (so any port will do), with
     /// two shares `files` and `other` the same login writes to:
     /// `XT_SMB_VIA=<user>:<password>@<host>:<port> cargo test smb_folders_live -- --ignored --nocapture`
@@ -2253,7 +2443,7 @@ mod tests {
                 delete_tree(&fs, old, &m).await.unwrap();
             }
         }
-        let (here, there) = (Side::Local, Side::Remote(fs.clone()));
+        let (here, there) = (this_computer(), fs.clone());
         copy_tree(&here, &there, &dir.join("xt").to_string_lossy(), "/files/xt", false, &m).await.unwrap().verdict(String::new()).unwrap();
         // Beside itself (within the server), into itself whatever the case, and to the other share.
         assert_eq!(go("/files/xt", "/files", false, Clash::Keep).await.unwrap(), "copied to /files/xt (1)");
