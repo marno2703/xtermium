@@ -1729,6 +1729,17 @@ async fn text_open(app: State<'_, App>, handle: AppHandle, path: String, tab: Op
     }
 }
 
+/// The strings in a file that isn't text (`textfile::strings`), for the editor tab to show: a
+/// file here, or with `tab` one on that tab's server, where no more than 16 MB is read.
+#[tauri::command]
+async fn text_strings(app: State<'_, App>, handle: AppHandle, path: String, tab: Option<u32>) -> Res<String> {
+    let bytes = match tab {
+        Some(tab) => text_on(&app, handle, tab)?.bytes_to(&path, 16 << 20).await?.0,
+        None => return tauri::async_runtime::spawn_blocking(move || textfile::strings_of(&path)).await.map_err(|e| e.to_string())?,
+    };
+    tauri::async_runtime::spawn_blocking(move || textfile::strings(&bytes)).await.map_err(|e| e.to_string())
+}
+
 /// Writes an editor tab's text back; gives the file's new stamp.
 #[tauri::command]
 async fn text_save(app: State<'_, App>, handle: AppHandle, path: String, text: String, eol: textfile::Eol, encoding: textfile::Encoding, tab: Option<u32>) -> Res<u64> {
@@ -2713,6 +2724,7 @@ fn main() {
             pick_save,
             pick_files,
             text_open,
+            text_strings,
             text_tab,
             text_tab_set,
             text_tab_unsaved,

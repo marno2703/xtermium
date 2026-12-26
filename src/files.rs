@@ -211,12 +211,12 @@ const CHUNK: u64 = 1 << 20;
 /// The biggest text file an assistant reads in one go (`Browser::text`).
 const TEXT_MAX: u64 = 1 << 20;
 
-/// Takes a file's bytes until there are more than `TEXT_MAX`, then refuses the rest.
-struct Capped<'a>(&'a mut Vec<u8>);
+/// Takes a file's bytes until there are more than its limit, then refuses the rest.
+struct Capped<'a>(&'a mut Vec<u8>, u64);
 
 impl AsyncWrite for Capped<'_> {
     fn poll_write(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, b: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
-        if self.0.len() as u64 > TEXT_MAX {
+        if self.0.len() as u64 > self.1 {
             return std::task::Poll::Ready(Err(std::io::Error::other("too big")));
         }
         self.0.extend_from_slice(b);
@@ -710,7 +710,7 @@ impl Fs {
             return None;
         }
         let (mut buf, done, total) = (vec![], AtomicU64::new(0), AtomicU64::new(0));
-        let (mut dst, quiet) = (Capped(&mut buf), Meter::new(&done, &total, &|| {}));
+        let (mut dst, quiet) = (Capped(&mut buf, TEXT_MAX), Meter::new(&done, &total, &|| {}));
         let read = tokio::time::timeout(Duration::from_secs(30), self.read_into(remote, &mut dst, &quiet)).await;
         (matches!(read, Ok(Ok(_))) && buf.len() as u64 <= TEXT_MAX).then_some(buf)
     }
@@ -1466,20 +1466,25 @@ impl Browser {
     /// A file's bytes there, up to `TEXT_MAX`, and when it last changed (an editor tab's file, and
     /// what `text` reads).
     pub async fn bytes(&self, remote: &str) -> Result<(Vec<u8>, u64), String> {
+        self.bytes_to(remote, TEXT_MAX).await
+    }
+
+    /// The file `remote`, if it is no more than `most` bytes, and when it last changed.
+    pub async fn bytes_to(&self, remote: &str, most: u64) -> Result<(Vec<u8>, u64), String> {
         let fs = self.fs().await?;
-        let big = || format!("{remote} is over the 1 MB this reads: download it");
+        let big = || format!("{remote} is over the {} MB this reads: download it", most >> 20);
         let secs = match fs.stat(remote, true).await? {
             None => return Err(format!("{remote}: no such file")),
             Some(e) if e.dir => return Err(format!("{remote} is a folder: list it with files")),
-            Some(e) if e.size > TEXT_MAX => return Err(big()),
+            Some(e) if e.size > most => return Err(big()),
             Some(e) => e.secs,
         };
         let mut buf = Vec::new();
         let (done, total) = (AtomicU64::new(0), AtomicU64::new(0));
         // Some files say they're empty and never end (/dev/zero, a pipe): no more is read than this takes.
-        let (mut dst, meter) = (Capped(&mut buf), Meter::new(&done, &total, &|| {}));
+        let (mut dst, meter) = (Capped(&mut buf, most), Meter::new(&done, &total, &|| {}));
         let read = tokio::time::timeout(Duration::from_secs(30), fs.read_into(remote, &mut dst, &meter)).await.map_err(|_| format!("{remote} took too long to read"))?;
-        if buf.len() as u64 > TEXT_MAX {
+        if buf.len() as u64 > most {
             return Err(big());
         }
         read?;
