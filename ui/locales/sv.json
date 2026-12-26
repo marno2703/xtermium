@@ -594,7 +594,6 @@
   "Closed {name}, which was still connected.": "Stängde {name}, som fortfarande var ansluten.",
   "Closed {n} tabs that were still connected.": "Stängde {n} flikar som fortfarande var anslutna.",
   "Reopen": "Öppna igen",
-  "Only terminal and RDP tabs can move to a window of their own.": "Bara terminal- och RDP-flikar kan flyttas till ett eget fönster.",
   "Layout {name} saved: {n} sessions.": "Layouten {name} sparad: {n} sessioner.",
   "Deleted {name}.": "Tog bort {name}.",
   "Undo": "Ångra",
@@ -1766,5 +1765,17 @@
   "Notes from one agent to the next: handoff_save, handoffs.": "Anteckningar från en agent till nästa: handoff_save, handoffs.",
   "Using the cloud copy keeps a restore point of this device's first.": "När du använder molnkopian sparas först en återställningspunkt för den här enheten.",
   "What you changed isn't saved.": "Dina ändringar är inte sparade.",
-  "Before the cloud copy": "Före molnkopian"
+  "Before the cloud copy": "Före molnkopian",
+  "Move {name} to the bin?": "Flytta {name} till papperskorgen?",
+  "Move {n} items to the bin?": "Flytta {n} objekt till papperskorgen?",
+  "Move to the bin": "Flytta till papperskorgen",
+  "Move to the bin…": "Flytta till papperskorgen…",
+  "Copied, not moved: the originals stay where they are.": "Kopierat, inte flyttat: originalen ligger kvar.",
+  "Open a folder on the other side first.": "Öppna först en mapp på andra sidan.",
+  "opening…": "öppnar…",
+  "Unencrypted": "Okrypterat",
+  "Copy the picked files to the other side (F5)": "Kopiera de valda filerna till andra sidan (F5)",
+  "Copy the picked files to the other side": "Kopiera de valda filerna till andra sidan",
+  "File transfer tabs can't be shared yet.": "Flikar för filöverföring kan inte delas ännu.",
+  "Only terminal, RDP and File transfer tabs can move to a window of their own.": "Bara flikar för terminal, RDP och filöverföring kan flyttas till ett eget fönster."
 }

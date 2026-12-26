@@ -594,7 +594,6 @@
   "Closed {name}, which was still connected.": "أُغلق {name} وكان ما زال متصلًا.",
   "Closed {n} tabs that were still connected.": "أُغلقت {n} ألسنة كانت ما زالت متصلة.",
   "Reopen": "إعادة الفتح",
-  "Only terminal and RDP tabs can move to a window of their own.": "يمكن نقل ألسنة الطرفية وRDP فقط إلى نافذة خاصة بها.",
   "Layout {name} saved: {n} sessions.": "حُفظ التخطيط {name}: {n} جلسة.",
   "Deleted {name}.": "حُذف {name}.",
   "Undo": "تراجع",
@@ -1766,5 +1765,17 @@
   "Notes from one agent to the next: handoff_save, handoffs.": "ملاحظات من وكيل إلى الذي يليه: handoff_save، handoffs.",
   "Using the cloud copy keeps a restore point of this device's first.": "عند استخدام نسخة السحابة تُحفظ أولًا نقطة استعادة لنسخة هذا الجهاز.",
   "What you changed isn't saved.": "ما غيّرته لم يُحفظ.",
-  "Before the cloud copy": "قبل نسخة السحابة"
+  "Before the cloud copy": "قبل نسخة السحابة",
+  "Move {name} to the bin?": "نقل {name} إلى سلة المحذوفات؟",
+  "Move {n} items to the bin?": "نقل {n} عنصر إلى سلة المحذوفات؟",
+  "Move to the bin": "نقل إلى سلة المحذوفات",
+  "Move to the bin…": "نقل إلى سلة المحذوفات…",
+  "Copied, not moved: the originals stay where they are.": "تم النسخ ولم يتم النقل: تبقى الأصول في مكانها.",
+  "Open a folder on the other side first.": "افتح أولًا مجلدًا في الجانب الآخر.",
+  "opening…": "جارٍ الفتح…",
+  "Unencrypted": "غير مشفّر",
+  "Copy the picked files to the other side (F5)": "انسخ الملفات المحددة إلى الجانب الآخر (F5)",
+  "Copy the picked files to the other side": "انسخ الملفات المحددة إلى الجانب الآخر",
+  "File transfer tabs can't be shared yet.": "لا يمكن مشاركة ألسنة نقل الملفات بعد.",
+  "Only terminal, RDP and File transfer tabs can move to a window of their own.": "يمكن نقل ألسنة الطرفية وRDP ونقل الملفات فقط إلى نافذة خاصة بها."
 }

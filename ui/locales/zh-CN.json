@@ -594,7 +594,6 @@
   "Closed {name}, which was still connected.": "已关闭仍处于连接状态的 {name}。",
   "Closed {n} tabs that were still connected.": "已关闭 {n} 个仍处于连接状态的标签页。",
   "Reopen": "重新打开",
-  "Only terminal and RDP tabs can move to a window of their own.": "只有终端和 RDP 标签页可以移到独立窗口。",
   "Layout {name} saved: {n} sessions.": "布局 {name} 已保存：{n} 个会话。",
   "Deleted {name}.": "已删除 {name}。",
   "Undo": "撤销",
@@ -1766,5 +1765,17 @@
   "Notes from one agent to the next: handoff_save, handoffs.": "一个智能体留给下一个的笔记：handoff_save、handoffs。",
   "Using the cloud copy keeps a restore point of this device's first.": "使用云端副本前，会先为本设备保留一个还原点。",
   "What you changed isn't saved.": "你的更改尚未保存。",
-  "Before the cloud copy": "使用云端副本前"
+  "Before the cloud copy": "使用云端副本前",
+  "Move {name} to the bin?": "把 {name} 移到回收站?",
+  "Move {n} items to the bin?": "把 {n} 项移到回收站?",
+  "Move to the bin": "移到回收站",
+  "Move to the bin…": "移到回收站…",
+  "Copied, not moved: the originals stay where they are.": "已复制,未移动:原文件保持原样。",
+  "Open a folder on the other side first.": "请先打开另一侧的文件夹。",
+  "opening…": "正在打开…",
+  "Unencrypted": "未加密",
+  "Copy the picked files to the other side (F5)": "把选中的文件复制到另一侧 (F5)",
+  "Copy the picked files to the other side": "把选中的文件复制到另一侧",
+  "File transfer tabs can't be shared yet.": "文件传输标签页暂时不能共享。",
+  "Only terminal, RDP and File transfer tabs can move to a window of their own.": "只有终端、RDP 和文件传输标签页可以移到单独的窗口。"
 }

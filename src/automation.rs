@@ -658,7 +658,7 @@ fn typed(text: &str) -> Vec<crate::term::Typed> {
 }
 
 /// What a tool that works on a terminal or a desktop is told of a Files tab.
-const FILES_TAB: &str = "that's a Files tab: use files, upload, download and the file_ tools";
+const FILES_TAB: &str = "that's a File transfer tab: use files, upload, download and the file_ tools";
 
 /// What a remote desktop, website or BMC console tab shows now.
 pub(crate) async fn picture(handle: &AppHandle, id: u32) -> Result<Picture, String> {

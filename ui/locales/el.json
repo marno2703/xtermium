@@ -594,7 +594,6 @@
   "Closed {name}, which was still connected.": "Έκλεισε το {name}, που ήταν ακόμη συνδεδεμένο.",
   "Closed {n} tabs that were still connected.": "Έκλεισαν {n} καρτέλες που ήταν ακόμη συνδεδεμένες.",
   "Reopen": "Επανάνοιγμα",
-  "Only terminal and RDP tabs can move to a window of their own.": "Μόνο οι καρτέλες τερματικού και RDP μπορούν να μετακινηθούν σε δικό τους παράθυρο.",
   "Layout {name} saved: {n} sessions.": "Η διάταξη {name} αποθηκεύτηκε: {n} συνεδρίες.",
   "Deleted {name}.": "Το {name} διαγράφηκε.",
   "Undo": "Αναίρεση",
@@ -1766,5 +1765,17 @@
   "Notes from one agent to the next: handoff_save, handoffs.": "Σημειώσεις από τον έναν πράκτορα στον επόμενο: handoff_save, handoffs.",
   "Using the cloud copy keeps a restore point of this device's first.": "Η χρήση του αντιγράφου του cloud κρατά πρώτα ένα σημείο επαναφοράς αυτής της συσκευής.",
   "What you changed isn't saved.": "Οι αλλαγές σας δεν έχουν αποθηκευτεί.",
-  "Before the cloud copy": "Πριν από το αντίγραφο του cloud"
+  "Before the cloud copy": "Πριν από το αντίγραφο του cloud",
+  "Move {name} to the bin?": "Μετακίνηση του {name} στον κάδο;",
+  "Move {n} items to the bin?": "Μετακίνηση {n} στοιχείων στον κάδο;",
+  "Move to the bin": "Μετακίνηση στον κάδο",
+  "Move to the bin…": "Μετακίνηση στον κάδο…",
+  "Copied, not moved: the originals stay where they are.": "Αντιγράφηκε, δεν μετακινήθηκε: τα πρωτότυπα μένουν στη θέση τους.",
+  "Open a folder on the other side first.": "Ανοίξτε πρώτα έναν φάκελο στην άλλη πλευρά.",
+  "opening…": "άνοιγμα…",
+  "Unencrypted": "Χωρίς κρυπτογράφηση",
+  "Copy the picked files to the other side (F5)": "Αντιγραφή των επιλεγμένων αρχείων στην άλλη πλευρά (F5)",
+  "Copy the picked files to the other side": "Αντιγραφή των επιλεγμένων αρχείων στην άλλη πλευρά",
+  "File transfer tabs can't be shared yet.": "Οι καρτέλες μεταφοράς αρχείων δεν μπορούν ακόμη να κοινοποιηθούν.",
+  "Only terminal, RDP and File transfer tabs can move to a window of their own.": "Μόνο οι καρτέλες τερματικού, RDP και μεταφοράς αρχείων μπορούν να μεταφερθούν σε δικό τους παράθυρο."
 }

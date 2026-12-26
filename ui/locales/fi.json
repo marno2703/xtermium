@@ -319,7 +319,6 @@
   "On": "Päällä",
   "One file with all of xtermium's configuration: sessions, folders, shared logins with their passwords, tunnels, snippets, settings and trusted server keys, encrypted with this passphrase.": "Yksi tiedosto kaikilla xtermiumin määrityksillä: istunnot, kansiot, jaetut kirjautumiset salasanoineen, tunnelit, katkelmat, asetukset ja luotetut palvelinavaimet, salattuna tällä tunnuslauseella.",
   "One password for many sessions goes in a shared login:": "Yksi salasana monelle istunnolle kuuluu jaettuun kirjautumiseen:",
-  "Only terminal and RDP tabs can move to a window of their own.": "Vain pääte- ja RDP-välilehdet voivat siirtyä omaan ikkunaansa.",
   "Open": "Avaa",
   "Open Browser sessions": "Avaa selainistunnot",
   "Open a local shell": "Avaa paikallinen komentotulkki",
@@ -1766,5 +1765,17 @@
   "Notes from one agent to the next: handoff_save, handoffs.": "Muistiinpanoja agentilta seuraavalle: handoff_save, handoffs.",
   "Using the cloud copy keeps a restore point of this device's first.": "Pilvikopion käyttäminen tallentaa ensin palautuspisteen tästä laitteesta.",
   "What you changed isn't saved.": "Muutoksiasi ei ole tallennettu.",
-  "Before the cloud copy": "Ennen pilvikopiota"
+  "Before the cloud copy": "Ennen pilvikopiota",
+  "Move {name} to the bin?": "Siirretäänkö {name} roskakoriin?",
+  "Move {n} items to the bin?": "Siirretäänkö {n} kohdetta roskakoriin?",
+  "Move to the bin": "Siirrä roskakoriin",
+  "Move to the bin…": "Siirrä roskakoriin…",
+  "Copied, not moved: the originals stay where they are.": "Kopioitu, ei siirretty: alkuperäiset jäävät paikoilleen.",
+  "Open a folder on the other side first.": "Avaa ensin kansio toiselta puolelta.",
+  "opening…": "avataan…",
+  "Unencrypted": "Salaamaton",
+  "Copy the picked files to the other side (F5)": "Kopioi valitut tiedostot toiselle puolelle (F5)",
+  "Copy the picked files to the other side": "Kopioi valitut tiedostot toiselle puolelle",
+  "File transfer tabs can't be shared yet.": "Tiedostonsiirtovälilehtiä ei voi vielä jakaa.",
+  "Only terminal, RDP and File transfer tabs can move to a window of their own.": "Vain pääte-, RDP- ja tiedostonsiirtovälilehdet voi siirtää omaan ikkunaansa."
 }

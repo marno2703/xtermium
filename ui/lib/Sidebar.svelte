@@ -32,7 +32,7 @@
     browser: N_("Website"),
     agent: N_("AI agent"),
     file: N_("File"),
-    files: N_("Files"),
+    files: N_("File transfer"),
   };
 
   /** The hover hint on a session: its type, who and where it connects, and the rest worth knowing. */
@@ -69,7 +69,7 @@
     else if (k.type === "file") add(_("File"), k.path || _("asked when the tab opens"));
     else if (k.type === "files") {
       const c = login(k.credential);
-      add(_("Protocol"), { sftp: "SFTP", s3: "S3", ftp: "FTP" }[k.how]);
+      add(_("How"), { sftp: "SFTP", s3: "S3", ftp: "FTP" }[k.how]);
       add(_("User"), c ? _("{user} (shared login “{name}”)", { user: c.user, name: c.name }) : k.user || _("asked when connecting"));
       if (k.how === "s3") {
         add(_("Bucket"), k.bucket || _("all your buckets"));

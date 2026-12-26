@@ -87,16 +87,20 @@
   }
 
   // What reaches a machine first, then what doesn't: two rows of six.
-  const KINDS: [KindName, string][] = [["ssh", "SSH"], ["rdp", "RDP"], ["vnc", "VNC"], ["kvm", "BMC"], ["telnet", "Telnet"], ["winrm", "WinRM"], ["browser", N_("Browser")], ["shell", N_("Shell")], ["serial", N_("Serial")], ["file", N_("File")], ["files", N_("Files")], ["agent", N_("AI Agent")]];
-  /** The ways a Files session reaches its server (src/config.rs `FilesHow`). */
+  const KINDS: [KindName, string][] = [["ssh", "SSH"], ["rdp", "RDP"], ["vnc", "VNC"], ["kvm", "BMC"], ["telnet", "Telnet"], ["winrm", "WinRM"], ["browser", N_("Browser")], ["shell", N_("Shell")], ["serial", N_("Serial")], ["file", N_("File")], ["files", N_("File transfer")], ["agent", N_("AI Agent")]];
+  /** The ways a File transfer session reaches its server (src/config.rs `FilesHow`). */
   const HOWS: [FilesHow, string][] = [["sftp", "SFTP"], ["s3", "S3"], ["ftp", "FTP"]];
   type Files = Extract<Kind, { type: "files" }>;
   /** Another way brings its usual port, unless a port of the person's own is set. */
+  /** What was typed for each way, to come back to: a user or a jump host typed for SFTP survives a look at S3. */
+  const typed: Partial<Record<FilesHow, { user: string; jump: Files["jump"] }>> = {};
   function setHow(f: Files, how: FilesHow) {
     if ([21, 22, 443, 990].includes(f.port)) f.port = { sftp: 22, s3: 443, ftp: 21 }[how];
+    typed[f.how] = { user: f.user, jump: f.jump };
     // A user typed for one way isn't the other's access key id, and a jump host is SFTP's alone.
-    if ((f.how === "s3") !== (how === "s3")) f.user = "";
-    if (how !== "sftp") f.jump = null;
+    const back = typed[how];
+    if ((f.how === "s3") !== (how === "s3")) f.user = back?.user ?? "";
+    f.jump = how === "sftp" ? (back?.jump ?? f.jump) : null;
     f.how = how;
   }
   /** FTP over TLS from the first byte is on 990, the rest on 21. */
@@ -329,8 +333,8 @@
         {#if !f.credential}<span>{_("User")}</span><input bind:value={f.user} placeholder={_("asked when connecting")} />{/if}
         <span>{_("Encryption")}</span>
         <select bind:value={() => f.tls ?? "explicit", (v) => setTls(f, v)}>
-          <option value="explicit">{_("TLS, started on the usual port")}</option>
-          <option value="implicit">{_("TLS from the first byte (usually port 990)")}</option>
+          <option value="explicit">{_("TLS on the usual port")}</option>
+          <option value="implicit">{_("TLS from the start (usually port 990)")}</option>
           <option value="none">{_("None")}</option>
         </select>
         {#if f.tls === "none"}
@@ -341,9 +345,9 @@
         <Login bind:value={() => f.credential ?? "", (v) => (f.credential = v)} />
         {#if !f.credential}<span>{_("Access key ID")}</span><input bind:value={f.user} placeholder={_("asked when connecting")} spellcheck="false" />{/if}
         <span>{_("Bucket")}</span>
-        <input bind:value={() => f.bucket ?? "", (v) => (f.bucket = v)} placeholder={_("empty lists the buckets your key can see")} spellcheck="false" />
+        <input bind:value={() => f.bucket ?? "", (v) => (f.bucket = v)} placeholder={_("leave empty to list the buckets your key can see")} spellcheck="false" />
         <span>{_("Server")}</span>
-        <input bind:value={() => f.endpoint ?? "", (v) => (f.endpoint = v)} placeholder={_("empty is Amazon S3, or an address like https://s3.example.com")} spellcheck="false" />
+        <input bind:value={() => f.endpoint ?? "", (v) => (f.endpoint = v)} placeholder={_("leave empty for Amazon S3, or enter an address like https://s3.example.com")} spellcheck="false" />
         <span>{_("Region")}</span>
         <input bind:value={() => f.region ?? "", (v) => (f.region = v)} placeholder="us-east-1" spellcheck="false" />
         <span></span>
@@ -354,7 +358,7 @@
         <p class="weak">{_("The secret key is asked for when you connect, and can be remembered. A shared login keeps it for every session that uses it.")}</p>
       {/if}
       <span>{_("Server folder")}</span>
-      <input bind:value={() => f.start ?? "", (v) => (f.start = v)} placeholder={f.how === "s3" ? _("a prefix in the bucket; empty is the top") : _("empty is where the server starts you")} spellcheck="false" />
+      <input bind:value={() => f.start ?? "", (v) => (f.start = v)} placeholder={f.how === "s3" ? _("a prefix in the bucket; leave empty for the top") : _("leave empty to start where the server puts you")} spellcheck="false" />
       <span>{_("This computer")}</span>
       <PathInput bind:value={() => f.local ?? "", (v) => (f.local = v)} dirs placeholder={_("your home folder")} />
     {:else if s.kind.type === "browser"}

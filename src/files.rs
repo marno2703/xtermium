@@ -1859,7 +1859,12 @@ impl Browser {
             Job::Paste { cut: true, .. } => What::Move,
             Job::Paste { .. } => What::Copy,
         };
-        let label = |p: &String| if what == What::Upload { file_name(p) } else { last(p).to_string() };
+        // (A path on this computer is named by its own separators, a server's by "/".)
+        let label = |p: &String| match &job {
+            Job::Upload { .. } => file_name(p),
+            Job::Paste { fs: from, .. } => from.name(p),
+            _ => fs.name(p),
+        };
         let rows: Vec<_> = paths.iter().map(|p| self.transfer(what, label(p), 0)).collect();
         self.publish_progress();
         let b = self.clone();

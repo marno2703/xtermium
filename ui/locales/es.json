@@ -594,7 +594,6 @@
   "Closed {name}, which was still connected.": "Se cerró {name}, que aún estaba conectado.",
   "Closed {n} tabs that were still connected.": "Se cerraron {n} pestañas que seguían conectadas.",
   "Reopen": "Reabrir",
-  "Only terminal and RDP tabs can move to a window of their own.": "Solo las pestañas de terminal y RDP pueden pasar a una ventana propia.",
   "Layout {name} saved: {n} sessions.": "Diseño {name} guardado: {n} sesiones.",
   "Deleted {name}.": "{name} eliminado.",
   "Undo": "Deshacer",
@@ -1766,5 +1765,17 @@
   "Notes from one agent to the next: handoff_save, handoffs.": "Notas de un agente al siguiente: handoff_save, handoffs.",
   "Using the cloud copy keeps a restore point of this device's first.": "Al usar la copia de la nube se guarda antes un punto de restauración de este dispositivo.",
   "What you changed isn't saved.": "Lo que has cambiado no está guardado.",
-  "Before the cloud copy": "Antes de la copia de la nube"
+  "Before the cloud copy": "Antes de la copia de la nube",
+  "Move {name} to the bin?": "¿Mover {name} a la papelera?",
+  "Move {n} items to the bin?": "¿Mover {n} elementos a la papelera?",
+  "Move to the bin": "Mover a la papelera",
+  "Move to the bin…": "Mover a la papelera…",
+  "Copied, not moved: the originals stay where they are.": "Copiado, no movido: los originales siguen donde estaban.",
+  "Open a folder on the other side first.": "Abre primero una carpeta del otro lado.",
+  "opening…": "abriendo…",
+  "Unencrypted": "Sin cifrar",
+  "Copy the picked files to the other side (F5)": "Copiar los archivos elegidos al otro lado (F5)",
+  "Copy the picked files to the other side": "Copiar los archivos elegidos al otro lado",
+  "File transfer tabs can't be shared yet.": "Las pestañas de transferencia de archivos aún no se pueden compartir.",
+  "Only terminal, RDP and File transfer tabs can move to a window of their own.": "Solo las pestañas de terminal, RDP y transferencia de archivos pueden pasar a una ventana propia."
 }

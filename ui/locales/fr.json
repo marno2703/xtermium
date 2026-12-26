@@ -594,7 +594,6 @@
   "Closed {name}, which was still connected.": "{name} fermé, qui était encore connecté.",
   "Closed {n} tabs that were still connected.": "{n} onglets fermés qui étaient encore connectés.",
   "Reopen": "Rouvrir",
-  "Only terminal and RDP tabs can move to a window of their own.": "Seuls les onglets de terminal et RDP peuvent passer dans leur propre fenêtre.",
   "Layout {name} saved: {n} sessions.": "Disposition {name} enregistrée : {n} sessions.",
   "Deleted {name}.": "{name} supprimé.",
   "Undo": "Annuler",
@@ -1766,5 +1765,17 @@
   "Notes from one agent to the next: handoff_save, handoffs.": "Notes d'un agent au suivant : handoff_save, handoffs.",
   "Using the cloud copy keeps a restore point of this device's first.": "Utiliser la copie du cloud garde d'abord un point de restauration de cet appareil.",
   "What you changed isn't saved.": "Vos modifications ne sont pas enregistrées.",
-  "Before the cloud copy": "Avant la copie du cloud"
+  "Before the cloud copy": "Avant la copie du cloud",
+  "Move {name} to the bin?": "Mettre {name} à la corbeille ?",
+  "Move {n} items to the bin?": "Mettre {n} éléments à la corbeille ?",
+  "Move to the bin": "Mettre à la corbeille",
+  "Move to the bin…": "Mettre à la corbeille…",
+  "Copied, not moved: the originals stay where they are.": "Copié, pas déplacé : les originaux restent où ils sont.",
+  "Open a folder on the other side first.": "Ouvrez d'abord un dossier de l'autre côté.",
+  "opening…": "ouverture…",
+  "Unencrypted": "Non chiffré",
+  "Copy the picked files to the other side (F5)": "Copier les fichiers choisis de l'autre côté (F5)",
+  "Copy the picked files to the other side": "Copier les fichiers choisis de l'autre côté",
+  "File transfer tabs can't be shared yet.": "Les onglets de transfert de fichiers ne peuvent pas encore être partagés.",
+  "Only terminal, RDP and File transfer tabs can move to a window of their own.": "Seuls les onglets de terminal, RDP et de transfert de fichiers peuvent passer dans une fenêtre à part."
 }

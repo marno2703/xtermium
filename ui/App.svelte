@@ -26,6 +26,7 @@
   import Settings, { openSettings } from "./lib/Settings.svelte";
   import LockScreen from "./lib/LockScreen.svelte";
   import Files from "./lib/Files.svelte";
+  import FilesTab from "./lib/FilesTab.svelte";
   import HandoffEdit from "./lib/HandoffEdit.svelte";
   import Handoffs from "./lib/Handoffs.svelte";
   import Keys from "./lib/Keys.svelte";
@@ -227,6 +228,8 @@
   const desks: Record<number, Rdp | undefined> = $state({});
   /** Website and console views by tab key (one moving to another window is let go of). */
   const pages: Record<number, Web | undefined> = $state({});
+  /** File transfer tabs' views, by tab key (`release` before a move to another window). */
+  const transfers: Record<number, FilesTab | undefined> = $state({});
   let nextKey = 1;
 
   boot().then(() => {
@@ -456,11 +459,6 @@
       .slice(0, 5),
   );
   function open(session: Session, from?: Tab): number | undefined {
-    // A Files session is saved, shown and edited; its tab comes later.
-    if (session.kind.type === "files") {
-      toast(_("Files sessions can't be opened yet."));
-      return;
-    }
     siteIcon(session);
     // A file on a server is read over that session's tab: it opens first when it isn't open.
     if (session.kind.type === "file" && session.kind.session) {
@@ -597,6 +595,7 @@
   function unshareable(t: Tab) {
     const k = t.session.kind.type;
     if (k === "browser" && app.os !== "windows") return _("Website tabs can be shared on Windows only.");
+    if (k === "files") return _("File transfer tabs can't be shared yet.");
     return "";
   }
 
@@ -1099,13 +1098,13 @@
     unpane(key, heir);
   }
 
-  /** Terminals and RDP desktops move to a window of their own; VNC, websites and consoles don't. */
+  /** Terminals, RDP desktops and File transfer tabs move to a window of their own; VNC, websites and consoles don't. */
   /** Ctrl+Alt+Del on a remote desktop: this computer keeps the real one (Windows always does). */
   async function ctrlAltDel(id: number) {
     const keys = ["ControlLeft", "AltLeft", "Delete"];
     for (const [code, down] of [...keys.map((k) => [k, true] as const), ...keys.reverse().map((k) => [k, false] as const)]) await invoke("rdp_input", { id, ev: { t: "key", code, down } }).catch(() => {});
   }
-  const detachable = (k: Session["kind"]) => k.type === "rdp" || !(isDesktop(k) || k.type === "browser" || k.type === "kvm" || k.type === "coop");
+  const detachable = (k: Session["kind"]) => k.type === "rdp" || k.type === "files" || !(isDesktop(k) || k.type === "browser" || k.type === "kvm" || k.type === "coop");
 
   // ---- detached tabs: a terminal in a window of its own (Detached.svelte), its connection kept.
   // Closing that window, its menu's "Reattach", or Tasks here bring it back.
@@ -1113,7 +1112,7 @@
     const t = tabs.find((t) => t.key === key);
     if (!t) return;
     const k = t.session.kind;
-    if (!t.id || !detachable(k)) return void (app.status = _("Only terminal and RDP tabs can move to a window of their own."));
+    if (!t.id || !detachable(k)) return void (app.status = _("Only terminal, RDP and File transfer tabs can move to a window of their own."));
     const box = document.querySelector(`.view[data-pane="${panes.indexOf(key)}"]`)?.getBoundingClientRect();
     const scale = app.settings?.ui_scale ?? 1;
     // The new window has a title bar of its own over the view: the view keeps its size.
@@ -1129,7 +1128,7 @@
     } catch (e) {
       return void (app.status = String(e));
     }
-    (views[key] ?? desks[key])?.release();
+    (views[key] ?? desks[key] ?? transfers[key])?.release();
     const heir = nextTo(key);
     Object.assign(t, { detached: true, attach: t.id });
     unpane(key, heir);
@@ -1198,7 +1197,7 @@
       list = list.filter((t) => !t.unsaved);
       if (!list.length) return;
     }
-    const held = list.map((t) => views[t.key] ?? desks[t.key] ?? pages[t.key]);
+    const held = list.map((t) => views[t.key] ?? desks[t.key] ?? pages[t.key] ?? transfers[t.key]);
     const web = list.filter((t) => t.id && ["browser", "kvm"].includes(t.session.kind.type)).map((t) => t.id);
     const given: Given = {
       tabs: list.map((t) => {
@@ -2814,6 +2813,16 @@
                   onpath={(path) => filePath(t, path)}
                   onunsaved={(unsaved) => update(t.key, { unsaved })}
                   onfocus={() => (focus = pane)}
+                />
+              {:else if t.session.kind.type === "files"}
+                <FilesTab
+                  bind:this={transfers[t.key]}
+                  session={t.session}
+                  attach={t.attach}
+                  active={pane === focus}
+                  onid={(id) => started(t.key, id)}
+                  onfocus={() => (focus = pane)}
+                  onedit={(path, on) => open({ ...newSession("file", "", path.split(/[\\/]/).pop() || path), kind: on === null ? { type: "file", path } : { type: "file", path, on } })}
                 />
               {:else if t.session.kind.type === "browser" || t.session.kind.type === "kvm"}
                 <Web

@@ -1,5 +1,5 @@
 <script lang="ts">
-  // A terminal or RDP tab moved to a window of its own (App.svelte `detach`): just the tab, its
+  // A terminal, RDP or File transfer tab moved to a window of its own (App.svelte `detach`): just the tab, its
   // connection carried over. Right-click for its menu (Ctrl+right-click on a remote desktop, whose
   // right button is the desktop's); closing the window puts it back.
   import { invoke } from "@tauri-apps/api/core";
@@ -10,6 +10,7 @@
   import { backgroundOf } from "./backdrop";
   import { seeThrough, shape, type Boot, type Session, type Settings } from "./api";
   import { _, setLanguage } from "./i18n.svelte";
+  import FilesTab from "./FilesTab.svelte";
   import Icon from "./Icon.svelte";
   import Keys from "./Keys.svelte";
   import { menu } from "./menu";
@@ -27,8 +28,10 @@
   /** The window's name, in its title bar and on the taskbar: the terminal's title once it has one. */
   let title = $state(tab.title);
   $effect(() => void getCurrentWindow().setTitle(title).catch(() => {}));
-  let view = $state<Terminal | Rdp>();
+  let view = $state<Terminal | Rdp | FilesTab>();
   const desktop = tab.session.kind.type === "rdp";
+  /** A File transfer tab: two columns of files, no terminal. */
+  const transfer = tab.session.kind.type === "files";
   /** A remote desktop's window says once how to reach the menu. */
   let hint = $state(desktop);
   if (desktop) setTimeout(() => (hint = false), 5000);
@@ -73,7 +76,7 @@
   // Only the font zoom shortcuts act here; everything else is the terminal's.
   const keymap = $derived(bindings(app.settings?.shortcuts ?? {}));
   function keydown(e: KeyboardEvent) {
-    if (desktop || lock.locked) return; // a remote desktop takes every key
+    if (desktop || transfer || lock.locked) return; // a remote desktop takes every key, and files have no font
     const id = keymap.get(chord(e));
     const by = { "font-bigger": 1, "font-smaller": -1, "font-reset": 0 }[id ?? ""];
     if (by === undefined) return;
@@ -97,7 +100,9 @@
 
 {#if ready}
   <div class="detached" onpointerdowncapture={pointer} onpointerupcapture={pointer} role="presentation">
-    {#if desktop}
+    {#if transfer}
+      <FilesTab bind:this={view} session={tab.session} attach={tab.id} active onid={() => {}} onfocus={() => {}} />
+    {:else if desktop}
       <Rdp bind:this={view} session={tab.session} attach={tab.id} active onid={() => {}} onmeta={() => {}} onconnected={() => {}} onfocus={() => {}} onexit={close} />
     {:else}
       <Terminal
@@ -119,7 +124,7 @@
   {#if ctx}
     <div class="menu" {@attach menu(() => (ctx = null), ctx.x, ctx.y)}>
       <button onclick={reattach}><Icon name="log-in" />{_("Put back in the main window")}</button>
-      <button onclick={paste}><Icon name="paste" />{_("Paste")}</button>
+      {#if !transfer}<button onclick={paste}><Icon name="paste" />{_("Paste")}</button>{/if}
       <button onclick={close}><Icon name="x" />{_("Close tab")}</button>
     </div>
   {/if}

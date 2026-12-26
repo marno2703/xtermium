@@ -594,7 +594,6 @@
   "Closed {name}, which was still connected.": "接続中だった {name} を閉じました。",
   "Closed {n} tabs that were still connected.": "接続中だった {n} 個のタブを閉じました。",
   "Reopen": "再度開く",
-  "Only terminal and RDP tabs can move to a window of their own.": "ターミナルと RDP のタブだけが専用ウィンドウに移動できます。",
   "Layout {name} saved: {n} sessions.": "レイアウト {name} を保存しました: {n} 件のセッション。",
   "Deleted {name}.": "{name} を削除しました。",
   "Undo": "元に戻す",
@@ -1766,5 +1765,17 @@
   "Notes from one agent to the next: handoff_save, handoffs.": "エージェントから次のエージェントへのメモ: handoff_save、handoffs。",
   "Using the cloud copy keeps a restore point of this device's first.": "クラウドのコピーを使うと、先にこのデバイスの復元ポイントが作成されます。",
   "What you changed isn't saved.": "変更はまだ保存されていません。",
-  "Before the cloud copy": "クラウドのコピーの前"
+  "Before the cloud copy": "クラウドのコピーの前",
+  "Move {name} to the bin?": "{name} をごみ箱に移しますか?",
+  "Move {n} items to the bin?": "{n} 個の項目をごみ箱に移しますか?",
+  "Move to the bin": "ごみ箱に移す",
+  "Move to the bin…": "ごみ箱に移す…",
+  "Copied, not moved: the originals stay where they are.": "コピーしました(移動ではありません)。元のファイルはそのまま残ります。",
+  "Open a folder on the other side first.": "先に反対側のフォルダーを開いてください。",
+  "opening…": "開いています…",
+  "Unencrypted": "暗号化なし",
+  "Copy the picked files to the other side (F5)": "選んだファイルを反対側にコピー (F5)",
+  "Copy the picked files to the other side": "選んだファイルを反対側にコピー",
+  "File transfer tabs can't be shared yet.": "ファイル転送のタブはまだ共有できません。",
+  "Only terminal, RDP and File transfer tabs can move to a window of their own.": "ターミナル、RDP、ファイル転送のタブだけを別ウィンドウに移せます。"
 }

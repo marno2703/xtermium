@@ -594,7 +594,6 @@
   "Closed {name}, which was still connected.": "{name} geschlossen, es war noch verbunden.",
   "Closed {n} tabs that were still connected.": "{n} Tabs geschlossen, die noch verbunden waren.",
   "Reopen": "Wieder öffnen",
-  "Only terminal and RDP tabs can move to a window of their own.": "Nur Terminal- und RDP-Tabs können in ein eigenes Fenster wechseln.",
   "Layout {name} saved: {n} sessions.": "Layout {name} gespeichert: {n} Sitzungen.",
   "Deleted {name}.": "{name} gelöscht.",
   "Undo": "Rückgängig",
@@ -1766,5 +1765,17 @@
   "Notes from one agent to the next: handoff_save, handoffs.": "Notizen von einem Agent an den nächsten: handoff_save, handoffs.",
   "Using the cloud copy keeps a restore point of this device's first.": "Beim Verwenden der Cloud-Kopie wird zuerst ein Wiederherstellungspunkt dieses Geräts angelegt.",
   "What you changed isn't saved.": "Ihre Änderungen sind nicht gespeichert.",
-  "Before the cloud copy": "Vor der Cloud-Kopie"
+  "Before the cloud copy": "Vor der Cloud-Kopie",
+  "Move {name} to the bin?": "{name} in den Papierkorb verschieben?",
+  "Move {n} items to the bin?": "{n} Elemente in den Papierkorb verschieben?",
+  "Move to the bin": "In den Papierkorb verschieben",
+  "Move to the bin…": "In den Papierkorb verschieben…",
+  "Copied, not moved: the originals stay where they are.": "Kopiert, nicht verschoben: Die Originale bleiben, wo sie sind.",
+  "Open a folder on the other side first.": "Öffne zuerst einen Ordner auf der anderen Seite.",
+  "opening…": "wird geöffnet…",
+  "Unencrypted": "Unverschlüsselt",
+  "Copy the picked files to the other side (F5)": "Die ausgewählten Dateien auf die andere Seite kopieren (F5)",
+  "Copy the picked files to the other side": "Die ausgewählten Dateien auf die andere Seite kopieren",
+  "File transfer tabs can't be shared yet.": "Tabs für Dateiübertragung können noch nicht geteilt werden.",
+  "Only terminal, RDP and File transfer tabs can move to a window of their own.": "Nur Terminal-, RDP- und Dateiübertragungs-Tabs können in ein eigenes Fenster wechseln."
 }

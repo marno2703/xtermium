@@ -594,7 +594,6 @@
   "Closed {name}, which was still connected.": "Zamknięto kartę {name}, która wciąż była połączona.",
   "Closed {n} tabs that were still connected.": "Zamknięto karty, które wciąż były połączone: {n}.",
   "Reopen": "Otwórz ponownie",
-  "Only terminal and RDP tabs can move to a window of their own.": "Tylko karty terminala i RDP można przenieść do osobnego okna.",
   "Layout {name} saved: {n} sessions.": "Zapisano układ {name}: sesje: {n}.",
   "Deleted {name}.": "Usunięto {name}.",
   "Undo": "Cofnij",
@@ -1766,5 +1765,17 @@
   "Notes from one agent to the next: handoff_save, handoffs.": "Notatki od jednego agenta dla następnego: handoff_save, handoffs.",
   "Using the cloud copy keeps a restore point of this device's first.": "Użycie kopii z chmury najpierw zachowuje punkt przywracania tego urządzenia.",
   "What you changed isn't saved.": "Twoje zmiany nie są zapisane.",
-  "Before the cloud copy": "Przed kopią z chmury"
+  "Before the cloud copy": "Przed kopią z chmury",
+  "Move {name} to the bin?": "Przenieść {name} do kosza?",
+  "Move {n} items to the bin?": "Przenieść elementy ({n}) do kosza?",
+  "Move to the bin": "Przenieś do kosza",
+  "Move to the bin…": "Przenieś do kosza…",
+  "Copied, not moved: the originals stay where they are.": "Skopiowano, nie przeniesiono: oryginały zostają na miejscu.",
+  "Open a folder on the other side first.": "Najpierw otwórz folder po drugiej stronie.",
+  "opening…": "otwieranie…",
+  "Unencrypted": "Bez szyfrowania",
+  "Copy the picked files to the other side (F5)": "Skopiuj wybrane pliki na drugą stronę (F5)",
+  "Copy the picked files to the other side": "Skopiuj wybrane pliki na drugą stronę",
+  "File transfer tabs can't be shared yet.": "Kart przesyłania plików nie można jeszcze udostępniać.",
+  "Only terminal, RDP and File transfer tabs can move to a window of their own.": "Tylko karty terminala, RDP i przesyłania plików można przenieść do osobnego okna."
 }

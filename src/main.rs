@@ -2061,6 +2061,15 @@ fn files_tab(app: State<App>, handle: AppHandle, mut session: Session) -> Res<Fi
     Ok(FilesTabIds { id, local: left })
 }
 
+/// This computer's column of the Files tab `id`, for a window that takes the tab over from another.
+#[tauri::command]
+fn files_local(app: State<App>, id: u32) -> Option<u32> {
+    match app.tabs.lock().unwrap().get(&id) {
+        Some(Tab::Files(t)) => Some(t.local),
+        _ => None,
+    }
+}
+
 /// Closes a Files tab, both of its columns (`close_tab` does the same).
 #[tauri::command]
 fn files_tab_close(app: State<App>, handle: AppHandle, id: u32) {
@@ -2922,6 +2931,7 @@ fn main() {
             files_clash,
             files_tab,
             files_tab_close,
+            files_local,
             tunnel_start,
             tunnel_stop,
             tunnel_stats,

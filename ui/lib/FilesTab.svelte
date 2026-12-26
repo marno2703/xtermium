@@ -1,0 +1,226 @@
+<script lang="ts">
+  // A File transfer tab: this computer's files in one column and the server's in the other, each a
+  // FileList with a number of its own (src/main.rs `files_tab`), and one Transfers list under both.
+  // Drag between the columns, or F5, or the button between them, copies what is picked to the
+  // other side. A pane too narrow for two columns shows one, with a switch.
+  import { _ } from "./i18n.svelte";
+  import { Channel, invoke } from "@tauri-apps/api/core";
+  import { onDestroy, onMount } from "svelte";
+  import type { Session } from "./api";
+  import FileList, { type Snapshot } from "./FileList.svelte";
+  import Icon from "./Icon.svelte";
+  import SessionIcon from "./SessionIcon.svelte";
+  import { lookOf } from "./state.svelte";
+  import Transfers from "./Transfers.svelte";
+
+  let {
+    session,
+    attach = 0,
+    active = false,
+    onid,
+    onfocus,
+    onedit,
+  }: {
+    session: Session;
+    /** The backend tab of a File transfer tab that moves here from another window. */
+    attach?: number;
+    active?: boolean;
+    /** The backend tab is up: its number. */
+    onid: (id: number) => void;
+    onfocus: () => void;
+    /** Edit a file in a tab of its own: this computer's (no `on`), or the server's, read over this tab. */
+    onedit?: (path: string, on: number | null) => void;
+  } = $props();
+
+  /** The tab is the server's column; `local` is this computer's. */
+  let ids = $state<{ id: number; local: number } | null>(null);
+  let error = $state("");
+  let left = $state.raw<Snapshot | null>(null);
+  let right = $state.raw<Snapshot | null>(null);
+  /** The column that last had a click or the keyboard: where the button copies from. */
+  let side = $state<"left" | "right">("left");
+  let leftList = $state<FileList>();
+  let rightList = $state<FileList>();
+  /** The tab's width, to tell when one column has to do. */
+  let width = $state(0);
+  /** Two columns need this much (the dialogs' middle width). */
+  const TWO = 610;
+  const narrow = $derived(width > 0 && width < TWO);
+
+  const how = $derived(session.kind.type === "files" ? session.kind.how : "sftp");
+  const HOWS = { sftp: "SFTP", s3: "S3", ftp: "FTP" };
+  /** Plain FTP: the column's head says so. */
+  const plain = $derived(session.kind.type === "files" && session.kind.how === "ftp" && session.kind.tls === "none");
+
+  let gone = false;
+  /** The tab moves to another window: leaving this one doesn't end it. */
+  let released = false;
+  export function release(on = true) {
+    released = on;
+  }
+  async function start() {
+    try {
+      let found: { id: number; local: number } | null = null;
+      // One moving here from another window is attached to; if it is gone, it opens anew.
+      const local = attach ? await invoke<number | null>("files_local", { id: attach }) : null;
+      if (attach && local && (await invoke<boolean>("tab_attach", { id: attach, out: new Channel() }))) found = { id: attach, local };
+      found ??= await invoke<{ id: number; local: number }>("files_tab", { session: $state.snapshot(session) });
+      // Closed while starting: end it now (onDestroy found no id yet).
+      if (gone) return void (!released && invoke("files_tab_close", { id: found.id }));
+      ids = found;
+      onid(found.id);
+    } catch (e) {
+      error = String(e);
+    }
+  }
+  onMount(start);
+  onDestroy(() => {
+    gone = true;
+    if (ids && !released) invoke("files_tab_close", { id: ids.id });
+  });
+
+  /** The columns that have something picked to copy, the one last used first. */
+  const source = () => {
+    const [a, b] = side === "left" ? [leftList, rightList] : [rightList, leftList];
+    return a?.count() ? a : b?.count() ? b : undefined;
+  };
+  const sendable = $derived(!!ids && !!(leftList?.count() || rightList?.count()));
+  /** Which way the button points: from the column it will copy out of. */
+  const toRight = $derived(source() ? source() === leftList : side === "left");
+</script>
+
+{#snippet copy()}
+  <button class="icon-only copy" data-keys disabled={!sendable} title={_("Copy the picked files to the other side (F5)")} aria-label={_("Copy the picked files to the other side")} onclick={() => source()?.send()}>
+    <Icon name={toRight ? "chevrons-right" : "chevrons-left"} />
+  </button>
+{/snippet}
+
+<!-- Both columns are in the page all the time, so they hear their states; a narrow tab shows one of them. -->
+<div class="tab" class:narrow bind:clientWidth={width} role="presentation" onpointerdowncapture={onfocus}>
+  {#if error}
+    <div class="error shut" role="alert">{error}</div>
+  {:else if ids}
+    {#if narrow}
+      <div class="row switch">
+        <div class="seg" role="group" aria-label={_("Show")}>
+          <button class:selected={side === "left"} aria-pressed={side === "left"} onclick={() => (side = "left")}>{_("This computer")}</button>
+          <button class:selected={side === "right"} aria-pressed={side === "right"} onclick={() => (side = "right")}>{session.name}</button>
+        </div>
+        <span class="grow"></span>
+        {@render copy()}
+      </div>
+    {/if}
+    <div class="columns">
+      <section class:away={narrow && side !== "left"}>
+        {#if !narrow}
+          <div class="row head"><Icon name="laptop" /><h3 class="grow">{_("This computer")}</h3></div>
+        {/if}
+        <FileList
+          bind:this={leftList}
+          bind:snap={left}
+          tab={ids.local}
+          title={_("This computer")}
+          how="local"
+          other={ids.id}
+          open
+          onactive={() => (side = "left")}
+          onedit={onedit && ((p) => onedit(p, null))}
+        />
+      </section>
+      {#if !narrow}
+        <div class="between">{@render copy()}</div>
+      {/if}
+      <section class:away={narrow && side !== "right"}>
+        {#if !narrow}
+          <div class="row head" title={session.name}>
+            <SessionIcon icon={lookOf(session).icon} color={lookOf(session).color} size={13} />
+            <h3 class="grow">{session.name}</h3>
+            <span class="weak">{HOWS[how]}</span>
+            {#if plain}<span class="warn">{_("Unencrypted")}</span>{/if}
+          </div>
+        {/if}
+        {#if narrow && plain}<div class="row"><span class="warn">{_("Unencrypted")}</span></div>{/if}
+        <FileList
+          bind:this={rightList}
+          bind:snap={right}
+          tab={ids.id}
+          title={session.name}
+          how="sftp"
+          other={ids.local}
+          open
+          onactive={() => (side = "right")}
+          onedit={onedit && ((p) => onedit(p, ids!.id))}
+        />
+      </section>
+    </div>
+    {#if left?.transfers.length || right?.transfers.length}
+      <div class="jobs">
+        <Transfers
+          lists={[
+            { of: ids.local, transfers: left?.transfers ?? [] },
+            { of: ids.id, transfers: right?.transfers ?? [] },
+          ]}
+        />
+      </div>
+    {/if}
+  {:else}
+    <div class="row"><Icon name="loader-alt" spin /> {_("opening…")}</div>
+  {/if}
+</div>
+
+<style>
+  .tab {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--gap);
+    padding: 8px;
+    min-height: 0;
+    overflow: hidden;
+    background: rgba(var(--bg-rgb), var(--chrome-alpha));
+  }
+  .columns {
+    flex: 1;
+    display: flex;
+    min-height: 0;
+    gap: var(--gap);
+  }
+  section {
+    flex: 1 1 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--gap);
+  }
+  section.away {
+    display: none;
+  }
+  .head {
+    flex: none;
+    min-width: 0;
+  }
+  .head h3 {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  /* the button between the columns, level with their tools */
+  .between {
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+  .jobs {
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    gap: var(--gap);
+    padding-top: var(--gap);
+    border-top: 1px solid var(--line);
+  }
+  .shut {
+    padding: 8px;
+  }
+</style>
