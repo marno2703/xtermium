@@ -566,7 +566,7 @@ export function host(k: Kind): string {
     case "file":
       return k.path;
     case "files":
-      return k.how === "s3" ? `s3://${k.bucket}` : `${k.how} ${k.user ? k.user + "@" : ""}${k.host}:${k.port}`;
+      return k.how === "s3" ? (k.bucket ? `s3://${k.bucket}` : `s3 ${k.endpoint || "amazonaws.com"}`) : `${k.how} ${k.user ? k.user + "@" : ""}${k.host}:${k.port}`;
   }
 }
 

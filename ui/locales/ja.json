@@ -1777,5 +1777,12 @@
   "File transfer tabs can't be shared yet.": "ファイル転送のタブはまだ共有できません。",
   "Only terminal, RDP and File transfer tabs can move to a window of their own.": "ターミナル、RDP、ファイル転送のタブだけを別ウィンドウに移せます。",
   "Copy the picked files to the server (F5)": "選んだファイルをサーバーにコピー (F5)",
-  "Copy the picked files to this computer (F5)": "選んだファイルをこのコンピューターにコピー (F5)"
+  "Copy the picked files to this computer (F5)": "選んだファイルをこのコンピューターにコピー (F5)",
+  "Showing the first {n} names.": "最初の {n} 件の名前を表示しています。",
+  "Show more": "さらに表示",
+  "On this server a rename makes a copy under the new name, then deletes the old one.": "このサーバーでは、名前の変更は新しい名前でコピーを作り、そのあと元を削除します。",
+  "That isn't a server address. Write it like https://s3.example.com": "サーバーのアドレスではありません。https://s3.example.com のように書いてください",
+  "The server address starts with http:// or https://": "サーバーのアドレスは http:// または https:// で始めます",
+  "Leave the user name out of the server address. The access key ID has its own field.": "サーバーのアドレスにユーザー名は入れないでください。アクセスキー ID には専用の欄があります。",
+  "The server address is just a name and a port. The bucket has its own field.": "サーバーのアドレスは名前とポートだけです。バケットには専用の欄があります。"
 }

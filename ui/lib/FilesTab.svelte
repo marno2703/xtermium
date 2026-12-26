@@ -49,8 +49,16 @@
 
   const how = $derived(session.kind.type === "files" ? session.kind.how : "sftp");
   const HOWS = { sftp: "SFTP", s3: "S3", ftp: "FTP" };
-  /** Plain FTP: the column's head says so. */
-  const plain = $derived(session.kind.type === "files" && session.kind.how === "ftp" && session.kind.tls === "none");
+  /** Plain FTP, or S3 over http to a server that is not this computer: the column's head says so. */
+  const plain = $derived(session.kind.type === "files" && ((session.kind.how === "ftp" && session.kind.tls === "none") || (session.kind.how === "s3" && plainHttp(session.kind.endpoint ?? ""))));
+  function plainHttp(endpoint: string) {
+    try {
+      const u = new URL(endpoint.trim());
+      return u.protocol === "http:" && !/^(localhost|127(\.\d+){3}|\[::1\])$/i.test(u.hostname);
+    } catch {
+      return false;
+    }
+  }
 
   let gone = false;
   /** The tab moves to another window: leaving this one doesn't end it. */
@@ -146,7 +154,7 @@
           bind:snap={right}
           tab={ids.id}
           title={session.name}
-          how="sftp"
+          {how}
           other={ids.local}
           open
           onactive={() => (side = "right")}

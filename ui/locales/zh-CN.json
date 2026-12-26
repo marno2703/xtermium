@@ -1777,5 +1777,12 @@
   "File transfer tabs can't be shared yet.": "文件传输标签页暂时不能共享。",
   "Only terminal, RDP and File transfer tabs can move to a window of their own.": "只有终端、RDP 和文件传输标签页可以移到单独的窗口。",
   "Copy the picked files to the server (F5)": "把选中的文件复制到服务器 (F5)",
-  "Copy the picked files to this computer (F5)": "把选中的文件复制到这台电脑 (F5)"
+  "Copy the picked files to this computer (F5)": "把选中的文件复制到这台电脑 (F5)",
+  "Showing the first {n} names.": "正在显示前 {n} 个名称。",
+  "Show more": "显示更多",
+  "On this server a rename makes a copy under the new name, then deletes the old one.": "在此服务器上，重命名会用新名称创建副本，然后删除旧的。",
+  "That isn't a server address. Write it like https://s3.example.com": "这不是服务器地址。请这样写：https://s3.example.com",
+  "The server address starts with http:// or https://": "服务器地址以 http:// 或 https:// 开头",
+  "Leave the user name out of the server address. The access key ID has its own field.": "服务器地址里不要写用户名。访问密钥 ID 有单独的输入框。",
+  "The server address is just a name and a port. The bucket has its own field.": "服务器地址只是名称和端口。存储桶有单独的输入框。"
 }

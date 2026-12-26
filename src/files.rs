@@ -1,7 +1,9 @@
 //! File browser panel: SFTP for SSH tabs (on the tab's own SSH connection) and VNC tabs (on one
-//! of its own to the desktop's host), and SMB for RDP tabs (the Windows host's shares). The UI's panel sends commands; every change is published back
+//! of its own to the desktop's host), and SMB for RDP tabs (the Windows host's shares), and for a
+//! File transfer tab SFTP, S3 or FTP. The UI's panel sends commands; every change is published back
 //! as a `files` event carrying the whole state. Paths on a server are `/`-separated; on SMB the
-//! first part is the share and `/` lists the shares. This computer (`Fs::Local`) is one more `Fs`,
+//! first part is the share and `/` lists the shares; on S3 without a bucket in the session the
+//! first part is the bucket and `/` lists the buckets, with one the path is the key. This computer (`Fs::Local`) is one more `Fs`,
 //! with the system's own paths: on Windows `""` lists the drives. A delete there moves things to
 //! the system's bin (`Fs::bins`); nothing on this computer is ever deleted for good.
 //!
@@ -11,6 +13,7 @@
 
 use crate::config::Endpoint;
 use crate::prompt::Prompter;
+use crate::s3::{self, S3};
 use crate::ssh::Ctl;
 use russh_sftp::client::SftpSession;
 use serde::{Deserialize, Serialize};
@@ -50,6 +53,11 @@ impl Entry {
         let mode = m.permissions.unwrap_or_default();
         let date = m.mtime.map(date).unwrap_or_default();
         Self { name, dir: m.is_dir(), size: m.len(), date, link: m.is_symlink(), secs: m.mtime.unwrap_or_default() as u64, mode, id: None }
+    }
+
+    fn s3(i: s3::Item) -> Self {
+        let date = if i.secs > 0 { date(i.secs as u32) } else { String::new() };
+        Self { name: i.name, dir: i.dir, size: i.size, date, secs: i.secs, ..Default::default() }
     }
 
     fn dated(link: bool, name: String, dir: bool, size: u64, modified: Option<SystemTime>) -> Self {
@@ -107,6 +115,8 @@ struct State {
     listing: usize,
     /// The last `Transfer::id` given.
     ids: u64,
+    /// S3: where the next page of a long listing begins (`Cmd::More`).
+    more: Option<String>,
 }
 
 /// What the UI's panel shows.
@@ -122,6 +132,12 @@ struct Snapshot<'a> {
     listing: bool,
     /// A delete here goes to the system's bin, so it can be put back (`Fs::bins`).
     bin: bool,
+    /// There is more of this folder than is shown: the list asks for it (`Cmd::More`).
+    more: bool,
+    /// What this column's server can't do (`Fs::can`); the page turns those items off.
+    cannot: Vec<Can>,
+    /// The list shows the buckets of an S3 key: nothing is made or put here.
+    buckets: bool,
 }
 
 /// A transfer's progress alone (`files-progress`): the panel keeps its listing and takes these.
@@ -163,6 +179,8 @@ pub enum Cmd {
     Paste { from: u32, paths: Vec<String>, to: String, cut: bool, #[serde(default)] clash: Clash },
     /// Ends a job that runs, or takes one that waits out of the line.
     Stop { id: u64 },
+    /// The next page of a folder with more names than were fetched (S3).
+    More,
     Clear,
     Dismiss,
 }
@@ -203,15 +221,15 @@ pub enum Fs {
     /// With a way to run commands on the same connection.
     Sftp(Arc<SftpSession>, crate::ssh::Shell),
     Smb(Box<Smb>),
+    /// A bucket (or every bucket of a key) on S3 or what speaks it.
+    S3(Box<S3>),
     /// This computer. There is one, shared by every panel (`this_computer`).
     Local,
 }
 
-/// What a backend may not be able to do (`Fs::can`).
-// The S3 and FTP backends are what lacks links, modes or empty folders; until they are here,
-// only `Rename` is asked.
-#[allow(dead_code)]
-#[derive(Clone, Copy)]
+/// What a backend may not be able to do (`Fs::can`), as the page is told (`Snapshot::cannot`).
+#[derive(Serialize, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "lowercase")]
 pub enum Can {
     /// It has links, and tells them apart.
     Links,
@@ -346,7 +364,7 @@ impl Fs {
     async fn home(&self) -> String {
         match self {
             Fs::Sftp(s, _) => s.canonicalize(".").await.unwrap_or_else(|_| "/".into()),
-            Fs::Smb(_) => "/".into(),
+            Fs::Smb(_) | Fs::S3(_) => "/".into(),
             Fs::Local => directories::UserDirs::new()
                 .map_or_else(|| if cfg!(windows) { "" } else { "/" }.into(), |d| d.home_dir().to_string_lossy().into_owned()),
         }
@@ -363,8 +381,15 @@ impl Fs {
         match what {
             // A share keeps none; Windows keeps access lists instead.
             Can::Modes => matches!(self, Fs::Sftp(..)) || (cfg!(unix) && matches!(self, Fs::Local)),
-            Can::Links | Can::Rename | Can::EmptyFolders => true,
+            // A bucket has none, and a move there is a copy and then a delete.
+            Can::Links | Can::Rename => !matches!(self, Fs::S3(_)),
+            Can::EmptyFolders => true,
         }
+    }
+
+    /// Everything this can't do.
+    fn cannot(&self) -> Vec<Can> {
+        [Can::Links, Can::Modes, Can::Rename, Can::EmptyFolders].into_iter().filter(|c| !self.can(*c)).collect()
     }
 
     /// `name` in the folder `dir`.
@@ -413,6 +438,16 @@ impl Fs {
             Fs::Local => Ok(Path::new(dir).join(local_name(name)).to_string_lossy().into_owned()),
             // (A colon would name a stream of another file there, not a file.)
             Fs::Smb(_) if name.contains(['\\', ':']) => Err("a Windows share can't hold a name with a \\ or a : in it".into()),
+            Fs::S3(s3) => {
+                // The top of a key that sees every bucket is the buckets: nothing goes there.
+                if s3.split(dir).0.is_empty() {
+                    return Err("open a bucket first".into());
+                }
+                if name.is_empty() || matches!(name, "." | "..") || name.contains('/') || name.chars().any(char::is_control) {
+                    return Err("S3 can't hold a name like that".into());
+                }
+                Ok(join(dir, name))
+            }
             _ => Ok(join(dir, name)),
         }
     }
@@ -456,6 +491,11 @@ impl Fs {
                     .map(|e| Entry::dated(e.is_link(), e.name, e.is_directory, e.size, e.modified.to_system_time()))
                     .collect(),
             },
+            Fs::S3(s3) => {
+                let (bucket, key) = s3.split(path);
+                let items = if bucket.is_empty() { s3.buckets().await? } else { s3.list_all(&bucket, &folder(&key), MOST).await? };
+                items.into_iter().map(Entry::s3).collect()
+            }
             Fs::Local => {
                 // Off the async threads: a big folder, or one on a network drive, takes a while,
                 // and so does looking at each drive letter.
@@ -476,6 +516,20 @@ impl Fs {
         Ok(entries)
     }
 
+    /// What the column shows of a folder: all of it, but on S3 one page (1,000 names) with where
+    /// the next begins, since a bucket can hold millions.
+    async fn page(&self, path: &str, after: Option<String>) -> Result<(Vec<Entry>, Option<String>), String> {
+        let Fs::S3(s3) = self else { return Ok((self.list(path).await?, None)) };
+        let (bucket, key) = s3.split(path);
+        if bucket.is_empty() {
+            return Ok((self.list(path).await?, None));
+        }
+        let (items, more) = s3.list(&bucket, &folder(&key), after).await?;
+        let mut entries: Vec<Entry> = items.into_iter().map(Entry::s3).collect();
+        entries.sort_by_cached_key(|e| (!e.dir, counted(&e.name)));
+        Ok((entries, more))
+    }
+
     /// Makes a folder. `mode`: the permissions of the one it copies (0: none), which an SFTP
     /// server gives it, as private as that one but ours to write in.
     async fn mkdir(&self, path: &str, mode: u32) -> Result<(), String> {
@@ -492,6 +546,14 @@ impl Fs {
                 let (share, p) = in_share(path)?;
                 smb.on(share, async |c, t| c.create_directory(t, p).await).await
             }
+            Fs::S3(s3) => {
+                let (bucket, key) = s3.split(path);
+                if key.is_empty() {
+                    return Err(if bucket.is_empty() { "open a bucket first" } else { "that is the bucket itself" }.into());
+                }
+                // A folder with nothing in it is an object of that name, an empty one.
+                s3.put(&bucket, &format!("{key}/"), &b""[..], &|_| Ok(())).await.map(drop)
+            }
             Fs::Local => tokio::fs::create_dir(path).await.map_err(|e| e.to_string()),
         }
     }
@@ -503,6 +565,7 @@ impl Fs {
                 let ((share, a), (_, b)) = (in_share(from)?, in_share(to)?);
                 smb.on(share, async |c, t| c.rename(t, a, b).await).await
             }
+            Fs::S3(_) => Err("S3 can't rename in place: a move copies, and then deletes".into()),
             Fs::Local => tokio::fs::rename(from, to).await.map_err(|e| e.to_string()),
         }
     }
@@ -521,6 +584,14 @@ impl Fs {
                     _ => c.delete_file(t, p).await,
                 })
                 .await
+            }
+            Fs::S3(s3) => {
+                let (bucket, key) = s3.split(path);
+                // Never a bucket, and never the top of one: its names would all go with it.
+                if key.is_empty() {
+                    return Err("a bucket isn't deleted from here".into());
+                }
+                s3.delete(&bucket, &if dir { format!("{key}/") } else { key }).await
             }
             Fs::Local => to_bin(path).await,
         }
@@ -569,6 +640,16 @@ impl Fs {
                 }
                 Ok(Some(e))
             }
+            Fs::S3(s3) => {
+                let (bucket, key) = s3.split(path);
+                if key.is_empty() {
+                    return Ok(Some(Entry { name, dir: true, ..Default::default() }));
+                }
+                if let Some(h) = s3.head(&bucket, &key).await? {
+                    return Ok(Some(Entry::s3(s3::Item { name, dir: false, size: h.size, secs: h.secs })));
+                }
+                Ok(s3.any_under(&bucket, &folder(&key)).await?.then(|| Entry { name, dir: true, ..Default::default() }))
+            }
             Fs::Local => {
                 let path = path.to_string();
                 tokio::task::spawn_blocking(move || local_entry(Path::new(&path), follow)).await.map_err(|e| e.to_string())
@@ -611,6 +692,7 @@ impl Fs {
             Fs::Sftp(s, _) => s.canonicalize(path).await.unwrap_or_else(|_| path.into()),
             // Windows names are the same in any case.
             Fs::Smb(_) => format!("/{}", path.trim_matches('/').to_lowercase()),
+            Fs::S3(_) => format!("/{}", path.trim_matches('/')),
             // `dunce`: Windows' `\\?\` only where a path needs it, so it compares with the others.
             Fs::Local => {
                 let real = dunce::canonicalize(path).map_or_else(|_| path.into(), |p| p.to_string_lossy().into_owned());
@@ -629,6 +711,8 @@ impl Fs {
                 Err(e) => Err(e.to_string()),
             },
             Fs::Smb(_) => self.rename_smb(from, to, RenameOptions::new()).await,
+            // A bucket renames nothing: the caller copies and deletes.
+            Fs::S3(_) => Ok(false),
             // (Tests have no second drive: the one they ask for is told to be across one.)
             #[cfg(test)]
             Fs::Local if tests::crosses_drives(from) => Ok(false),
@@ -676,6 +760,7 @@ impl Fs {
                 }
             }
             Fs::Smb(_) => self.rename_smb(from, to, RenameOptions::new().replace_if_exists(true)).await,
+            Fs::S3(_) => Ok(false),
             // A rename here takes the place of a file that is there, on every system.
             Fs::Local => self.rename_across(from, to).await,
         }
@@ -693,6 +778,12 @@ impl Fs {
         let mode = std::os::unix::fs::PermissionsExt::mode(&src.metadata().await.map_err(|e| e.to_string())?.permissions()) & 0o777;
         #[cfg(not(unix))]
         let mode = 0;
+        // An object is whole or not there at all, so a file that changes while it is read is
+        // refused before the end, not noticed after.
+        if matches!(self, Fs::S3(_)) {
+            let size = src.metadata().await.map_err(|e| e.to_string())?.len();
+            return self.write_from(Whole::new(src, size), remote, mode, m).await;
+        }
         self.write_from(src, remote, mode, m).await
     }
 
@@ -736,6 +827,19 @@ impl Fs {
                 dst.shutdown().await.map_err(|e| e.to_string())?;
                 Ok(at)
             }
+            Fs::S3(s3) => {
+                let (bucket, key) = s3.split(remote);
+                let mut body = s3.get(&bucket, &key).await?;
+                let mut all = 0;
+                while let Some(chunk) = body.chunk().await? {
+                    dst.write_all(&chunk).await.map_err(|e| e.to_string())?;
+                    all += chunk.len() as u64;
+                    m.add(chunk.len() as u64);
+                    m.go()?;
+                }
+                dst.shutdown().await.map_err(|e| e.to_string())?;
+                Ok(all)
+            }
             Fs::Local => {
                 let src = tokio::fs::File::open(remote).await.map_err(|e| e.to_string())?;
                 copy(src, dst, m).await.map_err(|e| e.to_string())
@@ -767,6 +871,14 @@ impl Fs {
                 }
                 w.finish().await.map_err(|e| e.to_string())
             }
+            Fs::S3(s3) => {
+                let (bucket, key) = s3.split(remote);
+                s3.put(&bucket, &key, src, &|n| {
+                    m.add(n);
+                    m.go()
+                })
+                .await
+            }
             Fs::Local => {
                 let mut open = tokio::fs::OpenOptions::new();
                 open.write(true).create(true).truncate(true);
@@ -791,7 +903,8 @@ impl Fs {
     /// the panel therefore asks about (`there`: a file is at `remote` already).
     async fn over(&self, remote: &str, from: &Fs, path: &str, mode: u32, m: &Meter<'_>, there: bool) -> Result<u64, String> {
         let (Fs::Sftp(_, shell), Some(new)) = (self, self.beside(remote).await) else {
-            m.writes_over(there);
+            // (An object is replaced whole, or not at all: a stop there costs nothing.)
+            m.writes_over(there && !matches!(self, Fs::S3(_)));
             let r = self.take(remote, from, path, mode, m).await;
             m.writes_over(false);
             return r;
@@ -879,7 +992,7 @@ impl Fs {
         let quiet = Meter::new(&done, &total, &|| {});
         let old = match self {
             Fs::Sftp(..) => self.held(remote).await.filter(|b| !b.is_empty()),
-            Fs::Smb(_) | Fs::Local => None,
+            Fs::Smb(_) | Fs::Local | Fs::S3(_) => None,
         };
         let kept = match &old {
             Some(old) => self.keep(remote, old).await,
@@ -951,9 +1064,19 @@ impl Fs {
     }
 
     /// Copies a file within the server, its bytes never coming here. None: it can't.
-    // ponytail: SMB only. SFTP has `copy-data` (OpenSSH 9), which russh-sftp's session doesn't
+    // ponytail: SMB and S3 only (S3 up to 5 GB, which is one `CopyObject`). SFTP has `copy-data` (OpenSSH 9), which russh-sftp's session doesn't
     // offer, so those copies come through this computer until it does.
     async fn copy_inside(&self, from: &str, to: &str, m: &Meter<'_>) -> Result<Option<u64>, String> {
+        if let Fs::S3(s3) = self {
+            let ((fb, fk), (tb, tk)) = (s3.split(from), s3.split(to));
+            return match s3.copy((&fb, &fk), (&tb, &tk)).await? {
+                Some(n) => {
+                    m.add(n);
+                    Ok(Some(n))
+                }
+                None => Ok(None),
+            };
+        }
         let Fs::Smb(smb) = self else { return Ok(None) };
         let ((share, a), (other, b)) = (in_share(from)?, in_share(to)?);
         if !share.eq_ignore_ascii_case(other) {
@@ -1152,6 +1275,8 @@ async fn copy_tree(from: &Arc<Fs>, to: &Arc<Fs>, path: &str, target: &str, repla
     // Where each went (None: it didn't), and whether it's a folder that was there before.
     let mut at: Vec<Option<(String, bool)>> = vec![];
     let mut taken = HashSet::new();
+    // On S3 a folder is only what its names say: one with something in it needs no object of its own.
+    let kids: HashSet<usize> = r.from.nodes.iter().skip(1).map(|n| n.parent).collect();
     for (i, n) in r.from.nodes.iter().enumerate() {
         // What has arrived stays; the file on its way was cleaned up as any that fails.
         if m.stopped() {
@@ -1187,6 +1312,7 @@ async fn copy_tree(from: &Arc<Fs>, to: &Arc<Fs>, path: &str, target: &str, repla
             match &old {
                 Some(o) if o.dir != n.e.dir => Err(format!("{dst} is a {} there", if o.dir { "folder" } else { "file" })),
                 Some(_) if n.e.dir => Ok((dst, true, n.e.size)),
+                None if n.e.dir && matches!(**to, Fs::S3(_)) && kids.contains(&i) => Ok((dst, false, n.e.size)),
                 None if n.e.dir => to.mkdir(&dst, n.e.mode).await.map(|()| (dst, false, n.e.size)),
                 // Opened for writing, the source itself would be emptied before it was read.
                 Some(o) if same_file(from, to, &n.path, &n.e, &dst, o).await => Err("the same file is there already".into()),
@@ -1228,7 +1354,7 @@ async fn copy_tree(from: &Arc<Fs>, to: &Arc<Fs>, path: &str, target: &str, repla
 async fn same_file(from: &Arc<Fs>, to: &Arc<Fs>, path: &str, e: &Entry, dst: &str, there: &Entry) -> bool {
     match (&**from, &**to) {
         (a, _) if Arc::ptr_eq(from, to) => match a {
-            Fs::Sftp(..) | Fs::Local => a.real(path).await == a.real(dst).await,
+            Fs::Sftp(..) | Fs::Local | Fs::S3(_) => a.real(path).await == a.real(dst).await,
             Fs::Smb(smb) => {
                 let id = async |path: &str| {
                     let (share, p) = in_share(path).ok()?;
@@ -1385,6 +1511,8 @@ async fn move_one(fs: &Arc<Fs>, from: &str, to: &str, over: bool, m: &Meter<'_>)
 fn not_a_share(fs: &Fs, path: &str) -> Result<(), String> {
     match fs {
         Fs::Smb(_) if in_share(path)?.1.is_empty() => Err("that is a whole share".into()),
+        // Nor a bucket, nor the list of them.
+        Fs::S3(s3) if s3.split(path).1.is_empty() => Err("that is a whole bucket".into()),
         _ => Ok(()),
     }
 }
@@ -1496,6 +1624,63 @@ impl Browser {
         Self::open(fs, app, tab, start)
     }
 
+    /// A bucket, or every bucket of a key, on S3 or what speaks it (`start`: a path in it, "": the
+    /// top). The secret key is the shared login's, a remembered one, or asked for (and kept, if
+    /// the person says so) like a password; one the server refuses is forgotten.
+    #[allow(clippy::too_many_arguments)]
+    pub fn s3(target: Endpoint, endpoint: String, region: String, bucket: String, path_style: bool, start: String, prompt: Prompter, app: AppHandle, tab: u32) -> Self {
+        let fs = async move {
+            let place = s3::place(&endpoint, &region, "").map_or_else(String::new, |(h, p)| format!("{h}:{p}"));
+            // A session with no access key ID asks for it, as the palette's `s3://bucket` does.
+            let user = match target.user.trim() {
+                "" => prompt.ask("Access key ID", format!("Access key ID for {place}:"), false).await.map(|(u, _)| u.trim().to_string()).filter(|u| !u.is_empty()).ok_or("cancelled")?,
+                u => u.to_string(),
+            };
+            let id = format!("s3:{user}@{place}");
+            let mut shared = target.password.clone();
+            let mut stored = if shared.is_some() { None } else { crate::config::login(&id) };
+            let mut note = String::new();
+            let mut last = String::new();
+            for _ in 0..3 {
+                let (secret, remember, kept) = match (shared.take(), stored.take()) {
+                    (Some(p), _) => (p, false, false),
+                    (None, Some(p)) => (p, false, true),
+                    (None, None) => {
+                        let text = format!("{note}Secret key for {user} at {place}:");
+                        match prompt.ask("Secret key", text, true).await {
+                            Some((p, r)) => (p, r, false),
+                            None => return Err("cancelled".to_string()),
+                        }
+                    }
+                };
+                let s3 = S3::new(&endpoint, &region, &bucket, path_style, user.clone(), secret.clone())?;
+                match s3.check().await {
+                    Ok(()) => {
+                        if remember {
+                            let _ = crate::config::remember(&id, &secret);
+                        }
+                        return Ok(Arc::new(Fs::S3(Box::new(s3))));
+                    }
+                    // A shared login's secret isn't ours to ask for again.
+                    Err(e) if s3.refused() && !target.credential.is_empty() => return Err(e),
+                    // One that isn't right is forgotten, and asked for again.
+                    Err(e) if s3.refused() => {
+                        if kept {
+                            crate::config::forget(&id);
+                        }
+                        note = format!("{e}.
+");
+                        last = e;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(last)
+        };
+        let start = if start.trim().is_empty() { String::new() } else { format!("/{}", start.trim().trim_matches('/')) };
+        Self::open(fs, app, tab, start)
+    }
+
     /// It couldn't open: opening again may work (the server is up now, the login was mistyped).
     pub fn failed(&self) -> bool {
         let st = self.state.lock().unwrap();
@@ -1523,6 +1708,9 @@ impl Browser {
             transfers: Self::transfers(&st),
             listing: st.listing > 0,
             bin: st.fs.as_ref().is_some_and(|fs| fs.bins()),
+            more: st.more.is_some(),
+            cannot: st.fs.as_ref().map(|fs| fs.cannot()).unwrap_or_default(),
+            buckets: matches!(st.fs.as_deref(), Some(Fs::S3(s3)) if s3.split(&st.cwd).0.is_empty()),
         };
         let _ = self.app.emit("files", snap);
     }
@@ -1680,7 +1868,12 @@ impl Browser {
                 if fs.stat(to, false).await?.is_some() {
                     return Err(format!("{to} is there already: delete it first, or pick another name"));
                 }
-                fs.rename(remote, to).await?;
+                if fs.can(Can::Rename) {
+                    fs.rename(remote, to).await?;
+                } else {
+                    let (done, total) = Default::default();
+                    move_tree(&fs, remote, to, false, &Meter::new(&done, &total, &|| {})).await?;
+                }
             }
             "delete" => {
                 let e = fs.stat(remote, false).await?.ok_or_else(|| format!("{remote}: no such file or folder"))?;
@@ -1736,6 +1929,8 @@ impl Browser {
                 });
             }
             Cmd::Mkdir { name } => self.run(move |fs, cwd| async move { fs.mkdir(&fs.join(&cwd, &name), 0).await }, None),
+            // Where a rename is a copy and a delete, it is a job of its own, with a row to watch and to stop.
+            Cmd::Rename { from, to } if self.state.lock().unwrap().fs.as_ref().is_some_and(|fs| !fs.can(Can::Rename)) => self.jobs(Job::Rename { to }, vec![from]),
             Cmd::Rename { from, to } => self.run(
                 move |fs, _| async move {
                     not_a_share(&fs, &from)?;
@@ -1760,6 +1955,38 @@ impl Browser {
                 if let Some(fs) = fs {
                     self.jobs(Job::Paste { fs, to, cut, clash }, paths);
                 }
+            }
+            Cmd::More => {
+                let (fs, cwd, after) = {
+                    let mut st = self.state.lock().unwrap();
+                    let Some(after) = st.more.take() else { return };
+                    st.listing += 1;
+                    (st.fs.clone(), st.cwd.clone(), after)
+                };
+                let (b, fs) = (self.clone(), fs);
+                self.publish();
+                tauri::async_runtime::spawn(async move {
+                    let Some(fs) = fs else { return };
+                    let r = fs.page(&cwd, Some(after.clone())).await;
+                    {
+                        let mut st = b.state.lock().unwrap();
+                        st.listing -= 1;
+                        match r {
+                            // The folder was left meanwhile: what came is for another.
+                            Ok(_) if st.cwd != cwd => {}
+                            Ok((more, next)) => {
+                                st.entries.extend(more);
+                                st.entries.sort_by_cached_key(|e| (!e.dir, counted(&e.name)));
+                                st.more = next;
+                            }
+                            Err(e) => {
+                                st.more = Some(after);
+                                st.error = format!("{cwd}: {e}");
+                            }
+                        }
+                    }
+                    b.publish();
+                });
             }
             Cmd::Stop { id } => {
                 let st = self.state.lock().unwrap();
@@ -1810,10 +2037,11 @@ impl Browser {
     }
 
     async fn list(&self, fs: &Fs, path: String) {
-        match fs.list(&path).await {
-            Ok(entries) => {
+        match fs.page(&path, None).await {
+            Ok((entries, more)) => {
                 let mut st = self.state.lock().unwrap();
                 st.entries = entries;
+                st.more = more;
                 st.cwd = path;
             }
             Err(e) => self.state.lock().unwrap().error = format!("{path}: {e}"),
@@ -1823,10 +2051,11 @@ impl Browser {
     /// Lists the folder on screen again, unless the panel has left it by the time that's here.
     async fn refresh(&self, fs: &Fs) {
         let cwd = self.state.lock().unwrap().cwd.clone();
-        if let Ok(entries) = fs.list(&cwd).await {
+        if let Ok((entries, more)) = fs.page(&cwd, None).await {
             let mut st = self.state.lock().unwrap();
             if st.cwd == cwd {
                 st.entries = entries;
+                st.more = more;
             }
         }
         self.publish();
@@ -1856,7 +2085,7 @@ impl Browser {
             Job::Download { .. } => What::Download,
             Job::Upload { .. } => What::Upload,
             Job::Delete => What::Delete,
-            Job::Paste { cut: true, .. } => What::Move,
+            Job::Paste { cut: true, .. } | Job::Rename { .. } => What::Move,
             Job::Paste { .. } => What::Copy,
         };
         // (A path on this computer is named by its own separators, a server's by "/".)
@@ -1905,6 +2134,8 @@ enum Job {
     Download { to: Option<String> },
     Upload { to: String, clash: Clash },
     Delete,
+    /// A new full path for the one path: moved by a copy and a delete, where the server can't rename.
+    Rename { to: String },
     /// `fs`: where the paths are, the panel's own or another's.
     Paste { fs: Arc<Fs>, to: String, cut: bool, clash: Clash },
 }
@@ -1932,6 +2163,13 @@ impl Job {
                 r.verdict(format!("uploaded to {target}"))
             }
             Job::Delete => delete_tree(fs, path, m).await.map(|()| "deleted".into()),
+            Job::Rename { to } => {
+                not_a_share(fs, path)?;
+                if fs.stat(to, false).await?.is_some() {
+                    return Err(format!("{} is there already", last(to)));
+                }
+                move_tree(fs, path, to, false, m).await.map(|()| "renamed".into())
+            }
             Job::Paste { fs: from, to, cut, clash } => paste(from, fs, path, to, *cut, *clash, m).await,
         }
     }
@@ -1955,6 +2193,62 @@ async fn copy(mut r: impl AsyncRead + Unpin, mut w: impl AsyncWrite + Unpin, m: 
     }
     w.shutdown().await?;
     Ok(all)
+}
+
+/// What a key's names are under in a listing: the key and a slash, or nothing for the top.
+fn folder(key: &str) -> String {
+    if key.is_empty() { String::new() } else { format!("{key}/") }
+}
+
+/// Reads a file that must have exactly `size` bytes: one that is shorter or longer by the end
+/// (it changed while it was read) is an error, so what it feeds is never taken for whole.
+struct Whole<R> {
+    r: R,
+    size: u64,
+    seen: u64,
+    /// The one byte read beyond `size`, to tell a file that grew from one that ended.
+    probed: bool,
+}
+
+impl<R> Whole<R> {
+    fn new(r: R, size: u64) -> Self {
+        Self { r, size, seen: 0, probed: false }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Whole<R> {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll::{Pending, Ready};
+        let me = &mut *self;
+        // Once it has all of `size`, ask for one more byte: there must be none.
+        let mut one = [0u8; 1];
+        let mut probe = tokio::io::ReadBuf::new(&mut one);
+        let before = buf.filled().len();
+        let r = if me.seen >= me.size {
+            me.probed = true;
+            std::pin::Pin::new(&mut me.r).poll_read(cx, &mut probe)
+        } else {
+            let room = ((me.size - me.seen).min(buf.remaining() as u64)) as usize;
+            let mut limited = tokio::io::ReadBuf::new(buf.initialize_unfilled_to(room));
+            let r = std::pin::Pin::new(&mut me.r).poll_read(cx, &mut limited);
+            let n = limited.filled().len();
+            buf.advance(n);
+            r
+        };
+        match r {
+            Pending => Pending,
+            Ready(Err(e)) => Ready(Err(e)),
+            Ready(Ok(())) if me.probed => Ready(if probe.filled().is_empty() { Ok(()) } else { Err(std::io::Error::other("the file changed while it was read")) }),
+            Ready(Ok(())) => {
+                let n = buf.filled().len() - before;
+                me.seen += n as u64;
+                if n == 0 && me.seen < me.size {
+                    return Ready(Err(std::io::Error::other("the file changed while it was read")));
+                }
+                Ready(Ok(()))
+            }
+        }
+    }
 }
 
 /// A server path's last part.
@@ -2908,5 +3202,283 @@ mod tests {
         let _ = (std::fs::remove_file(src), std::fs::remove_file(back));
         let mbs = |d: Duration| 8.0 / d.as_secs_f64();
         println!("8 MiB up {up:?} ({:.1} MB/s), down {down:?} ({:.1} MB/s); renamed and deleted", mbs(up), mbs(down));
+    }
+}
+
+/// S3 as a `Fs`, against the in-memory server of `s3::stub`: the shared jobs (copy, move, delete,
+/// download) over it, and what only a bucket needs.
+#[cfg(test)]
+mod s3_tests {
+    use super::*;
+    use crate::s3::stub::{Store, mem, serve};
+
+    async fn bucket(session_bucket: &str) -> (Arc<Fs>, Store) {
+        let (store, handler) = mem();
+        let (url, _) = serve(handler).await;
+        let s3 = S3::new(&url, "", session_bucket, true, "AKIAFAKEFAKEFAKE".into(), "fake-secret-key".into()).unwrap();
+        (Arc::new(Fs::S3(Box::new(s3))), store)
+    }
+
+    fn put(store: &Store, keys: &[(&str, &str)]) {
+        store.lock().unwrap().extend(keys.iter().map(|(k, v)| (k.to_string(), v.as_bytes().to_vec())));
+    }
+
+    fn keys(store: &Store) -> Vec<String> {
+        store.lock().unwrap().keys().cloned().collect()
+    }
+
+    fn names(all: &[Entry]) -> Vec<(String, bool)> {
+        all.iter().map(|e| (e.name.clone(), e.dir)).collect()
+    }
+
+    #[tokio::test]
+    async fn s3_lists_buckets_and_folders() {
+        let (fs, store) = bucket("").await;
+        put(&store, &[("b/a/x.txt", "x"), ("b/a/s/y", "yy"), ("b/top", "t")]);
+        assert_eq!(names(&fs.list("/").await.unwrap()), [("b".to_string(), true)], "the buckets");
+        assert_eq!(names(&fs.list("/b").await.unwrap()), [("a".to_string(), true), ("top".to_string(), false)]);
+        assert!(fs.stat("/b/a", false).await.unwrap().unwrap().dir);
+        assert_eq!(fs.stat("/b/top", false).await.unwrap().unwrap().size, 1);
+        assert!(fs.stat("/b/none", false).await.unwrap().is_none());
+        // With the bucket in the session, the path is the key.
+        let (fs, store) = bucket("b").await;
+        put(&store, &[("b/a/x.txt", "x")]);
+        assert_eq!(names(&fs.list("/").await.unwrap()), [("a".to_string(), true)]);
+        assert_eq!(fs.stat("/a/x.txt", true).await.unwrap().unwrap().size, 1);
+        assert_eq!(fs.cannot().len(), 3, "no links, modes or rename in place");
+    }
+
+    /// A long folder is shown a page at a time, and listed whole when a job needs it.
+    #[tokio::test]
+    async fn s3_pages_a_long_folder() {
+        let (fs, store) = bucket("b").await;
+        let many: Vec<(String, String)> = (0..2500).map(|i| (format!("b/k{i:04}"), "x".to_string())).collect();
+        store.lock().unwrap().extend(many.into_iter().map(|(k, v)| (k, v.into_bytes())));
+        let (first, more) = fs.page("/", None).await.unwrap();
+        assert_eq!((first.len(), first[0].name.as_str()), (1000, "k0000"));
+        let (second, more) = fs.page("/", more).await.unwrap();
+        let (third, last) = fs.page("/", more).await.unwrap();
+        assert_eq!((second[0].name.as_str(), third.len(), last), ("k1000", 500, None));
+        assert_eq!(fs.list("/").await.unwrap().len(), 2500);
+    }
+
+    /// Names with a space, a plus, a percent or an accent go up and come back as themselves, and
+    /// copy inside the bucket without leaving it.
+    #[tokio::test]
+    async fn s3_names_round_trip() {
+        let (fs, store) = bucket("").await;
+        let dir = crate::config::dir().join("s3-names");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let odd = ["a b", "a+b", "a%b", "é", "a&b=c", "x#y"];
+        for n in odd {
+            std::fs::write(dir.join("src").join(n), n).unwrap();
+        }
+        let (done, total) = Default::default();
+        let m = Meter::new(&done, &total, &|| {});
+        let (here, src) = (this_computer(), dir.join("src").to_string_lossy().into_owned());
+        copy_tree(&here, &fs, &src, "/b/up", false, &m).await.unwrap().verdict(String::new()).unwrap();
+        let mut want: Vec<String> = odd.iter().map(|n| format!("b/up/{n}")).collect();
+        want.sort();
+        assert_eq!(keys(&store), want, "no marker where there are names");
+        let listed = fs.list("/b/up").await.unwrap();
+        assert_eq!(listed.len(), odd.len());
+        copy_tree(&fs, &fs, "/b/up", "/b/up2", false, &m).await.unwrap().verdict(String::new()).unwrap();
+        assert_eq!(keys(&store).len(), odd.len() * 2);
+        assert_eq!(store.lock().unwrap()["b/up2/a%b"], b"a%b");
+        let back = dir.join("back").to_string_lossy().into_owned();
+        copy_tree(&fs, &here, "/b/up2", &back, false, &m).await.unwrap().verdict(String::new()).unwrap();
+        for n in odd {
+            assert_eq!(std::fs::read_to_string(dir.join("back").join(n)).unwrap(), n, "{n}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A move is a copy and then a delete of each object: one that fails leaves every original,
+    /// and what was copied is taken away again.
+    #[tokio::test]
+    async fn s3_moves_by_copy_then_delete() {
+        let (fs, store) = bucket("").await;
+        put(&store, &[("b/src/a", "1"), ("b/src/sub/c", "2"), ("b/src/bad1", "3"), ("b/ok/a", "4"), ("b/ok/sub/c", "5")]);
+        let (done, total) = Default::default();
+        let m = Meter::new(&done, &total, &|| {});
+        let said = move_tree(&fs, "/b/src", "/b/dst", false, &m).await.unwrap_err();
+        assert!(said.contains("it broke"), "{said}");
+        assert_eq!(keys(&store), ["b/ok/a", "b/ok/sub/c", "b/src/a", "b/src/bad1", "b/src/sub/c"], "all there, and nothing of the copy");
+        move_tree(&fs, "/b/ok", "/b/moved", false, &m).await.unwrap();
+        assert_eq!(keys(&store), ["b/moved/a", "b/moved/sub/c", "b/src/a", "b/src/bad1", "b/src/sub/c"]);
+        assert_eq!(store.lock().unwrap()["b/moved/sub/c"], b"5");
+        // The same through the rename job's path: a name that is taken is refused.
+        assert!(Job::Rename { to: "/b/moved".into() }.run(&fs, "/b/src", &m).await.unwrap_err().contains("there already"));
+        Job::Rename { to: "/b/renamed.txt".into() }.run(&fs, "/b/moved/a", &m).await.unwrap();
+        assert!(keys(&store).contains(&"b/renamed.txt".to_string()) && !keys(&store).contains(&"b/moved/a".to_string()));
+    }
+
+    /// A folder goes with what is under its prefix and nothing beside it; a bucket never goes.
+    #[tokio::test]
+    async fn s3_deletes_a_prefix_and_never_a_bucket() {
+        let (fs, store) = bucket("").await;
+        put(&store, &[("b/d/x", "1"), ("b/d/s/y", "2"), ("b/d/", ""), ("b/d2/z", "3"), ("b/top", "4")]);
+        let (done, total) = Default::default();
+        let m = Meter::new(&done, &total, &|| {});
+        delete_tree(&fs, "/b/d", &m).await.unwrap();
+        assert_eq!(keys(&store), ["b/d2/z", "b/top"]);
+        for whole in ["/b", "/", "/b/"] {
+            assert!(delete_tree(&fs, whole, &m).await.unwrap_err().contains("whole bucket"), "{whole}");
+        }
+        assert!(move_tree(&fs, "/b", "/c", false, &m).await.is_err());
+        let (fs, _) = bucket("b").await;
+        assert!(delete_tree(&fs, "/", &m).await.is_err() && Job::Rename { to: "/x".into() }.run(&fs, "/", &m).await.is_err());
+        assert_eq!(keys(&store).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn s3_places_and_new_folders() {
+        let (fs, store) = bucket("").await;
+        assert_eq!(fs.place("/", "x").unwrap_err(), "open a bucket first");
+        assert_eq!(fs.place("/b/d", "x").unwrap(), "/b/d/x");
+        for bad in ["", ".", "..", "a/b", "a\nb"] {
+            assert!(fs.place("/b", bad).is_err(), "{bad:?}");
+        }
+        assert!(fs.mkdir("/b", 0).await.is_err() && fs.mkdir("/", 0).await.is_err());
+        fs.mkdir("/b/new", 0).await.unwrap();
+        assert_eq!(keys(&store), ["b/new/"]);
+        // An empty folder lists as a folder, with nothing in it.
+        assert_eq!(names(&fs.list("/b").await.unwrap()), [("new".to_string(), true)]);
+        assert!(fs.list("/b/new").await.unwrap().is_empty());
+        assert!(fs.stat("/b/new", false).await.unwrap().unwrap().dir);
+        // A name that would go up is never asked for.
+        assert!(fs.stat("/b/a/../x", false).await.is_err());
+    }
+
+    /// A download that ends short leaves nothing, and the file that was there stays.
+    #[tokio::test]
+    async fn s3_a_short_download_leaves_nothing() {
+        let (fs, store) = bucket("b").await;
+        put(&store, &[("b/short", "0123456789"), ("b/whole", "whole")]);
+        let dir = crate::config::dir().join("s3-fetch");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (done, total) = Default::default();
+        let m = Meter::new(&done, &total, &|| {});
+        let mine = dir.join("mine.txt");
+        std::fs::write(&mine, "mine").unwrap();
+        assert!(fs.fetch("/short", &mine, &m).await.is_err());
+        assert!(fs.fetch("/short", &dir.join("new"), &m).await.is_err());
+        assert_eq!(std::fs::read_to_string(&mine).unwrap(), "mine");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no .part and no half file");
+        fs.fetch("/whole", &mine, &m).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&mine).unwrap(), "whole");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A replace is one put: a stop there costs nothing, so the panel is never told to ask.
+    #[tokio::test]
+    async fn s3_a_replace_never_asks() {
+        let (fs, store) = bucket("b").await;
+        put(&store, &[("b/f", "old")]);
+        let dir = crate::config::dir().join("s3-over");
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("f");
+        std::fs::write(&src, "new text").unwrap();
+        let (done, total) = Default::default();
+        let (stop, over) = (AtomicBool::new(false), AtomicBool::new(false));
+        let said = AtomicBool::new(false);
+        let tick = || {
+            said.fetch_or(over.load(Relaxed), Relaxed);
+        };
+        let m = Meter::new(&done, &total, &tick).until(&stop, &over);
+        fs.over("/f", &Fs::Local, &src.to_string_lossy(), 0, &m, true).await.unwrap();
+        assert!(!said.load(Relaxed) && !over.load(Relaxed));
+        assert_eq!(store.lock().unwrap()["b/f"], b"new text");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file that is shorter or longer by the end than it was when it was opened is an error, so
+    /// the object isn't taken for whole.
+    #[tokio::test]
+    async fn s3_a_changed_source_is_refused() {
+        for (data, size, ok) in [(&b"abcde"[..], 5, true), (&b"abc"[..], 5, false), (&b"abcdefg"[..], 5, false), (&b""[..], 0, true), (&b"x"[..], 0, false)] {
+            let mut got = vec![];
+            let r = Whole::new(data, size).read_to_end(&mut got).await;
+            assert_eq!(r.is_ok(), ok, "{data:?} of {size}");
+            if ok {
+                assert_eq!(got, data);
+            }
+        }
+    }
+
+    /// The shared set against a real server (MinIO, Garage): upload with a part of 16 MB, copy, move,
+    /// delete, download back, a stopped upload that leaves the old object, a wrong secret.
+    /// `XT_S3=<key>:<secret>@<endpoint>/<bucket> cargo test s3_live -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn s3_live() {
+        let env = std::env::var("XT_S3").expect("set XT_S3");
+        let (key, rest) = env.split_once(':').unwrap();
+        let (secret, at) = rest.split_once('@').unwrap();
+        let (endpoint, bucket) = at.rsplit_once('/').unwrap();
+        let open = |bucket: &str, secret: &str| Arc::new(Fs::S3(Box::new(S3::new(endpoint, "garage", bucket, true, key.into(), secret.into()).unwrap())));
+        // A wrong secret is told, and a key that isn't asked for is a mistake the server names.
+        let wrong = S3::new(endpoint, "garage", bucket, true, key.into(), "not-the-secret".into()).unwrap();
+        println!("wrong secret: {:?}", wrong.check().await);
+        assert!(wrong.check().await.is_err() && wrong.refused());
+        let fs = open("", secret);
+        let (done, total) = Default::default();
+        let m = Meter::new(&done, &total, &|| {});
+        assert!(names(&fs.list("/").await.unwrap()).contains(&(bucket.to_string(), true)));
+        let top = format!("/{bucket}/xt-live");
+        if fs.stat(&top, false).await.unwrap().is_some() {
+            delete_tree(&fs, &top, &m).await.unwrap();
+        }
+        let dir = crate::config::dir().join("s3-live");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/Sub/deep")).unwrap();
+        let data = |n: usize| (0..n as u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect::<Vec<u8>>();
+        let big = data(20 << 20);
+        std::fs::write(dir.join("src/Sub/deep/big.bin"), &big).unwrap();
+        for n in ["a b", "a+b", "a%b", "é", "a&b=c"] {
+            std::fs::write(dir.join("src").join(n), n).unwrap();
+        }
+        let (here, src) = (this_computer(), dir.join("src").to_string_lossy().into_owned());
+        let up = format!("{top}/up");
+        copy_tree(&here, &fs, &src, &up, false, &m).await.unwrap().verdict(String::new()).unwrap();
+        assert_eq!(fs.stat(&format!("{up}/Sub/deep/big.bin"), false).await.unwrap().unwrap().size, big.len() as u64);
+        // Copied inside, moved, and downloaded back whole.
+        copy_tree(&fs, &fs, &up, &format!("{top}/copy"), false, &m).await.unwrap().verdict(String::new()).unwrap();
+        move_tree(&fs, &format!("{top}/copy"), &format!("{top}/moved"), false, &m).await.unwrap();
+        assert!(fs.stat(&format!("{top}/copy"), false).await.unwrap().is_none());
+        let back = dir.join("back").to_string_lossy().into_owned();
+        copy_tree(&fs, &here, &format!("{top}/moved"), &back, false, &m).await.unwrap().verdict(String::new()).unwrap();
+        assert!(std::fs::read(dir.join("back/Sub/deep/big.bin")).unwrap() == big, "what came back differs");
+        for n in ["a b", "a+b", "a%b", "é", "a&b=c"] {
+            assert_eq!(std::fs::read_to_string(dir.join("back").join(n)).unwrap(), n);
+        }
+        // An empty folder, a folder under a session with the bucket in it, and a delete of a prefix.
+        fs.mkdir(&format!("{top}/empty"), 0).await.unwrap();
+        assert!(fs.list(&format!("{top}/empty")).await.unwrap().is_empty() && names(&fs.list(&top).await.unwrap()).contains(&("empty".to_string(), true)));
+        let inside = open(bucket, secret);
+        assert!(names(&inside.list("/xt-live").await.unwrap()).contains(&("up".to_string(), true)));
+        // A replace stopped in the middle leaves the old object, and no parts.
+        let stopped = format!("{top}/stopped.bin");
+        copy_tree(&here, &fs, &dir.join("src/a b").to_string_lossy(), &stopped, false, &m).await.unwrap().verdict(String::new()).unwrap();
+        let huge = dir.join("huge.bin");
+        std::fs::write(&huge, data(96 << 20)).unwrap();
+        let (stop, over) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(false));
+        let flag = stop.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            flag.store(true, Relaxed);
+        });
+        let (done2, total2) = Default::default();
+        let m2 = Meter::new(&done2, &total2, &|| {}).until(&stop, &over);
+        let r = copy_tree(&here, &fs, &huge.to_string_lossy(), &stopped, true, &m2).await.unwrap();
+        println!("stopped: {:?}, after {} bytes", r.verdict(String::new()), done2.load(Relaxed));
+        assert!(stop.load(Relaxed) && done2.load(Relaxed) < 96 << 20, "the stop came in time");
+        assert_eq!(fs.stat(&stopped, false).await.unwrap().unwrap().size, "a b".len() as u64, "the old object stays");
+        delete_tree(&fs, &top, &m).await.unwrap();
+        assert!(fs.stat(&top, false).await.unwrap().is_none());
+        assert!(delete_tree(&fs, &format!("/{bucket}"), &m).await.is_err(), "a bucket never goes");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

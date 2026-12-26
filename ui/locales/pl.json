@@ -1777,5 +1777,12 @@
   "File transfer tabs can't be shared yet.": "Kart przesyłania plików nie można jeszcze udostępniać.",
   "Only terminal, RDP and File transfer tabs can move to a window of their own.": "Tylko karty terminala, RDP i przesyłania plików można przenieść do osobnego okna.",
   "Copy the picked files to the server (F5)": "Skopiuj wybrane pliki na serwer (F5)",
-  "Copy the picked files to this computer (F5)": "Skopiuj wybrane pliki na ten komputer (F5)"
+  "Copy the picked files to this computer (F5)": "Skopiuj wybrane pliki na ten komputer (F5)",
+  "Showing the first {n} names.": "Pokazano pierwsze {n} nazw.",
+  "Show more": "Pokaż więcej",
+  "On this server a rename makes a copy under the new name, then deletes the old one.": "Na tym serwerze zmiana nazwy tworzy kopię pod nową nazwą, a potem usuwa starą.",
+  "That isn't a server address. Write it like https://s3.example.com": "To nie jest adres serwera. Zapisz go tak: https://s3.example.com",
+  "The server address starts with http:// or https://": "Adres serwera zaczyna się od http:// lub https://",
+  "Leave the user name out of the server address. The access key ID has its own field.": "Usuń nazwę użytkownika z adresu serwera. Identyfikator klucza dostępu ma własne pole.",
+  "The server address is just a name and a port. The bucket has its own field.": "Adres serwera to tylko nazwa i port. Bucket ma własne pole."
 }

@@ -1777,5 +1777,12 @@
   "File transfer tabs can't be shared yet.": "Faner for filoverføring kan ikke deles ennå.",
   "Only terminal, RDP and File transfer tabs can move to a window of their own.": "Bare faner for terminal, RDP og filoverføring kan flyttes til et eget vindu.",
   "Copy the picked files to the server (F5)": "Kopier de valgte filene til tjeneren (F5)",
-  "Copy the picked files to this computer (F5)": "Kopier de valgte filene til denne datamaskinen (F5)"
+  "Copy the picked files to this computer (F5)": "Kopier de valgte filene til denne datamaskinen (F5)",
+  "Showing the first {n} names.": "De første {n} navnene vises.",
+  "Show more": "Vis flere",
+  "On this server a rename makes a copy under the new name, then deletes the old one.": "På denne serveren lager en navneendring en kopi med det nye navnet og sletter så den gamle.",
+  "That isn't a server address. Write it like https://s3.example.com": "Det er ikke en serveradresse. Skriv den slik: https://s3.example.com",
+  "The server address starts with http:// or https://": "Serveradressen starter med http:// eller https://",
+  "Leave the user name out of the server address. The access key ID has its own field.": "La brukernavnet stå utenfor serveradressen. Tilgangsnøkkelens ID har sitt eget felt.",
+  "The server address is just a name and a port. The bucket has its own field.": "Serveradressen er bare et navn og en port. Bucketen har sitt eget felt."
 }

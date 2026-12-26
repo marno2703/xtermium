@@ -1777,5 +1777,12 @@
   "File transfer tabs can't be shared yet.": "Tiedostonsiirtovälilehtiä ei voi vielä jakaa.",
   "Only terminal, RDP and File transfer tabs can move to a window of their own.": "Vain pääte-, RDP- ja tiedostonsiirtovälilehdet voi siirtää omaan ikkunaansa.",
   "Copy the picked files to the server (F5)": "Kopioi valitut tiedostot palvelimelle (F5)",
-  "Copy the picked files to this computer (F5)": "Kopioi valitut tiedostot tähän tietokoneeseen (F5)"
+  "Copy the picked files to this computer (F5)": "Kopioi valitut tiedostot tähän tietokoneeseen (F5)",
+  "Showing the first {n} names.": "Näytetään ensimmäiset {n} nimeä.",
+  "Show more": "Näytä lisää",
+  "On this server a rename makes a copy under the new name, then deletes the old one.": "Tällä palvelimella uudelleennimeäminen tekee kopion uudella nimellä ja poistaa sitten vanhan.",
+  "That isn't a server address. Write it like https://s3.example.com": "Tämä ei ole palvelimen osoite. Kirjoita se näin: https://s3.example.com",
+  "The server address starts with http:// or https://": "Palvelimen osoite alkaa merkeillä http:// tai https://",
+  "Leave the user name out of the server address. The access key ID has its own field.": "Jätä käyttäjänimi pois palvelimen osoitteesta. Käyttöavaimen tunnuksella on oma kenttänsä.",
+  "The server address is just a name and a port. The bucket has its own field.": "Palvelimen osoite on vain nimi ja portti. Bucketilla on oma kenttänsä."
 }

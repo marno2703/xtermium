@@ -1777,5 +1777,12 @@
   "File transfer tabs can't be shared yet.": "Οι καρτέλες μεταφοράς αρχείων δεν μπορούν ακόμη να κοινοποιηθούν.",
   "Only terminal, RDP and File transfer tabs can move to a window of their own.": "Μόνο οι καρτέλες τερματικού, RDP και μεταφοράς αρχείων μπορούν να μεταφερθούν σε δικό τους παράθυρο.",
   "Copy the picked files to the server (F5)": "Αντιγραφή των επιλεγμένων αρχείων στον διακομιστή (F5)",
-  "Copy the picked files to this computer (F5)": "Αντιγραφή των επιλεγμένων αρχείων σε αυτόν τον υπολογιστή (F5)"
+  "Copy the picked files to this computer (F5)": "Αντιγραφή των επιλεγμένων αρχείων σε αυτόν τον υπολογιστή (F5)",
+  "Showing the first {n} names.": "Εμφανίζονται τα πρώτα {n} ονόματα.",
+  "Show more": "Εμφάνιση περισσότερων",
+  "On this server a rename makes a copy under the new name, then deletes the old one.": "Σε αυτόν τον διακομιστή, η μετονομασία δημιουργεί αντίγραφο με το νέο όνομα και μετά διαγράφει το παλιό.",
+  "That isn't a server address. Write it like https://s3.example.com": "Αυτή δεν είναι διεύθυνση διακομιστή. Γράψτε την έτσι: https://s3.example.com",
+  "The server address starts with http:// or https://": "Η διεύθυνση του διακομιστή ξεκινά με http:// ή https://",
+  "Leave the user name out of the server address. The access key ID has its own field.": "Αφήστε το όνομα χρήστη έξω από τη διεύθυνση του διακομιστή. Το αναγνωριστικό του κλειδιού πρόσβασης έχει δικό του πεδίο.",
+  "The server address is just a name and a port. The bucket has its own field.": "Η διεύθυνση του διακομιστή είναι μόνο όνομα και θύρα. Το bucket έχει δικό του πεδίο."
 }

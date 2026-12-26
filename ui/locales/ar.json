@@ -1777,5 +1777,12 @@
   "File transfer tabs can't be shared yet.": "لا يمكن مشاركة ألسنة نقل الملفات بعد.",
   "Only terminal, RDP and File transfer tabs can move to a window of their own.": "يمكن نقل ألسنة الطرفية وRDP ونقل الملفات فقط إلى نافذة خاصة بها.",
   "Copy the picked files to the server (F5)": "انسخ الملفات المحددة إلى الخادم (F5)",
-  "Copy the picked files to this computer (F5)": "انسخ الملفات المحددة إلى هذا الحاسوب (F5)"
+  "Copy the picked files to this computer (F5)": "انسخ الملفات المحددة إلى هذا الحاسوب (F5)",
+  "Showing the first {n} names.": "يُعرض أول {n} من الأسماء.",
+  "Show more": "عرض المزيد",
+  "On this server a rename makes a copy under the new name, then deletes the old one.": "على هذا الخادم، تنشئ إعادة التسمية نسخة بالاسم الجديد ثم تحذف القديمة.",
+  "That isn't a server address. Write it like https://s3.example.com": "هذا ليس عنوان خادم. اكتبه هكذا: https://s3.example.com",
+  "The server address starts with http:// or https://": "يبدأ عنوان الخادم بـ http:// أو https://",
+  "Leave the user name out of the server address. The access key ID has its own field.": "اترك اسم المستخدم خارج عنوان الخادم. لمعرّف مفتاح الوصول حقل خاص به.",
+  "The server address is just a name and a port. The bucket has its own field.": "عنوان الخادم هو اسم ومنفذ فقط. للحاوية (bucket) حقل خاص بها."
 }

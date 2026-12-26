@@ -1777,5 +1777,12 @@
   "File transfer tabs can't be shared yet.": "Flikar för filöverföring kan inte delas ännu.",
   "Only terminal, RDP and File transfer tabs can move to a window of their own.": "Bara flikar för terminal, RDP och filöverföring kan flyttas till ett eget fönster.",
   "Copy the picked files to the server (F5)": "Kopiera de valda filerna till servern (F5)",
-  "Copy the picked files to this computer (F5)": "Kopiera de valda filerna till den här datorn (F5)"
+  "Copy the picked files to this computer (F5)": "Kopiera de valda filerna till den här datorn (F5)",
+  "Showing the first {n} names.": "De första {n} namnen visas.",
+  "Show more": "Visa fler",
+  "On this server a rename makes a copy under the new name, then deletes the old one.": "På den här servern skapar en namnändring en kopia under det nya namnet och tar sedan bort det gamla.",
+  "That isn't a server address. Write it like https://s3.example.com": "Det där är ingen serveradress. Skriv den så här: https://s3.example.com",
+  "The server address starts with http:// or https://": "Serveradressen börjar med http:// eller https://",
+  "Leave the user name out of the server address. The access key ID has its own field.": "Ta bort användarnamnet ur serveradressen. Åtkomstnyckelns ID har ett eget fält.",
+  "The server address is just a name and a port. The bucket has its own field.": "Serveradressen är bara ett namn och en port. Bucketen har ett eget fält."
 }

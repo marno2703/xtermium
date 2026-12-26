@@ -30,6 +30,7 @@ mod prompt;
 mod rdp;
 #[allow(dead_code)] // each binary uses one direction of the protocol
 mod rdp_proto;
+mod s3;
 mod settings;
 mod snapshot;
 mod sound;
@@ -2046,19 +2047,39 @@ fn open_rdp(app: State<App>, mut session: Session, out: Channel, width: u16, hei
 #[tauri::command]
 fn files_tab(app: State<App>, handle: AppHandle, mut session: Session) -> Res<FilesTabIds> {
     app.store.lock().unwrap().resolve(&mut session.kind);
-    let Kind::Files { how, target, jump, start, local, .. } = &session.kind else { return Err("not a Files session".into()) };
-    match how {
-        config::FilesHow::Sftp => {}
-        config::FilesHow::S3 => return Err("S3 sessions come in a later version of xtermium.".into()),
-        config::FilesHow::Ftp => return Err("FTP sessions come in a later version of xtermium.".into()),
-    }
+    let Kind::Files { local, .. } = &session.kind else { return Err("not a Files session".into()) };
+    // Said before anything is made, and before anything is asked: no half a tab.
+    files_ready(&session.kind)?;
     let (id, left) = (app.next_id.fetch_add(1, Relaxed), app.next_id.fetch_add(1, Relaxed));
     let here = if local.is_empty() { String::new() } else { paths::expand(local.here()).to_string_lossy().into_owned() };
-    let there = files::Browser::sftp_alone(target.clone(), jump.clone(), start.clone(), app.prompter.clone(), handle.clone(), id);
+    let there = files_server(&app, handle.clone(), &session.kind, id)?;
     let mut tabs = app.tabs.lock().unwrap();
     tabs.insert(left, Tab::Local(files::Browser::local(handle, left, here)));
     tabs.insert(id, Tab::Files(Box::new(FilesTab { session, files: Some(there), local: left })));
     Ok(FilesTabIds { id, local: left })
+}
+
+/// Whether a Files session can be opened at all: an S3 address, region or bucket that won't do is
+/// said plainly, before anything is asked, and nothing connects.
+fn files_ready(kind: &Kind) -> Res<()> {
+    match kind {
+        Kind::Files { how: config::FilesHow::S3, endpoint, region, bucket, .. } => s3::S3::new(endpoint, region, bucket, true, "k".into(), "s".into()).map(drop),
+        Kind::Files { how: config::FilesHow::Ftp, .. } => Err("FTP sessions come in a later version of xtermium.".into()),
+        _ => Ok(()),
+    }
+}
+
+/// A Files session's server column, opened as its way says (with `id` the number of the tab it
+/// belongs to). The login is the session's shared one, else a remembered one, else asked.
+fn files_server(app: &App, handle: AppHandle, kind: &Kind, id: u32) -> Res<files::Browser> {
+    let Kind::Files { how, target, jump, endpoint, region, bucket, path_style, start, .. } = kind else { return Err("not a Files session".into()) };
+    match how {
+        config::FilesHow::Sftp => Ok(files::Browser::sftp_alone(target.clone(), jump.clone(), start.clone(), app.prompter.clone(), handle, id)),
+        config::FilesHow::S3 => {
+            Ok(files::Browser::s3(target.clone(), endpoint.clone(), region.clone(), bucket.clone(), *path_style, start.clone(), app.prompter.clone(), handle, id))
+        }
+        config::FilesHow::Ftp => Err("FTP sessions come in a later version of xtermium.".into()),
+    }
 }
 
 /// This computer's column of the Files tab `id`, for a window that takes the tab over from another.
@@ -2379,15 +2400,18 @@ fn how(app: &App, id: u32, session: &Session) -> &'static str {
     }
 }
 
-/// How a tab's file panel reaches files, for the panel; a Files tab's columns say "sftp" and "local".
+/// How a tab's file panel reaches files, for the panel; a Files tab's columns say "local" and its way (sftp, s3 or ftp).
 #[tauri::command]
 fn files_how(app: State<App>, id: u32) -> Res<&'static str> {
     match app.tabs.lock().unwrap().get(&id) {
         Some(Tab::Term(t)) => Ok(how(&app, id, &t.session)),
         Some(Tab::Rdp(t)) => Ok(how(&app, id, &t.session)),
         Some(Tab::Vnc(t)) => Ok(how(&app, id, &t.session)),
-        // (Over SFTP alone until S3 and FTP come.)
-        Some(Tab::Files(_)) => Ok("sftp"),
+        Some(Tab::Files(t)) => Ok(match &t.session.kind {
+            Kind::Files { how: config::FilesHow::S3, .. } => "s3",
+            Kind::Files { how: config::FilesHow::Ftp, .. } => "ftp",
+            _ => "sftp",
+        }),
         Some(Tab::Local(_)) => Ok("local"),
         None => Err("no such tab".into()),
     }
@@ -2463,9 +2487,9 @@ pub(crate) fn files_browser(app: &App, handle: AppHandle, id: u32) -> Res<Option
         }
         Some(Tab::Files(t)) => {
             if t.files.as_ref().is_none_or(|b| b.failed())
-                && let Kind::Files { target, jump, start, .. } = &t.session.kind
+                && let Ok(b) = files_server(app, handle, &t.session.kind, id)
             {
-                t.files = Some(files::Browser::sftp_alone(target.clone(), jump.clone(), start.clone(), app.prompter.clone(), handle, id));
+                t.files = Some(b);
             }
             t.files.as_ref()
         }
@@ -3181,7 +3205,7 @@ pub(crate) mod tests {
 
     /// A Files tab over SFTP: each column opens in its folder, a paste between them uploads or
     /// downloads (and between them never moves), a download goes to the folder it's told, and
-    /// closing the tab closes both. S3 and FTP aren't here yet, and say so.
+    /// closing the tab closes both. FTP isn't here yet, and says so.
     #[cfg(any(windows, target_os = "linux"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_files_tab_has_two_columns() {
@@ -3215,12 +3239,12 @@ pub(crate) mod tests {
         files_tab_close(state(), handle.clone(), id);
         assert!(files_of(&state(), id).is_none() && files_of(&state(), local).is_none());
         assert!(!state().tabs.lock().unwrap().contains_key(&local));
-        // Not yet: S3 and FTP.
-        for how in [config::FilesHow::S3, config::FilesHow::Ftp] {
-            let kind = Kind::Files { how, target: Default::default(), jump: None, endpoint: String::new(), region: String::new(), bucket: String::new(), path_style: false, tls: Default::default(), start: String::new(), local: Default::default() };
-            let said = super::files_tab(state(), handle.clone(), Session::new("later", "", kind)).err().unwrap();
-            assert!(said.contains("later version"), "{said}");
-        }
+        // Not yet: FTP. An S3 address that doesn't parse is said, and nothing opens.
+        let files = |how, endpoint: &str| Kind::Files { how, target: Default::default(), jump: None, endpoint: endpoint.into(), region: String::new(), bucket: String::new(), path_style: false, tls: Default::default(), start: String::new(), local: Default::default() };
+        let said = super::files_tab(state(), handle.clone(), Session::new("later", "", files(config::FilesHow::Ftp, ""))).err().unwrap();
+        assert!(said.contains("later version"), "{said}");
+        let said = super::files_tab(state(), handle.clone(), Session::new("bad", "", files(config::FilesHow::S3, "https://host/path"))).err().unwrap();
+        assert!(said.contains("only its name and port"), "{said}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

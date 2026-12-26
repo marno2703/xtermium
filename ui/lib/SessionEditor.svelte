@@ -151,6 +151,23 @@
     return [...all].sort();
   });
 
+  /** What is wrong with an S3 server's address, as the backend sees it (src/s3.rs `parse_endpoint`);
+   *  "" when it is fine or empty (Amazon S3). */
+  function endpointProblem(address: string): string {
+    const t = address.trim();
+    if (!t) return "";
+    let u: URL;
+    try {
+      u = new URL(t.includes("://") ? t : `https://${t}`);
+    } catch {
+      return _("That isn't a server address. Write it like https://s3.example.com");
+    }
+    if (u.protocol !== "http:" && u.protocol !== "https:") return _("The server address starts with http:// or https://");
+    if (u.username || u.password) return _("Leave the user name out of the server address. The access key ID has its own field.");
+    if (u.pathname !== "/" || u.search || u.hash) return _("The server address is just a name and a port. The bucket has its own field.");
+    return "";
+  }
+
   /** Why the session can't be saved yet; "" when it can. Where to connect comes first: the name
    *  follows from it. */
   const problem = $derived.by(() => {
@@ -161,6 +178,10 @@
     if (byHost && !k.host.trim()) return _("Enter the host to connect to.");
     if (byHost && !(k.port >= 1 && k.port <= 65535)) return _("Use a port from 1 to 65535.");
     if ((k.type === "ssh" || k.type === "files") && k.jump && !k.jump.host.trim()) return _("Enter the jump host, or untick it.");
+    if (k.type === "files" && k.how === "s3") {
+      const bad = endpointProblem(k.endpoint ?? "");
+      if (bad) return bad;
+    }
     if (k.type === "serial" && !k.port.trim()) return _("Choose a serial port.");
     if (k.type === "agent" && k.tool === "custom" && !k.args.trim()) return _("Enter the command to run.");
     if (k.type === "browser" && !/^https?:\/\/[^\s/]+/.test(k.url.trim())) return _("Enter a web address starting with https://");

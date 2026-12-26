@@ -14,9 +14,12 @@
     ok: boolean | null;
     message: string;
   };
+  /** What a column's server can't do (src/files.rs `Can`): the page turns those items off. */
+  export type Cannot = "links" | "modes" | "rename" | "emptyfolders";
   /** `listing`: a listing is on its way (a slow host's can take seconds). `bin`: a delete here goes
-   *  to the system's bin, so it can be put back. */
-  export type Snapshot = { tab: number; connected: boolean; cwd: string; entries: Entry[]; error: string; transfers: Transfer[]; listing: boolean; bin: boolean };
+   *  to the system's bin, so it can be put back. `more`: there are more names than are shown (S3).
+   *  `buckets`: the list is the buckets of an S3 key, where nothing is made or put. */
+  export type Snapshot = { tab: number; connected: boolean; cwd: string; entries: Entry[]; error: string; transfers: Transfer[]; listing: boolean; bin: boolean; more: boolean; cannot: Cannot[]; buckets: boolean };
 
   /** What Cut or Copy took, for Paste in any file panel: the files stay where they are until then.
    *  Not the system's clipboard, which holds files of this computer. */
@@ -79,7 +82,7 @@
   }: {
     tab: number;
     title: string;
-    how?: "sftp" | "smb" | "local";
+    how?: "sftp" | "smb" | "local" | "s3" | "ftp";
     other?: number;
     cwd?: string;
     snap?: Snapshot | null;
@@ -110,7 +113,7 @@
   const cmd = (c: object, id = tab) => invoke("files", { id, cmd: c }).catch(problem);
   /** Said on the panel, as the server's own errors are. */
   const problem = (e: unknown) => void (snap = snap && { ...snap, error: String(e) });
-  const failed = (e: unknown) => (snap = { tab, connected: false, cwd: "", entries: [], error: String(e), transfers: [], listing: false, bin: false });
+  const failed = (e: unknown) => (snap = { tab, connected: false, cwd: "", entries: [], error: String(e), transfers: [], listing: false, bin: false, more: false, cannot: [], buckets: false });
 
   /** This computer's list has its own kind of paths. */
   const local = $derived(how === "local");
@@ -207,8 +210,18 @@
   const here = $derived(snap?.cwd ?? "");
   /** A delete here goes to the bin. */
   const bin = $derived(!!snap?.bin);
-  /** The list of a Windows host's shares: nothing in it can be renamed, moved or deleted. */
-  const shares = $derived(how === "smb" && here === "/");
+  /** The list of a Windows host's shares, or of an S3 key's buckets: nothing in it can be renamed,
+   *  moved or deleted, and nothing is made or put there. */
+  const shares = $derived((how === "smb" && here === "/") || !!snap?.buckets);
+  /** A server that has no empty folders makes none. */
+  const noFolders = $derived(!!snap?.cannot?.includes("emptyfolders"));
+  /** A rename there is a copy and a delete, which the dialog says. */
+  const copiesToRename = $derived(!!snap?.cannot?.includes("rename"));
+
+  // A long folder is fetched a page at a time: the next comes when the end is near.
+  $effect(() => {
+    if (snap?.more && !snap.listing && !snap.error && viewHeight > 0 && rows.below < 10 * ROW) untrack(() => cmd({ op: "more" }));
+  });
   /** The drives of this computer: no folder to put anything in. */
   const drives = $derived(local && here === "");
 
@@ -405,13 +418,13 @@
         <div class="error" role="alert">{snap.error}</div>
         {#if onreauth}<div class="row"><button onclick={onreauth}>{_("Use another account")}</button></div>{/if}
       {:else}
-        <div class="row"><Icon name="loader-alt" spin /> {how === "smb" ? _("connecting…") : how === "local" ? _("opening…") : _("opening SFTP…")}</div>
+        <div class="row"><Icon name="loader-alt" spin /> {how === "sftp" ? _("opening SFTP…") : how === "local" ? _("opening…") : _("connecting…")}</div>
       {/if}
     {:else}
       <div class="row">
         <button class="icon-only" class:into={over?.tab === tab && over.dir === parent(here) && here !== "/"} data-dir={parent(here)} title={_("Parent folder")} aria-label={_("Parent folder")} disabled={drives} onclick={() => cmd({ op: "cd", path: parent(snap!.cwd) })}><Icon name="up-arrow-alt" /></button>
         <button class="icon-only" title={_("Refresh")} aria-label={_("Refresh")} onclick={() => cmd({ op: "cd", path: snap!.cwd })}><Icon name={snap.listing ? "loader-alt" : "refresh"} spin={snap.listing} /></button>
-        <button class="icon-only" title={_("New folder")} aria-label={_("New folder")} disabled={bare} onclick={() => (mkdir = "")}><Icon name="folder-plus" /></button>
+        <button class="icon-only" title={_("New folder")} aria-label={_("New folder")} disabled={bare || noFolders} onclick={() => (mkdir = "")}><Icon name="folder-plus" /></button>
         {#if !local}
           <button class="icon-only" title={_("Upload files here (right-click the list for a folder)")} aria-label={_("Upload files…")} disabled={shares} onclick={() => upload(false)}><Icon name="upload" /></button>
         {/if}
@@ -478,6 +491,12 @@
         {/each}
         <div class="gap" role="presentation" style:height="{rows.below}px"></div>
       </div>
+      {#if snap.more}
+        <div class="row">
+          <span class="weak grow">{_("Showing the first {n} names.", { n: entries.length })}</span>
+          <button disabled={snap.listing} onclick={() => cmd({ op: "more" })}>{_("Show more")}</button>
+        </div>
+      {/if}
       <!-- over the list's end, so the rows don't move from under the pointer -->
       {#if over?.tab === tab}<div class="hint" role="status">{over.text}</div>{/if}
     {/if}
@@ -503,7 +522,7 @@
       {/if}
     {:else}
       <button disabled={!clip || bare} onclick={() => paste(here)}><Icon name="paste" />{_("Paste")}{@render keys(`${CTRL}+V`)}</button>
-      <button disabled={bare} onclick={() => (mkdir = "")}><Icon name="folder-plus" />{_("New folder")}</button>
+      <button disabled={bare || noFolders} onclick={() => (mkdir = "")}><Icon name="folder-plus" />{_("New folder")}</button>
       {#if !local}
         <button disabled={shares} onclick={() => upload(false)}><Icon name="upload" />{_("Upload files…")}</button>
         <button disabled={shares} onclick={() => upload(true)}>{_("Upload a folder…")}</button>
@@ -517,6 +536,7 @@
   {@const r = rename}
   <Modal title={_("Rename")} onclose={() => (rename = null)}>
     <input bind:value={r.to} {@attach (el) => el.focus()} onkeydown={(e) => e.key === "Enter" && doRename()} />
+    {#if copiesToRename}<p class="weak">{_("On this server a rename makes a copy under the new name, then deletes the old one.")}</p>{/if}
     <div class="row">
       <button class="primary" disabled={!r.to || badName(r.to)} onclick={doRename}>{_("Rename")}</button>
       <button onclick={() => (rename = null)}>{_("Cancel")}</button>

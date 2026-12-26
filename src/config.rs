@@ -722,29 +722,18 @@ fn flag(v: &mut Vec<String>, f: &str, value: &str) {
 
 impl Kind {
     /// Where a Files session reaches, as an assistant's rule is kept for it (agent_guard): the
-    /// server's host and port for SFTP and FTP; for S3 the endpoint's host with the bucket put in
-    /// front (`bucket.s3.eu-west-1.amazonaws.com`, or `bucket@host` for a path-style endpoint),
-    /// so two buckets on one provider are two places. Nothing for any other kind.
+    /// server's host and port for SFTP and FTP; for S3 `bucket@host`, one place for a bucket
+    /// whatever the style of its address or the region written (`s3::place`), so a rule on one
+    /// bucket holds for it however it is reached and doesn't close another bucket of the same
+    /// provider. Nothing for any other kind, nor for an S3 address that doesn't parse.
     pub fn files_place(&self) -> Option<(String, u16)> {
-        let Kind::Files { how, target, endpoint, region, bucket, path_style, .. } = self else {
+        let Kind::Files { how, target, endpoint, region, bucket, .. } = self else {
             return None;
         };
-        if *how != FilesHow::S3 {
-            return Some((target.host.clone(), target.port));
+        match how {
+            FilesHow::S3 => crate::s3::place(endpoint, region, bucket),
+            _ => Some((target.host.clone(), target.port)),
         }
-        let (host, port) = if endpoint.is_empty() {
-            let region = if region.is_empty() { "us-east-1" } else { region };
-            (format!("s3.{region}.amazonaws.com"), 443)
-        } else {
-            let url = if endpoint.contains("://") { endpoint.clone() } else { format!("https://{endpoint}") };
-            let u = url.parse::<tauri::Url>().ok()?;
-            (u.host_str()?.to_string(), u.port_or_known_default()?)
-        };
-        Some(match (bucket.is_empty(), path_style) {
-            (true, _) => (host, port),
-            (false, true) => (format!("{bucket}@{host}"), port),
-            (false, false) => (format!("{bucket}.{host}"), port),
-        })
     }
 
     /// What an agent session runs, word by word: the program, the tool's own spelling of the mode,
@@ -2089,10 +2078,18 @@ mod tests {
             start: String::new(),
             local: Portable::default(),
         };
-        assert_eq!(s3("", "eu-west-1", "b", false).files_place(), Some(("b.s3.eu-west-1.amazonaws.com".into(), 443)));
-        assert_eq!(s3("", "", "", false).files_place(), Some(("s3.us-east-1.amazonaws.com".into(), 443)));
+        // One bucket is one place, in either style, with the region as written or none.
+        let aws = Some(("b@s3.amazonaws.com".to_string(), 443));
+        assert_eq!(s3("", "eu-west-1", "b", false).files_place(), aws);
+        assert_eq!(s3("", "", "b", true).files_place(), aws);
+        assert_eq!(s3("https://s3.amazonaws.com", "", "b", true).files_place(), aws);
+        assert_eq!(s3("", "", "", false).files_place(), Some(("s3.amazonaws.com".into(), 443)));
         assert_eq!(s3("http://minio:9000", "", "b", true).files_place(), Some(("b@minio".into(), 9000)));
-        assert_eq!(s3("minio.lan", "", "b", false).files_place(), Some(("b.minio.lan".into(), 443)));
+        assert_eq!(s3("http://minio:9000", "", "b", false).files_place(), Some(("b@minio".into(), 9000)));
+        assert_eq!(s3("minio.lan", "", "b", false).files_place(), Some(("b@minio.lan".into(), 443)));
+        assert_eq!(s3("http://[::1]:3900", "", "b", true).files_place(), Some(("b@[::1]".into(), 3900)));
+        assert_eq!(s3("", "", "my.bucket", false).files_place(), Some(("my.bucket@s3.amazonaws.com".into(), 443)));
+        assert_eq!(s3("https://not a host", "", "b", true).files_place(), None);
         assert_eq!(Kind::Telnet { host: "h".into(), port: 23 }.files_place(), None);
     }
 

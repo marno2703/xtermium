@@ -170,15 +170,29 @@ impl World<'_> {
             Kind::Browser { url, .. } => site(url).map_or_else(Vec::new, |(h, p)| direct(&h, p, self.store.gateway(kind))),
             // A serial port is a place of its own.
             Kind::Serial { port, .. } => vec![(format!("serial {}", port.to_lowercase()), 0)],
-            Kind::Files { how: FilesHow::S3, .. } => kind
-                .files_place()
-                .map(|(h, p)| match h.split_once('@') {
+            Kind::Files { how: FilesHow::S3, bucket, .. } => {
+                let norm_place = |(h, p): (String, u16)| match h.split_once('@') {
                     // `bucket@host`: the host alone is told apart from another spelling of it.
                     Some((bucket, host)) => (format!("{bucket}@{}", norm(host)), p),
                     None => (norm(&h), p),
-                })
-                .into_iter()
-                .collect(),
+                };
+                let mine = kind.files_place().map(norm_place);
+                let mut all: Vec<Place> = mine.iter().cloned().collect();
+                // A session with no bucket reaches every bucket its key sees: a rule for one of them,
+                // set on another saved session at the same server, holds for it too.
+                if let (true, Some((host, port))) = (bucket.is_empty(), &mine) {
+                    for s in self.saved() {
+                        if let Some(p) = s.kind.files_place().filter(|_| matches!(s.kind, Kind::Files { how: FilesHow::S3, .. })).map(norm_place)
+                            && p.1 == *port
+                            && p.0.split_once('@').is_some_and(|(_, h)| h == host)
+                            && !all.contains(&p)
+                        {
+                            all.push(p);
+                        }
+                    }
+                }
+                all
+            }
             Kind::Files { target, jump, .. } => direct(&target.host, target.port, jump.clone().or_else(|| self.store.endpoint_gateway(target))),
             Kind::Shell { .. } | Kind::Agent { .. } | Kind::File { .. } => vec![],
         };
@@ -763,9 +777,9 @@ mod tests {
         let (store, rest, none) = (Store::default(), Store::default(), Tabs::new());
         let w = World { store: &store, workspace: "", rest: &rest, default: Ask, tabs: &none };
         let one = |k: Kind| w.places(&k);
-        assert_eq!(one(s3("", "eu-west-1", "logs", false)), [("logs.s3.eu-west-1.amazonaws.com".to_string(), 443)]);
+        assert_eq!(one(s3("", "eu-west-1", "logs", false)), [("logs@s3.amazonaws.com".to_string(), 443)]);
         assert_ne!(one(s3("", "eu-west-1", "logs", false)), one(s3("", "eu-west-1", "backups", false)));
-        assert_eq!(one(s3("", "", "logs", false))[0].0, "logs.s3.us-east-1.amazonaws.com");
+        assert_eq!(one(s3("", "", "logs", false)), one(s3("https://s3.amazonaws.com", "eu-west-1", "logs", true)), "one bucket, in either style");
         assert_eq!(one(s3("http://MinIO.lan:9000", "", "logs", true)), [("logs@minio.lan".to_string(), 9000)]);
         assert_ne!(one(s3("http://minio.lan:9000", "", "logs", true)), one(s3("http://minio.lan:9000", "", "other", true)));
         assert_eq!(one(s3("http://minio.lan", "", "", true)), [("minio.lan".to_string(), 80)], "no bucket: the endpoint");
@@ -782,6 +796,10 @@ mod tests {
         assert_eq!(rule(sftp("db1.example", 22)), Read);
         assert_eq!(rule(s3("", "eu-west-1", "logs", false)), Read);
         assert_eq!(rule(s3("", "eu-west-1", "backups", false)), Allow);
+        assert_eq!(rule(s3("https://s3.amazonaws.com", "", "logs", true)), Read, "the other spelling of the same bucket");
+        // A session with no bucket reaches every bucket its key sees, the guarded one too.
+        assert_eq!(rule(s3("", "eu-west-1", "", false)), Read);
+        assert_eq!(rule(s3("http://minio:9000", "", "", true)), Allow, "another server");
     }
 
     /// "Always" holds for that tool, there, and for exactly that when that was the answer; never over

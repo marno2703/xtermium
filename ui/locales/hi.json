@@ -1777,5 +1777,12 @@
   "File transfer tabs can't be shared yet.": "फ़ाइल स्थानांतरण टैब अभी साझा नहीं किए जा सकते।",
   "Only terminal, RDP and File transfer tabs can move to a window of their own.": "केवल टर्मिनल, RDP और फ़ाइल स्थानांतरण टैब अलग विंडो में जा सकते हैं।",
   "Copy the picked files to the server (F5)": "चुनी हुई फ़ाइलें सर्वर पर कॉपी करें (F5)",
-  "Copy the picked files to this computer (F5)": "चुनी हुई फ़ाइलें इस कंप्यूटर पर कॉपी करें (F5)"
+  "Copy the picked files to this computer (F5)": "चुनी हुई फ़ाइलें इस कंप्यूटर पर कॉपी करें (F5)",
+  "Showing the first {n} names.": "पहले {n} नाम दिखाए जा रहे हैं।",
+  "Show more": "और दिखाएँ",
+  "On this server a rename makes a copy under the new name, then deletes the old one.": "इस सर्वर पर नाम बदलने से नए नाम से एक कॉपी बनती है, फिर पुरानी हट जाती है।",
+  "That isn't a server address. Write it like https://s3.example.com": "यह सर्वर का पता नहीं है। इसे ऐसे लिखें: https://s3.example.com",
+  "The server address starts with http:// or https://": "सर्वर का पता http:// या https:// से शुरू होता है",
+  "Leave the user name out of the server address. The access key ID has its own field.": "सर्वर के पते से यूज़र नाम हटा दें। एक्सेस की ID का अपना अलग खाना है।",
+  "The server address is just a name and a port. The bucket has its own field.": "सर्वर का पता सिर्फ़ एक नाम और एक पोर्ट है। बकेट का अपना अलग खाना है।"
 }
