@@ -1784,5 +1784,6 @@
   "That isn't a server address. Write it like https://s3.example.com": "Tämä ei ole palvelimen osoite. Kirjoita se näin: https://s3.example.com",
   "The server address starts with http:// or https://": "Palvelimen osoite alkaa merkeillä http:// tai https://",
   "Leave the user name out of the server address. The access key ID has its own field.": "Jätä käyttäjänimi pois palvelimen osoitteesta. Käyttöavaimen tunnuksella on oma kenttänsä.",
-  "The server address is just a name and a port. The bucket has its own field.": "Palvelimen osoite on vain nimi ja portti. Bucketilla on oma kenttänsä."
+  "The server address is just a name and a port. The bucket has its own field.": "Palvelimen osoite on vain nimi ja portti. Bucketilla on oma kenttänsä.",
+  "{n} names in this folder can't be shown.": "{n} nimeä tässä kansiossa ei voi näyttää."
 }

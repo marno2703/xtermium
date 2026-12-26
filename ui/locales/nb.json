@@ -1784,5 +1784,6 @@
   "That isn't a server address. Write it like https://s3.example.com": "Det er ikke en serveradresse. Skriv den slik: https://s3.example.com",
   "The server address starts with http:// or https://": "Serveradressen starter med http:// eller https://",
   "Leave the user name out of the server address. The access key ID has its own field.": "La brukernavnet stå utenfor serveradressen. Tilgangsnøkkelens ID har sitt eget felt.",
-  "The server address is just a name and a port. The bucket has its own field.": "Serveradressen er bare et navn og en port. Bucketen har sitt eget felt."
+  "The server address is just a name and a port. The bucket has its own field.": "Serveradressen er bare et navn og en port. Bucketen har sitt eget felt.",
+  "{n} names in this folder can't be shown.": "{n} navn i denne mappen kan ikke vises."
 }

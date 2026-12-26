@@ -31,7 +31,7 @@
   let login = $state({ who: "rdp", user: "", password: "", error: "" });
   /** Said on the panel, as the server's own errors are. */
   const problem = (e: unknown) => void (snap = snap && { ...snap, error: String(e) });
-  const failed = (e: unknown) => (snap = { tab, connected: false, cwd: "", entries: [], error: String(e), transfers: [], listing: false, bin: false, more: false, cannot: [], buckets: false });
+  const failed = (e: unknown) => (snap = { tab, connected: false, cwd: "", entries: [], error: String(e), transfers: [], listing: false, bin: false, more: false, cannot: [], buckets: false, hidden: 0 });
 
   /** How the files travel (src/main.rs `how`): the session's own way (SFTP for SSH and VNC, the
    *  shared folders over SMB for RDP; its settings can say another, or none at all), or what the

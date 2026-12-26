@@ -1784,5 +1784,6 @@
   "That isn't a server address. Write it like https://s3.example.com": "هذا ليس عنوان خادم. اكتبه هكذا: https://s3.example.com",
   "The server address starts with http:// or https://": "يبدأ عنوان الخادم بـ http:// أو https://",
   "Leave the user name out of the server address. The access key ID has its own field.": "اترك اسم المستخدم خارج عنوان الخادم. لمعرّف مفتاح الوصول حقل خاص به.",
-  "The server address is just a name and a port. The bucket has its own field.": "عنوان الخادم هو اسم ومنفذ فقط. للحاوية (bucket) حقل خاص بها."
+  "The server address is just a name and a port. The bucket has its own field.": "عنوان الخادم هو اسم ومنفذ فقط. للحاوية (bucket) حقل خاص بها.",
+  "{n} names in this folder can't be shown.": "تعذّر عرض {n} من الأسماء في هذا المجلد."
 }

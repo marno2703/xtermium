@@ -117,6 +117,8 @@ struct State {
     ids: u64,
     /// S3: where the next page of a long listing begins (`Cmd::More`).
     more: Option<String>,
+    /// How many names the listing can't show (`Fs::page`).
+    hidden: usize,
 }
 
 /// What the UI's panel shows.
@@ -138,6 +140,8 @@ struct Snapshot<'a> {
     cannot: Vec<Can>,
     /// The list shows the buckets of an S3 key: nothing is made or put here.
     buckets: bool,
+    /// How many names of the folder this can't show (they stay where they are).
+    hidden: usize,
 }
 
 /// A transfer's progress alone (`files-progress`): the panel keeps its listing and takes these.
@@ -493,8 +497,10 @@ impl Fs {
             },
             Fs::S3(s3) => {
                 let (bucket, key) = s3.split(path);
-                let items = if bucket.is_empty() { s3.buckets().await? } else { s3.list_all(&bucket, &folder(&key), MOST).await? };
-                items.into_iter().map(Entry::s3).collect()
+                let items = if bucket.is_empty() { s3.buckets().await? } else { s3.list_all(&bucket, &folder(&key), MOST).await?.0 };
+                let mut all: Vec<Entry> = items.into_iter().map(Entry::s3).collect();
+                fold_names(&mut all);
+                all
             }
             Fs::Local => {
                 // Off the async threads: a big folder, or one on a network drive, takes a while,
@@ -518,16 +524,19 @@ impl Fs {
 
     /// What the column shows of a folder: all of it, but on S3 one page (1,000 names) with where
     /// the next begins, since a bucket can hold millions.
-    async fn page(&self, path: &str, after: Option<String>) -> Result<(Vec<Entry>, Option<String>), String> {
-        let Fs::S3(s3) = self else { return Ok((self.list(path).await?, None)) };
+    /// The third is how many names it can't show (S3: an empty part, `.` or `..`, bytes that aren't
+    /// text, a file with the name of a folder beside it).
+    async fn page(&self, path: &str, after: Option<String>) -> Result<(Vec<Entry>, Option<String>, usize), String> {
+        let Fs::S3(s3) = self else { return Ok((self.list(path).await?, None, 0)) };
         let (bucket, key) = s3.split(path);
         if bucket.is_empty() {
-            return Ok((self.list(path).await?, None));
+            return Ok((self.list(path).await?, None, 0));
         }
-        let (items, more) = s3.list(&bucket, &folder(&key), after).await?;
-        let mut entries: Vec<Entry> = items.into_iter().map(Entry::s3).collect();
+        let page = s3.list(&bucket, &folder(&key), after).await?;
+        let mut entries: Vec<Entry> = page.items.into_iter().map(Entry::s3).collect();
+        let hidden = page.hidden + fold_names(&mut entries);
         entries.sort_by_cached_key(|e| (!e.dir, counted(&e.name)));
-        Ok((entries, more))
+        Ok((entries, page.more, hidden))
     }
 
     /// Makes a folder. `mode`: the permissions of the one it copies (0: none), which an SFTP
@@ -640,20 +649,57 @@ impl Fs {
                 }
                 Ok(Some(e))
             }
-            Fs::S3(s3) => {
-                let (bucket, key) = s3.split(path);
-                if key.is_empty() {
-                    return Ok(Some(Entry { name, dir: true, ..Default::default() }));
-                }
-                if let Some(h) = s3.head(&bucket, &key).await? {
-                    return Ok(Some(Entry::s3(s3::Item { name, dir: false, size: h.size, secs: h.secs })));
-                }
-                Ok(s3.any_under(&bucket, &folder(&key)).await?.then(|| Entry { name, dir: true, ..Default::default() }))
-            }
+            Fs::S3(s3) => self.s3_stat(s3, path, name, false).await,
             Fs::Local => {
                 let path = path.to_string();
                 tokio::task::spawn_blocking(move || local_entry(Path::new(&path), follow)).await.map_err(|e| e.to_string())
             }
+        }
+    }
+
+    /// `stat` for what an action is about (a delete, a move, a copy, a download): on S3 a file and a
+    /// folder may have one name, and then the answer is that they do, since acting on one of them
+    /// would be taken for acting on the other. (One check for the root, not for each file of a walk.)
+    async fn stat_root(&self, path: &str, follow: bool) -> Result<Option<Entry>, String> {
+        match self {
+            Fs::S3(s3) => self.s3_stat(s3, path, last(path).to_string(), true).await,
+            _ => self.stat(path, follow).await,
+        }
+    }
+
+    async fn s3_stat(&self, s3: &S3, path: &str, name: String, both: bool) -> Result<Option<Entry>, String> {
+        let (bucket, key) = s3.split(path);
+        if key.is_empty() {
+            return Ok(Some(Entry { name, dir: true, ..Default::default() }));
+        }
+        let file = s3.head(&bucket, &key).await?;
+        // A file found is the answer, unless the caller needs to know whether a folder is there too.
+        if let (Some(h), false) = (&file, both) {
+            return Ok(Some(Entry::s3(s3::Item { name, dir: false, size: h.size, secs: h.secs })));
+        }
+        let dir = s3.any_under(&bucket, &folder(&key)).await?;
+        match (file, dir) {
+            (Some(_), true) => Err(format!("a file and a folder are both called {name} there, so it can't tell which you mean: nothing was done")),
+            (Some(h), false) => Ok(Some(Entry::s3(s3::Item { name, dir: false, size: h.size, secs: h.secs }))),
+            (None, true) => Ok(Some(Entry { name, dir: true, ..Default::default() })),
+            (None, false) => Ok(None),
+        }
+    }
+
+    /// Whether everything under the folder `path` can be copied or moved by name: S3 keeps names the
+    /// listing can't show (an empty part, `.` or `..`) and may hold a file and a folder of one name.
+    /// Refused here, before anything is written or deleted, naming the first. Nothing to check elsewhere.
+    async fn names_ok(&self, path: &str, m: &Meter<'_>) -> Result<(), String> {
+        let Fs::S3(s3) = self else { return Ok(()) };
+        let (bucket, key) = s3.split(path);
+        if key.is_empty() {
+            return Ok(());
+        }
+        let prefix = folder(&key);
+        let keys = s3.keys_under(&bucket, &prefix, MOST, &|| m.go()).await?;
+        match s3::first_odd(&keys, &prefix) {
+            Some(why) => Err(format!("{why}: {path} was left as it is")),
+            None => Ok(()),
         }
     }
 
@@ -1264,9 +1310,12 @@ fn failures(all: &[String]) -> String {
 /// the rest. `replace`: `target` may be there, and files in it are overwritten and folders merged;
 /// otherwise the caller made sure it isn't.
 async fn copy_tree(from: &Arc<Fs>, to: &Arc<Fs>, path: &str, target: &str, replace: bool, m: &Meter<'_>) -> Result<Copied, String> {
-    let root = from.stat(path, true).await?.ok_or("it isn't there any more")?;
+    let root = from.stat_root(path, true).await?.ok_or("it isn't there any more")?;
     if root.link || root.special() {
         return Err("it is neither a file nor a folder".into());
+    }
+    if root.dir {
+        from.names_ok(path, m).await?;
     }
     let mut r = Copied { from: walk(from, path, root, true, m).await?, skipped: 0, changed: 0 };
     let left_out = |e: &Entry| e.link || e.special();
@@ -1412,9 +1461,37 @@ async fn delete_nodes(fs: &Fs, nodes: &[Node], m: &Meter<'_>) -> Vec<String> {
     failed
 }
 
+/// Deletes the folder on S3 with every key under its exact prefix, one by one: a flat listing, so
+/// names the folder view can't show (`a//b`) go too, and `site2/` is not under `site/`. A name that
+/// isn't text, or that this can't send, is refused before anything is deleted.
+async fn delete_prefix(s3: &S3, path: &str, m: &Meter<'_>) -> Result<(), String> {
+    let (bucket, key) = s3.split(path);
+    let keys = s3.keys_under(&bucket, &folder(&key), MOST, &|| m.go()).await?;
+    if let Some((bad, why)) = keys.iter().find_map(|k| s3::sendable(k).err().map(|e| (k, e))) {
+        return Err(format!("{bad:?}: {why}; nothing was deleted"));
+    }
+    m.total.store(keys.len() as u64, Relaxed);
+    (m.tick)();
+    let mut failed = vec![];
+    for k in &keys {
+        if m.stopped() {
+            failed.push(STOPPED.into());
+            break;
+        }
+        if let Err(e) = s3.delete(&bucket, k).await {
+            failed.push(format!("{k}: {e}"));
+        }
+        m.add(1);
+    }
+    if failed.is_empty() { Ok(()) } else { Err(failures(&failed)) }
+}
+
 async fn delete_tree(fs: &Arc<Fs>, path: &str, m: &Meter<'_>) -> Result<(), String> {
     not_a_share(fs, path)?;
-    let root = fs.stat(path, false).await?.ok_or("it isn't there any more")?;
+    let root = fs.stat_root(path, false).await?.ok_or("it isn't there any more")?;
+    if let (Fs::S3(s3), true) = (&**fs, root.dir) {
+        return delete_prefix(s3, path, m).await;
+    }
     // The bin takes a folder whole, so there is no tree to walk first: that would only count what
     // it holds, and fail on one too deep or too big to list, which the bin takes all the same.
     let w = if fs.bins() {
@@ -1432,6 +1509,10 @@ async fn delete_tree(fs: &Arc<Fs>, path: &str, m: &Meter<'_>) -> Result<(), Stri
 /// takes the other's contents in.
 async fn move_tree(fs: &Arc<Fs>, from: &str, to: &str, replace: bool, m: &Meter<'_>) -> Result<(), String> {
     not_a_share(fs, from)?;
+    // What a move would leave behind or fold together is found before anything moves.
+    if matches!(**fs, Fs::S3(_)) && fs.stat_root(from, false).await?.is_some_and(|e| e.dir) {
+        fs.names_ok(from, m).await?;
+    }
     let mut todo = vec![(from.to_string(), to.to_string())];
     let (mut merged, mut failed) = (vec![], vec![]);
     while let Some((a, b)) = todo.pop() {
@@ -1709,6 +1790,7 @@ impl Browser {
             listing: st.listing > 0,
             bin: st.fs.as_ref().is_some_and(|fs| fs.bins()),
             more: st.more.is_some(),
+            hidden: st.hidden,
             cannot: st.fs.as_ref().map(|fs| fs.cannot()).unwrap_or_default(),
             buckets: matches!(st.fs.as_deref(), Some(Fs::S3(s3)) if s3.split(&st.cwd).0.is_empty()),
         };
@@ -1876,7 +1958,15 @@ impl Browser {
                 }
             }
             "delete" => {
-                let e = fs.stat(remote, false).await?.ok_or_else(|| format!("{remote}: no such file or folder"))?;
+                let e = fs.stat_root(remote, false).await?.ok_or_else(|| format!("{remote}: no such file or folder"))?;
+                // The tool takes away a file or an empty folder; a bucket's folder with names under it isn't empty.
+                if let (true, Fs::S3(s3)) = (e.dir, &*fs) {
+                    let (bucket, key) = s3.split(remote);
+                    let keys = s3.keys_under(&bucket, &folder(&key), MOST, &|| Ok(())).await?;
+                    if keys.iter().any(|k| *k != folder(&key)) {
+                        return Err(format!("{remote} isn't empty: delete what is in it first"));
+                    }
+                }
                 fs.delete(remote, e.dir, e.link).await?;
             }
             other => return Err(format!("\"do\" is folder, move or delete, not {other}")),
@@ -1974,8 +2064,10 @@ impl Browser {
                         match r {
                             // The folder was left meanwhile: what came is for another.
                             Ok(_) if st.cwd != cwd => {}
-                            Ok((more, next)) => {
+                            Ok((more, next, hidden)) => {
                                 st.entries.extend(more);
+                                // (A file and a folder of one name may have come on two pages.)
+                                st.hidden += hidden + fold_names(&mut st.entries);
                                 st.entries.sort_by_cached_key(|e| (!e.dir, counted(&e.name)));
                                 st.more = next;
                             }
@@ -2038,10 +2130,11 @@ impl Browser {
 
     async fn list(&self, fs: &Fs, path: String) {
         match fs.page(&path, None).await {
-            Ok((entries, more)) => {
+            Ok((entries, more, hidden)) => {
                 let mut st = self.state.lock().unwrap();
                 st.entries = entries;
                 st.more = more;
+                st.hidden = hidden;
                 st.cwd = path;
             }
             Err(e) => self.state.lock().unwrap().error = format!("{path}: {e}"),
@@ -2051,11 +2144,12 @@ impl Browser {
     /// Lists the folder on screen again, unless the panel has left it by the time that's here.
     async fn refresh(&self, fs: &Fs) {
         let cwd = self.state.lock().unwrap().cwd.clone();
-        if let Ok((entries, more)) = fs.page(&cwd, None).await {
+        if let Ok((entries, more, hidden)) = fs.page(&cwd, None).await {
             let mut st = self.state.lock().unwrap();
             if st.cwd == cwd {
                 st.entries = entries;
                 st.more = more;
+                st.hidden = hidden;
             }
         }
         self.publish();
@@ -2193,6 +2287,15 @@ async fn copy(mut r: impl AsyncRead + Unpin, mut w: impl AsyncWrite + Unpin, m: 
     }
     w.shutdown().await?;
     Ok(all)
+}
+
+/// A file of the name of a folder beside it can't be told from it in a list (and the list is keyed
+/// by name): the folder is shown, the file isn't. How many files that left out.
+fn fold_names(entries: &mut Vec<Entry>) -> usize {
+    let dirs: HashSet<String> = entries.iter().filter(|e| e.dir).map(|e| e.name.clone()).collect();
+    let before = entries.len();
+    entries.retain(|e| e.dir || !dirs.contains(&e.name));
+    before - entries.len()
 }
 
 /// What a key's names are under in a listing: the key and a slash, or nothing for the top.
@@ -3254,10 +3357,10 @@ mod s3_tests {
         let (fs, store) = bucket("b").await;
         let many: Vec<(String, String)> = (0..2500).map(|i| (format!("b/k{i:04}"), "x".to_string())).collect();
         store.lock().unwrap().extend(many.into_iter().map(|(k, v)| (k, v.into_bytes())));
-        let (first, more) = fs.page("/", None).await.unwrap();
+        let (first, more, _) = fs.page("/", None).await.unwrap();
         assert_eq!((first.len(), first[0].name.as_str()), (1000, "k0000"));
-        let (second, more) = fs.page("/", more).await.unwrap();
-        let (third, last) = fs.page("/", more).await.unwrap();
+        let (second, more, _) = fs.page("/", more).await.unwrap();
+        let (third, last, _) = fs.page("/", more).await.unwrap();
         assert_eq!((second[0].name.as_str(), third.len(), last), ("k1000", 500, None));
         assert_eq!(fs.list("/").await.unwrap().len(), 2500);
     }
@@ -3408,6 +3511,111 @@ mod s3_tests {
         }
     }
 
+    fn quiet() -> (AtomicU64, AtomicU64) {
+        Default::default()
+    }
+
+    /// A folder goes with every key under its exact prefix, the ones the folder view can't show too;
+    /// the folder beside it with a longer name stays; a stop leaves everything.
+    #[tokio::test]
+    async fn s3_deletes_every_key_under_the_exact_prefix() {
+        let (fs, store) = bucket("").await;
+        put(&store, &[("b/site/a", "1"), ("b/site//b", "2"), ("b/site/x/y", "3"), ("b/site/", ""), ("b/site/s/", ""), ("b/site2/z", "4"), ("b/site2//w", "5"), ("b/top", "6")]);
+        let (done, total) = quiet();
+        let (stop, over) = (AtomicBool::new(true), AtomicBool::new(false));
+        let stopped = Meter::new(&done, &total, &|| {}).until(&stop, &over);
+        assert_eq!(delete_tree(&fs, "/b/site", &stopped).await.unwrap_err(), STOPPED);
+        assert_eq!(keys(&store).len(), 8, "a stop leaves everything");
+        let m = Meter::new(&done, &total, &|| {});
+        delete_tree(&fs, "/b/site", &m).await.unwrap();
+        assert_eq!(keys(&store), ["b/site2//w", "b/site2/z", "b/top"]);
+        assert_eq!(total.load(Relaxed), 5, "the count is of the keys, not of what the view showed");
+    }
+
+    /// A folder that holds a name the view can't show is refused by a copy, a download, a move and a
+    /// rename before anything is written or deleted, naming the name; the list says how many it left out.
+    #[tokio::test]
+    async fn s3_refuses_to_copy_or_move_what_hides_names() {
+        let (fs, store) = bucket("").await;
+        let dir = crate::config::dir().join("s3-hidden");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let here = this_computer();
+        let (done, total) = quiet();
+        let m = Meter::new(&done, &total, &|| {});
+        for odd in ["b/c//b", "b/c/../b", "b/c/./b"] {
+            put(&store, &[("b/c/a", "1"), (odd, "2")]);
+            let before = keys(&store);
+            let down = dir.join("out").to_string_lossy().into_owned();
+            let said = copy_tree(&fs, &here, "/b/c", &down, false, &m).await.err().unwrap();
+            assert!(said.contains(&odd[2..]) && said.contains("was left as it is"), "{said}");
+            assert!(!dir.join("out").exists(), "nothing was written");
+            assert!(copy_tree(&fs, &fs, "/b/c", "/b/copy", false, &m).await.is_err());
+            assert!(move_tree(&fs, "/b/c", "/b/moved", false, &m).await.unwrap_err().contains(&odd[2..]));
+            assert!(Job::Rename { to: "/b/renamed".into() }.run(&fs, "/b/c", &m).await.is_err());
+            assert_eq!(keys(&store), before, "nothing was written or deleted: {odd}");
+            store.lock().unwrap().remove(odd);
+        }
+        // The view counts what it leaves out.
+        put(&store, &[("b/c/a", "1"), ("b/c//b", "2"), ("b/c/../b", "3")]);
+        let (shown, _, hidden) = fs.page("/b/c", None).await.unwrap();
+        assert_eq!((names(&shown), hidden), ([("a".to_string(), false)].to_vec(), 2));
+        let (top, _, hidden) = fs.page("/b", None).await.unwrap();
+        assert_eq!((names(&top), hidden), ([("c".to_string(), true)].to_vec(), 0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file `site` beside a folder `site/`: any action on the name is refused, and nothing is done;
+    /// the folder is browsed, and what is inside is acted on as usual.
+    #[tokio::test]
+    async fn s3_a_file_and_a_folder_of_one_name_are_never_mixed_up() {
+        let (fs, store) = bucket("").await;
+        put(&store, &[("b/site", "file"), ("b/site/x", "1"), ("b/site2/y", "2")]);
+        let before = keys(&store);
+        let (done, total) = quiet();
+        let m = Meter::new(&done, &total, &|| {});
+        let dir = crate::config::dir().join("s3-same");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let down = dir.join("out").to_string_lossy().into_owned();
+        let both = |e: String| e.contains("both called site") && e.contains("nothing was done");
+        assert!(both(delete_tree(&fs, "/b/site", &m).await.unwrap_err()));
+        assert!(both(move_tree(&fs, "/b/site", "/b/moved", false, &m).await.unwrap_err()));
+        assert!(both(Job::Rename { to: "/b/renamed".into() }.run(&fs, "/b/site", &m).await.unwrap_err()));
+        assert!(both(copy_tree(&fs, &this_computer(), "/b/site", &down, false, &m).await.err().unwrap()));
+        assert!(both(copy_tree(&fs, &fs, "/b/site", "/b/copy", false, &m).await.err().unwrap()));
+        assert!(both(fs.stat_root("/b/site", true).await.err().unwrap()));
+        assert!(!dir.join("out").exists());
+        assert_eq!(keys(&store), before, "nothing was done");
+        // The list shows the folder, and says one name is left out.
+        let (shown, _, hidden) = fs.page("/b", None).await.unwrap();
+        assert_eq!((names(&shown), hidden), ([("site".to_string(), true), ("site2".to_string(), true)].to_vec(), 1));
+        // Inside, as usual.
+        assert_eq!(names(&fs.list("/b/site").await.unwrap()), [("x".to_string(), false)]);
+        delete_tree(&fs, "/b/site/x", &m).await.unwrap();
+        assert_eq!(keys(&store), ["b/site", "b/site2/y"]);
+        // Alone, each is itself.
+        delete_tree(&fs, "/b/site", &m).await.unwrap();
+        assert_eq!(keys(&store), ["b/site2/y"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A folder holding both `x` and `x/…` goes whole; copied or moved, it is refused and nothing is lost.
+    #[tokio::test]
+    async fn s3_a_folder_holding_x_and_x_slash_goes_whole_or_not_at_all() {
+        let (fs, store) = bucket("").await;
+        put(&store, &[("b/d/x", "file"), ("b/d/x/y", "1"), ("b/d/z", "2")]);
+        let before = keys(&store);
+        let (done, total) = quiet();
+        let m = Meter::new(&done, &total, &|| {});
+        let said = copy_tree(&fs, &fs, "/b/d", "/b/copy", false, &m).await.err().unwrap();
+        assert!(said.contains("d/x") && said.contains("a file and a folder"), "{said}");
+        assert!(move_tree(&fs, "/b/d", "/b/moved", false, &m).await.unwrap_err().contains("d/x"));
+        assert_eq!(keys(&store), before);
+        delete_tree(&fs, "/b/d", &m).await.unwrap();
+        assert!(keys(&store).is_empty(), "{:?}", keys(&store));
+    }
+
     /// The shared set against a real server (MinIO, Garage): upload with a part of 16 MB, copy, move,
     /// delete, download back, a stopped upload that leaves the old object, a wrong secret.
     /// `XT_S3=<key>:<secret>@<endpoint>/<bucket> cargo test s3_live -- --ignored --nocapture`
@@ -3476,6 +3684,44 @@ mod s3_tests {
         println!("stopped: {:?}, after {} bytes", r.verdict(String::new()), done2.load(Relaxed));
         assert!(stop.load(Relaxed) && done2.load(Relaxed) < 96 << 20, "the stop came in time");
         assert_eq!(fs.stat(&stopped, false).await.unwrap().unwrap().size, "a b".len() as u64, "the old object stays");
+        // Names the folder view can't show: counted, refused by a copy, taken by a delete; the
+        // folder beside it with a longer name stays; a stop in the middle leaves the rest.
+        let Fs::S3(raw) = &*fs else { unreachable!() };
+        let put = async |key: &str| raw.put(bucket, key, &b"x"[..], &|_| Ok(())).await.unwrap();
+        for k in ["xt-live/odd/a", "xt-live/odd//b", "xt-live/odd/c//d", "xt-live/odd2/keep"] {
+            put(k).await;
+        }
+        let (shown, _, hidden) = fs.page(&format!("{top}/odd/c"), None).await.unwrap();
+        println!("odd/c shows {} and leaves out {hidden}", shown.len());
+        assert_eq!((shown.len(), hidden), (0, 1));
+        let said = copy_tree(&fs, &here, &format!("{top}/odd"), &dir.join("odd").to_string_lossy(), false, &m).await.err().unwrap();
+        println!("copy of odd: {said}");
+        assert!(said.contains("odd//b") && !dir.join("odd").exists());
+        delete_tree(&fs, &format!("{top}/odd"), &m).await.unwrap();
+        assert!(raw.keys_under(bucket, "xt-live/odd/", 100, &|| Ok(())).await.unwrap().is_empty(), "every key under the prefix went");
+        assert_eq!(raw.keys_under(bucket, "xt-live/odd2/", 100, &|| Ok(())).await.unwrap(), ["xt-live/odd2/keep"]);
+        for i in 0..400 {
+            put(&format!("xt-live/many/k{i:03}")).await;
+        }
+        let (stop2, over2) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(false));
+        let flag2 = stop2.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            flag2.store(true, Relaxed);
+        });
+        let (d3, t3) = Default::default();
+        let m3 = Meter::new(&d3, &t3, &|| {}).until(&stop2, &over2);
+        let said = delete_tree(&fs, &format!("{top}/many"), &m3).await.unwrap_err();
+        let left = raw.keys_under(bucket, "xt-live/many/", 1000, &|| Ok(())).await.unwrap().len();
+        println!("stopped delete: {said}, {left} of 400 left");
+        assert!(said == STOPPED && left > 0 && left < 400);
+        // A file and a folder of one name: nothing is done to either.
+        put("xt-live/same").await;
+        put("xt-live/same/in").await;
+        let said = delete_tree(&fs, &format!("{top}/same"), &m).await.unwrap_err();
+        println!("same name: {said}");
+        assert!(said.contains("both called same"));
+        assert!(raw.head(bucket, "xt-live/same").await.unwrap().is_some() && raw.head(bucket, "xt-live/same/in").await.unwrap().is_some());
         delete_tree(&fs, &top, &m).await.unwrap();
         assert!(fs.stat(&top, false).await.unwrap().is_none());
         assert!(delete_tree(&fs, &format!("/{bucket}"), &m).await.is_err(), "a bucket never goes");

@@ -18,8 +18,9 @@
   export type Cannot = "links" | "modes" | "rename" | "emptyfolders";
   /** `listing`: a listing is on its way (a slow host's can take seconds). `bin`: a delete here goes
    *  to the system's bin, so it can be put back. `more`: there are more names than are shown (S3).
-   *  `buckets`: the list is the buckets of an S3 key, where nothing is made or put. */
-  export type Snapshot = { tab: number; connected: boolean; cwd: string; entries: Entry[]; error: string; transfers: Transfer[]; listing: boolean; bin: boolean; more: boolean; cannot: Cannot[]; buckets: boolean };
+   *  `buckets`: the list is the buckets of an S3 key, where nothing is made or put. `hidden`: how many
+   *  names of the folder the list can't show (S3: an empty part, a way up, bytes that aren't text). */
+  export type Snapshot = { tab: number; connected: boolean; cwd: string; entries: Entry[]; error: string; transfers: Transfer[]; listing: boolean; bin: boolean; more: boolean; cannot: Cannot[]; buckets: boolean; hidden: number };
 
   /** What Cut or Copy took, for Paste in any file panel: the files stay where they are until then.
    *  Not the system's clipboard, which holds files of this computer. */
@@ -113,7 +114,7 @@
   const cmd = (c: object, id = tab) => invoke("files", { id, cmd: c }).catch(problem);
   /** Said on the panel, as the server's own errors are. */
   const problem = (e: unknown) => void (snap = snap && { ...snap, error: String(e) });
-  const failed = (e: unknown) => (snap = { tab, connected: false, cwd: "", entries: [], error: String(e), transfers: [], listing: false, bin: false, more: false, cannot: [], buckets: false });
+  const failed = (e: unknown) => (snap = { tab, connected: false, cwd: "", entries: [], error: String(e), transfers: [], listing: false, bin: false, more: false, cannot: [], buckets: false, hidden: 0 });
 
   /** This computer's list has its own kind of paths. */
   const local = $derived(how === "local");
@@ -491,6 +492,9 @@
         {/each}
         <div class="gap" role="presentation" style:height="{rows.below}px"></div>
       </div>
+      {#if snap.hidden}
+        <div class="row weak">{_("{n} names in this folder can't be shown.", { n: snap.hidden })}</div>
+      {/if}
       {#if snap.more}
         <div class="row">
           <span class="weak grow">{_("Showing the first {n} names.", { n: entries.length })}</span>

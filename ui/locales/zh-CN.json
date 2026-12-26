@@ -1784,5 +1784,6 @@
   "That isn't a server address. Write it like https://s3.example.com": "这不是服务器地址。请这样写：https://s3.example.com",
   "The server address starts with http:// or https://": "服务器地址以 http:// 或 https:// 开头",
   "Leave the user name out of the server address. The access key ID has its own field.": "服务器地址里不要写用户名。访问密钥 ID 有单独的输入框。",
-  "The server address is just a name and a port. The bucket has its own field.": "服务器地址只是名称和端口。存储桶有单独的输入框。"
+  "The server address is just a name and a port. The bucket has its own field.": "服务器地址只是名称和端口。存储桶有单独的输入框。",
+  "{n} names in this folder can't be shown.": "此文件夹中有 {n} 个名称无法显示。"
 }

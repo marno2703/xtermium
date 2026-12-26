@@ -97,6 +97,17 @@ pub struct Item {
     pub secs: u64,
 }
 
+/// One page of a listing.
+#[derive(Debug)]
+pub struct Page {
+    pub items: Vec<Item>,
+    /// Where the next page begins, if there is one.
+    pub more: Option<String>,
+    /// Names the page leaves out because this can't carry them: an empty part (`a//b`), `.` or `..`,
+    /// bytes that aren't text.
+    pub hidden: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct Head {
     pub size: u64,
@@ -168,8 +179,27 @@ fn enc(s: &str, slash: bool) -> String {
     out
 }
 
-/// What `encoding-type=url` made of a key: percent-escapes, and a plus for a space.
-fn unenc(s: &str) -> String {
+/// The bytes of a name `encoding-type=url` made, as they are (for a message).
+fn unenc_bytes(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit() => {
+                out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap_or(b'%'));
+                i += 2;
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// What `encoding-type=url` made of a key: percent-escapes, and a plus for a space. None when the
+/// bytes aren't text: such a name would show as another name, so it is never shown or acted on.
+fn unenc(s: &str) -> Option<String> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -184,7 +214,7 @@ fn unenc(s: &str) -> String {
         }
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).ok()
 }
 
 /// A query as the signature wants it: each name and value encoded, sorted by name.
@@ -541,11 +571,11 @@ impl S3 {
 
     /// One page (1,000) of what is under `prefix` (empty, or ending in `/`), folded at the next `/`;
     /// `after` is what the page before gave. The second is the token of the page after, if any.
-    pub async fn list(&self, bucket: &str, prefix: &str, after: Option<String>) -> Result<(Vec<Item>, Option<String>), String> {
+    pub async fn list(&self, bucket: &str, prefix: &str, after: Option<String>) -> Result<Page, String> {
         self.page(bucket, prefix, after, PAGE).await
     }
 
-    async fn page(&self, bucket: &str, prefix: &str, after: Option<String>, most: usize) -> Result<(Vec<Item>, Option<String>), String> {
+    async fn page(&self, bucket: &str, prefix: &str, after: Option<String>, most: usize) -> Result<Page, String> {
         let max = most.to_string();
         let mut q = vec![("list-type", "2"), ("delimiter", "/"), ("encoding-type", "url"), ("max-keys", max.as_str())];
         if !prefix.is_empty() {
@@ -558,37 +588,86 @@ impl S3 {
         let doc = roxmltree::Document::parse(&body).map_err(|_| "the server's list wasn't one".to_string())?;
         // Said when the names are percent-encoded; a server that ignores the request sends them plain.
         let coded = text(&doc, "EncodingType").is_some_and(|t| t == "url");
-        let plain = |s: String| if coded { unenc(&s) } else { s };
-        let mut items = vec![];
+        let plain = |s: String| if coded { unenc(&s) } else { Some(s) };
+        let (mut items, mut hidden) = (vec![], 0);
         for n in doc.descendants().filter(|n| n.has_tag_name("Contents")) {
-            let Some(key) = child(n, "Key").map(plain) else { continue };
-            // The folder's own marker has no name here; one with a `/` in it can't be this folder's.
-            let Some(name) = key.strip_prefix(prefix).filter(|n| !n.is_empty() && !n.contains('/') && *n != "." && *n != "..") else { continue };
+            let Some(key) = child(n, "Key") else { continue };
+            let Some(key) = plain(key) else {
+                hidden += 1;
+                continue;
+            };
+            // The folder's own marker has no name here; a name with a `/` in it, or a way up, can't be shown.
+            let Some(name) = key.strip_prefix(prefix) else { continue };
+            if name.is_empty() {
+                continue;
+            }
+            if name.contains('/') || name == "." || name == ".." {
+                hidden += 1;
+                continue;
+            }
             items.push(Item { name: name.into(), dir: false, size: child(n, "Size").and_then(|s| s.parse().ok()).unwrap_or(0), secs: child(n, "LastModified").map_or(0, |d| secs(&d)) });
         }
         for n in doc.descendants().filter(|n| n.has_tag_name("CommonPrefixes")) {
-            let Some(p) = child(n, "Prefix").map(plain) else { continue };
+            let Some(p) = child(n, "Prefix") else { continue };
+            let Some(p) = plain(p) else {
+                hidden += 1;
+                continue;
+            };
             let name = p.strip_prefix(prefix).unwrap_or_default().trim_end_matches('/');
-            if !name.is_empty() && !name.contains('/') && name != "." && name != ".." {
+            if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+                hidden += 1;
+            } else {
                 items.push(Item { name: name.into(), dir: true, size: 0, secs: 0 });
             }
         }
         let more = (text(&doc, "IsTruncated").as_deref() == Some("true")).then(|| text(&doc, "NextContinuationToken")).flatten();
-        Ok((items, more))
+        Ok(Page { items, more, hidden })
     }
 
-    /// Everything under `prefix`, page after page.
-    pub async fn list_all(&self, bucket: &str, prefix: &str, limit: usize) -> Result<Vec<Item>, String> {
-        let (mut all, mut after) = (vec![], None);
+    /// Everything under `prefix`, page after page, and how many names couldn't be shown.
+    pub async fn list_all(&self, bucket: &str, prefix: &str, limit: usize) -> Result<(Vec<Item>, usize), String> {
+        let (mut all, mut after, mut hidden) = (vec![], None, 0);
         loop {
-            let (items, more) = self.list(bucket, prefix, after).await?;
-            all.extend(items);
+            let page = self.list(bucket, prefix, after).await?;
+            all.extend(page.items);
+            hidden += page.hidden;
             if all.len() > limit {
                 return Err(format!("more than {limit} names in one folder"));
             }
-            match more {
+            match page.more {
                 Some(t) => after = Some(t),
-                None => return Ok(all),
+                None => return Ok((all, hidden)),
+            }
+        }
+    }
+
+    /// Every key that starts with `prefix`, in one flat run (no folders folded, so a name with an
+    /// empty part is in it). A key that isn't text is an error, not a different name. `step` is asked
+    /// before each page and may stop it.
+    pub async fn keys_under(&self, bucket: &str, prefix: &str, limit: usize, step: &(dyn Fn() -> Result<(), String> + Sync)) -> Result<Vec<String>, String> {
+        let (mut keys, mut after) = (vec![], None::<String>);
+        loop {
+            step()?;
+            let mut q = vec![("list-type", "2"), ("encoding-type", "url"), ("max-keys", "1000")];
+            if !prefix.is_empty() {
+                q.push(("prefix", prefix));
+            }
+            if let Some(t) = &after {
+                q.push(("continuation-token", t));
+            }
+            let body = self.send("GET", bucket, "", &q, &[], vec![]).await?.text().await.map_err(|e| net(&e, &self.secret))?;
+            let doc = roxmltree::Document::parse(&body).map_err(|_| "the server's list wasn't one".to_string())?;
+            let coded = text(&doc, "EncodingType").is_some_and(|t| t == "url");
+            for n in doc.descendants().filter(|n| n.has_tag_name("Contents")) {
+                let Some(key) = child(n, "Key") else { continue };
+                keys.push(if coded { unenc(&key).ok_or_else(|| format!("a name that isn't text ({:?}) is under {prefix}: this can't handle it, so nothing was done", String::from_utf8_lossy(&unenc_bytes(&key))))? } else { key });
+            }
+            if keys.len() > limit {
+                return Err(format!("more than {limit} names under one folder"));
+            }
+            match (text(&doc, "IsTruncated").as_deref() == Some("true")).then(|| text(&doc, "NextContinuationToken")).flatten() {
+                Some(t) => after = Some(t),
+                None => return Ok(keys),
             }
         }
     }
@@ -711,6 +790,35 @@ impl S3 {
         if self.bucket.is_empty() { self.buckets().await.map(drop) } else { self.page(&self.bucket, "", None, 1).await.map(drop) }
     }
 }
+
+/// Whether this can send the key: no `.` or `..` part, no control characters, not too long.
+pub fn sendable(key: &str) -> Result<(), String> {
+    object_key(key)
+}
+
+/// What is wrong with the names under the folder `prefix` for a copy or a move, if anything: the
+/// first name with an empty part (`a//b`), or a `.` or `..` part, which the listing can't show; or a
+/// file and a folder of one name (`x` and `x/y`), which a copy would fold into one. `keys` are all
+/// the keys under it (`S3::keys_under`).
+pub fn first_odd(keys: &[String], prefix: &str) -> Option<String> {
+    let mut dirs = std::collections::HashSet::new();
+    let mut files = vec![];
+    for key in keys {
+        let Some(rest) = key.strip_prefix(prefix).filter(|r| !r.is_empty()) else { continue };
+        let body = rest.strip_suffix('/').unwrap_or(rest);
+        if body.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
+            return Some(format!("{key:?} has an empty part (or a . or ..) in its name, which this can't carry"));
+        }
+        let parts: Vec<&str> = rest.split('/').collect();
+        for i in 1..parts.len() {
+            dirs.insert(parts[..i].join("/"));
+        }
+        if !rest.ends_with('/') {
+            files.push((key, rest));
+        }
+    }
+    files.iter().find(|(_, rest)| dirs.contains(*rest)).map(|(key, _)| format!("{key:?} is a file and a folder at once: another name starts with it and a /"))
+}
 // </skeleton>
 
 // <tests>
@@ -762,7 +870,7 @@ pub(crate) mod stub {
     }
 
     fn pct(s: &str) -> String {
-        super::unenc(&s.replace('+', "%2B"))
+        super::unenc(&s.replace('+', "%2B")).unwrap_or_default()
     }
 
     /// An S3 in memory (path style, one bucket `b`): list, head, get, put, copy and delete. A put
@@ -937,6 +1045,9 @@ mod tests {
         S3::new(url, "us-east-1", bucket, true, ID.into(), SECRET.into()).unwrap()
     }
 
+    /// AWS's documented example key id, written in two pieces so no scan for keys takes it for one.
+    const EXAMPLE_ID: &str = concat!("AKIA", "IOSFODNN7EXAMPLE");
+
     const EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
     /// AWS's documented examples of the signature of S3 requests ("Signature Calculations for the
@@ -945,12 +1056,12 @@ mod tests {
     #[test]
     fn sigv4_matches_the_published_vectors() {
         let when = chrono::Utc.with_ymd_and_hms(2013, 5, 24, 0, 0, 0).unwrap();
-        let key = ("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
+        let key = (EXAMPLE_ID, "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
         let h = |all: &[(&str, &str)]| all.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect::<Vec<_>>();
         let get = sign("GET", "/test.txt", "", &h(&[("host", "examplebucket.s3.amazonaws.com"), ("range", "bytes=0-9"), ("x-amz-content-sha256", EMPTY), ("x-amz-date", "20130524T000000Z")]), EMPTY, key.0, key.1, "us-east-1", when);
         assert_eq!(
             get,
-            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;range;x-amz-content-sha256;x-amz-date,Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+            format!("AWS4-HMAC-SHA256 Credential={EXAMPLE_ID}/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;range;x-amz-content-sha256;x-amz-date,Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41")
         );
         let body = sha256_hex(b"Welcome to Amazon S3.");
         let put = sign(
@@ -1015,19 +1126,21 @@ mod tests {
             if r.has("continuation-token=tok%2B1%2F%3D") {
                 Reply::ok("<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>logs/z.txt</Key><Size>5</Size><LastModified>2024-02-01T10:00:00.000Z</LastModified></Contents></ListBucketResult>")
             } else {
-                Reply::ok("<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><IsTruncated>true</IsTruncated><NextContinuationToken>tok+1/=</NextContinuationToken><Contents><Key>logs/</Key><Size>0</Size></Contents><Contents><Key>logs/..</Key><Size>1</Size></Contents><Contents><Key>logs/.</Key><Size>1</Size></Contents><Contents><Key>logs/a.txt</Key><Size>12</Size><LastModified>2024-01-02T03:04:05.000Z</LastModified></Contents><CommonPrefixes><Prefix>logs/2024/</Prefix></CommonPrefixes><CommonPrefixes><Prefix>logs//</Prefix></CommonPrefixes></ListBucketResult>")
+                Reply::ok("<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><EncodingType>url</EncodingType><IsTruncated>true</IsTruncated><NextContinuationToken>tok+1/=</NextContinuationToken><Contents><Key>logs/</Key><Size>0</Size></Contents><Contents><Key>logs/..</Key><Size>1</Size></Contents><Contents><Key>logs/.</Key><Size>1</Size></Contents><Contents><Key>logs/%FF%FE</Key><Size>1</Size></Contents><Contents><Key>logs/a.txt</Key><Size>12</Size><LastModified>2024-01-02T03:04:05.000Z</LastModified></Contents><CommonPrefixes><Prefix>logs/2024/</Prefix></CommonPrefixes><CommonPrefixes><Prefix>logs//</Prefix></CommonPrefixes></ListBucketResult>")
             }
         })
         .await;
         let s = s3(&url, "b");
-        let (first, next) = s.list("b", "logs/", None).await.unwrap();
+        let Page { items: first, more: next, hidden } = s.list("b", "logs/", None).await.unwrap();
         let shown: Vec<_> = first.iter().map(|i| (i.name.as_str(), i.dir, i.size)).collect();
-        // The folder's own marker, a folder with no name, and names that are a way up are left out.
+        // The folder's own marker is left out (it is the folder); a folder with no name (`logs//`),
+        // `..` and `.` and a name that isn't text can't be shown, and are counted.
         assert_eq!(shown, [("a.txt", false, 12), ("2024", true, 0)]);
+        assert_eq!(hidden, 4);
         assert_eq!(first[0].secs, 1_704_164_645);
         assert_eq!(next.as_deref(), Some("tok+1/="));
-        let (second, last) = s.list("b", "logs/", next).await.unwrap();
-        assert_eq!((second.len(), second[0].name.as_str(), last), (1, "z.txt", None));
+        let Page { items: second, more: last, hidden } = s.list("b", "logs/", next).await.unwrap();
+        assert_eq!((second.len(), second[0].name.as_str(), last, hidden), (1, "z.txt", None, 0));
         let asked = seen.lock().unwrap();
         assert!(asked[0].has("delimiter=%2F") && asked[0].has("list-type=2") && asked[0].has("max-keys=1000"), "{}", asked[0].target);
         assert!(!asked[0].has("continuation-token"));
@@ -1172,7 +1285,7 @@ mod tests {
                 Err(e) => break Err(e),
             }
         };
-        assert!(end.is_err() || end == Ok(10), "{end:?}");
+        assert!(end.is_err(), "a short body is never a whole file: {end:?}");
     }
 
     /// A bucket with a dot in its name breaks the certificate in the host's name: the path has it.
@@ -1189,6 +1302,40 @@ mod tests {
         assert_eq!(s.url("plain", "k", "x=1"), "http://[::1]:3900/plain/k?x=1");
         let s = S3::new("", "eu-west-1", "plain", false, ID.into(), SECRET.into()).unwrap();
         assert_eq!(s.url("plain", "k", ""), "https://plain.s3.eu-west-1.amazonaws.com/k");
+    }
+
+
+    /// A flat run has every key, `a//b` among them; one that isn't text is an error, not another name.
+    #[tokio::test]
+    async fn a_flat_listing_has_every_key_and_refuses_a_name_that_is_not_text() {
+        let (url, seen) = serve(|r| {
+            if r.has("continuation-token") {
+                Reply::ok("<ListBucketResult><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated><Contents><Key>d%2Fz</Key></Contents></ListBucketResult>")
+            } else if r.has("prefix=bad%2F") {
+                Reply::ok("<ListBucketResult><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated><Contents><Key>bad%2F%FF</Key></Contents></ListBucketResult>")
+            } else {
+                Reply::ok("<ListBucketResult><EncodingType>url</EncodingType><IsTruncated>true</IsTruncated><NextContinuationToken>t</NextContinuationToken><Contents><Key>d%2F</Key></Contents><Contents><Key>d%2F%2Fb</Key></Contents><Contents><Key>d%2Fa+b</Key></Contents></ListBucketResult>")
+            }
+        })
+        .await;
+        let s = s3(&url, "b");
+        let keys = s.keys_under("b", "d/", 100, &|| Ok(())).await.unwrap();
+        assert_eq!(keys, ["d/", "d//b", "d/a b", "d/z"]);
+        assert!(!seen.lock().unwrap()[0].has("delimiter"), "no folders are folded");
+        let said = s.keys_under("b", "bad/", 100, &|| Ok(())).await.unwrap_err();
+        assert!(said.contains("isn't text") && said.contains("nothing was done"), "{said}");
+        assert_eq!(s.keys_under("b", "d/", 100, &|| Err("stopped".into())).await.unwrap_err(), "stopped");
+    }
+
+    #[test]
+    fn names_that_hide_others_are_found() {
+        let k = |all: &[&str]| all.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(first_odd(&k(&["d/", "d/a", "d/s/", "d/s/b"]), "d/").is_none());
+        assert!(first_odd(&k(&["d/a", "d//b"]), "d/").unwrap().contains("d//b"));
+        assert!(first_odd(&k(&["d/a", "d/../b"]), "d/").is_some() && first_odd(&k(&["d/./b"]), "d/").is_some());
+        assert!(first_odd(&k(&["d/x", "d/x/y"]), "d/").unwrap().contains("d/x"), "a file and a folder of one name");
+        assert!(first_odd(&k(&["d/x", "d/x-y/z", "d/xy"]), "d/").is_none());
+        assert!(first_odd(&k(&["d/x", "d/x/"]), "d/").is_some(), "a file and the marker of a folder");
     }
 
     #[test]

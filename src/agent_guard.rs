@@ -81,6 +81,18 @@ pub struct Target {
 /// A host and port as compared: `norm`alised.
 type Place = (String, u16);
 
+/// Whether two places are one, or one is a bucket (`bucket@host`) of the server the other names
+/// (`host`, a session with no bucket, which reaches every bucket its key sees): a rule on either holds for both.
+/// Two buckets of one server don't overlap.
+fn overlap(a: &Place, b: &Place) -> bool {
+    if a == b {
+        return true;
+    }
+    let server = |p: &Place| p.0.split_once('@').map_or_else(|| (p.0.clone(), p.1, false), |(_, h)| (h.to_string(), p.1, true));
+    let (x, y) = (server(a), server(b));
+    x.0 == y.0 && x.1 == y.1 && x.2 != y.2
+}
+
 /// A host as two spellings of it are told to be one: lower case, an IP address in its usual form
 /// (the resolver takes "0x7f.1" and "2130706433" too), this computer always "localhost".
 fn norm(host: &str) -> String {
@@ -170,29 +182,15 @@ impl World<'_> {
             Kind::Browser { url, .. } => site(url).map_or_else(Vec::new, |(h, p)| direct(&h, p, self.store.gateway(kind))),
             // A serial port is a place of its own.
             Kind::Serial { port, .. } => vec![(format!("serial {}", port.to_lowercase()), 0)],
-            Kind::Files { how: FilesHow::S3, bucket, .. } => {
-                let norm_place = |(h, p): (String, u16)| match h.split_once('@') {
+            Kind::Files { how: FilesHow::S3, .. } => kind
+                .files_place()
+                .map(|(h, p)| match h.split_once('@') {
                     // `bucket@host`: the host alone is told apart from another spelling of it.
                     Some((bucket, host)) => (format!("{bucket}@{}", norm(host)), p),
                     None => (norm(&h), p),
-                };
-                let mine = kind.files_place().map(norm_place);
-                let mut all: Vec<Place> = mine.iter().cloned().collect();
-                // A session with no bucket reaches every bucket its key sees: a rule for one of them,
-                // set on another saved session at the same server, holds for it too.
-                if let (true, Some((host, port))) = (bucket.is_empty(), &mine) {
-                    for s in self.saved() {
-                        if let Some(p) = s.kind.files_place().filter(|_| matches!(s.kind, Kind::Files { how: FilesHow::S3, .. })).map(norm_place)
-                            && p.1 == *port
-                            && p.0.split_once('@').is_some_and(|(_, h)| h == host)
-                            && !all.contains(&p)
-                        {
-                            all.push(p);
-                        }
-                    }
-                }
-                all
-            }
+                })
+                .into_iter()
+                .collect(),
             Kind::Files { target, jump, .. } => direct(&target.host, target.port, jump.clone().or_else(|| self.store.endpoint_gateway(target))),
             Kind::Shell { .. } | Kind::Agent { .. } | Kind::File { .. } => vec![],
         };
@@ -216,7 +214,7 @@ impl World<'_> {
         let own = if own == AgentRule::Default { default } else { own };
         self.saved()
             .filter(|s| s.agent_rule > own && s.agent_rule != AgentRule::Default)
-            .filter(|s| self.places(&s.kind).iter().any(|p| places.contains(p)))
+            .filter(|s| self.places(&s.kind).iter().any(|p| places.iter().any(|q| overlap(p, q))))
             .map(|s| s.agent_rule)
             .fold(own, AgentRule::max)
     }
@@ -797,9 +795,17 @@ mod tests {
         assert_eq!(rule(s3("", "eu-west-1", "logs", false)), Read);
         assert_eq!(rule(s3("", "eu-west-1", "backups", false)), Allow);
         assert_eq!(rule(s3("https://s3.amazonaws.com", "", "logs", true)), Read, "the other spelling of the same bucket");
-        // A session with no bucket reaches every bucket its key sees, the guarded one too.
+        // A session with no bucket reaches every bucket its key sees, the guarded one too, and a
+        // bucket typed at its server that no saved session names is covered by it as well.
         assert_eq!(rule(s3("", "eu-west-1", "", false)), Read);
         assert_eq!(rule(s3("http://minio:9000", "", "", true)), Allow, "another server");
+        let wide = named("all", s3("http://minio:9000", "", "", true), Read);
+        let store = Store { sessions: vec![wide, named("one", s3("http://minio:9000", "", "one", true), Allow)], ..Default::default() };
+        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        let rule = |k: Kind| w.rule(None, &w.places(&k));
+        assert_eq!(rule(s3("http://minio:9000", "", "typed-by-hand", true)), Read, "a bucket no session names");
+        assert_eq!(rule(s3("http://minio:9000", "", "one", true)), Read, "the key-wide Read covers it, whatever its own rule");
+        assert_eq!(rule(s3("http://other:9000", "", "typed-by-hand", true)), Allow, "another server");
     }
 
     /// "Always" holds for that tool, there, and for exactly that when that was the answer; never over

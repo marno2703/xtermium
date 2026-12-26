@@ -1784,5 +1784,6 @@
   "That isn't a server address. Write it like https://s3.example.com": "To nie jest adres serwera. Zapisz go tak: https://s3.example.com",
   "The server address starts with http:// or https://": "Adres serwera zaczyna się od http:// lub https://",
   "Leave the user name out of the server address. The access key ID has its own field.": "Usuń nazwę użytkownika z adresu serwera. Identyfikator klucza dostępu ma własne pole.",
-  "The server address is just a name and a port. The bucket has its own field.": "Adres serwera to tylko nazwa i port. Bucket ma własne pole."
+  "The server address is just a name and a port. The bucket has its own field.": "Adres serwera to tylko nazwa i port. Bucket ma własne pole.",
+  "{n} names in this folder can't be shown.": "{n} nazw w tym folderze nie można pokazać."
 }
