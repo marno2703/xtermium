@@ -2,7 +2,8 @@
 //! of its own to the desktop's host), and SMB for RDP tabs (the Windows host's shares). The UI's panel sends commands; every change is published back
 //! as a `files` event carrying the whole state. Paths on a server are `/`-separated; on SMB the
 //! first part is the share and `/` lists the shares. This computer (`Fs::Local`) is one more `Fs`,
-//! with the system's own paths: on Windows `""` lists the drives.
+//! with the system's own paths: on Windows `""` lists the drives. A delete there moves things to
+//! the system's bin (`Fs::bins`); nothing on this computer is ever deleted for good.
 //!
 //! Downloads, uploads, copies, moves and deletes are jobs, done one after another in the order
 //! they were asked for, whole folders included. `copy_tree` is behind every copy, between any two
@@ -119,6 +120,8 @@ struct Snapshot<'a> {
     transfers: Vec<TransferView>,
     /// A listing is on its way: the panel shows it's busy meanwhile.
     listing: bool,
+    /// A delete here goes to the system's bin, so it can be put back (`Fs::bins`).
+    bin: bool,
 }
 
 /// A transfer's progress alone (`files-progress`): the panel keeps its listing and takes these.
@@ -237,6 +240,29 @@ fn drives() -> Vec<Entry> {
         .collect()
 }
 
+/// Moves one file, folder or link of this computer to the system's bin, whole: a link goes as the
+/// link, never what it leads to. Where there is no bin to take it, or it won't, it stays.
+async fn to_bin(path: &str) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(why) = tests::broken_bin(path) {
+        return Err(no_bin(&why));
+    }
+    let at = PathBuf::from(path);
+    // Off the async threads: the system's bin may be on a slow or a network drive.
+    tokio::task::spawn_blocking(move || trash::delete(at))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| match e {
+            trash::Error::Os { description, .. } | trash::Error::Unknown { description } => no_bin(&description),
+            e => no_bin(&e.to_string()),
+        })
+}
+
+/// What a delete that the bin wouldn't take says: the file is still there.
+fn no_bin(why: &str) -> String {
+    format!("this place has no bin that takes it, so it was left where it is: {why}")
+}
+
 /// An SMB session to one server, with the shares it has opened.
 pub struct Smb {
     inner: tokio::sync::Mutex<(SmbClient, HashMap<String, Tree>)>,
@@ -323,6 +349,12 @@ impl Fs {
             Fs::Local => directories::UserDirs::new()
                 .map_or_else(|| if cfg!(windows) { "" } else { "/" }.into(), |d| d.home_dir().to_string_lossy().into_owned()),
         }
+    }
+
+    /// Whether a delete here goes to the system's bin and can be put back. Only this computer has
+    /// one; on a server a delete is for good, which the panel asks about.
+    pub fn bins(&self) -> bool {
+        matches!(self, Fs::Local)
     }
 
     /// Whether it can do `what`.
@@ -420,11 +452,16 @@ impl Fs {
                     .map(|e| Entry::dated(e.is_link(), e.name, e.is_directory, e.size, e.modified.to_system_time()))
                     .collect(),
             },
-            Fs::Local if path.is_empty() && cfg!(windows) => drives(),
             Fs::Local => {
-                // Off the async threads: a big folder, or one on a network drive, takes a while.
+                // Off the async threads: a big folder, or one on a network drive, takes a while,
+                // and so does looking at each drive letter.
                 let path = path.to_string();
-                let read = move || std::fs::read_dir(&path).map(|all| all.flatten().filter_map(|e| local_entry(&e.path(), false)).collect());
+                let read = move || {
+                    if path.is_empty() && cfg!(windows) {
+                        return Ok(drives());
+                    }
+                    std::fs::read_dir(&path).map(|all| all.flatten().filter_map(|e| local_entry(&e.path(), false)).collect())
+                };
                 tokio::task::spawn_blocking(read).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?
             }
         };
@@ -466,7 +503,8 @@ impl Fs {
         }
     }
 
-    /// One file, empty folder or link. A link goes itself, never what it leads to.
+    /// One file, empty folder or link on a server: a link goes itself, never what it leads to.
+    /// On this computer it goes to the system's bin, and a folder goes with all that is in it.
     async fn delete(&self, path: &str, dir: bool, link: bool) -> Result<(), String> {
         match self {
             Fs::Sftp(s, _) if dir && !link => s.remove_dir(path).await.map_err(|e| e.to_string()),
@@ -480,8 +518,7 @@ impl Fs {
                 })
                 .await
             }
-            // ponytail: refused until a delete here goes to the system's bin; never for good.
-            Fs::Local => Err("not yet".into()),
+            Fs::Local => to_bin(path).await,
         }
     }
 
@@ -515,7 +552,10 @@ impl Fs {
                 }
                 Ok(Some(e))
             }
-            Fs::Local => Ok(local_entry(Path::new(path), follow)),
+            Fs::Local => {
+                let path = path.to_string();
+                tokio::task::spawn_blocking(move || local_entry(Path::new(&path), follow)).await.map_err(|e| e.to_string())
+            }
         }
     }
 
@@ -572,6 +612,9 @@ impl Fs {
                 Err(e) => Err(e.to_string()),
             },
             Fs::Smb(_) => self.rename_smb(from, to, RenameOptions::new()).await,
+            // (Tests have no second drive: the one they ask for is told to be across one.)
+            #[cfg(test)]
+            Fs::Local if tests::crosses_drives(from) => Ok(false),
             Fs::Local => match tokio::fs::rename(from, to).await {
                 Ok(()) => Ok(true),
                 Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => Ok(false),
@@ -1197,8 +1240,11 @@ async fn copy_file(from: &Arc<Fs>, to: &Arc<Fs>, n: &Node, dst: &str, m: &Meter<
     }
 }
 
-/// Deletes these, what's in a folder before the folder, and returns what wouldn't go.
+/// Deletes these, what's in a folder before the folder, and returns what wouldn't go. On this
+/// computer the bin takes the first one, the thing the person picked, whole: one call for it, not
+/// one for each file in it, so what goes in is one item to put back.
 async fn delete_nodes(fs: &Fs, nodes: &[Node], m: &Meter<'_>) -> Vec<String> {
+    let nodes = if fs.bins() { &nodes[..nodes.len().min(1)] } else { nodes };
     let mut failed = vec![];
     // Folders something stayed in: they can't go either, and needn't be reported too.
     let mut kept = HashSet::new();
@@ -1221,7 +1267,13 @@ async fn delete_nodes(fs: &Fs, nodes: &[Node], m: &Meter<'_>) -> Vec<String> {
 async fn delete_tree(fs: &Arc<Fs>, path: &str, m: &Meter<'_>) -> Result<(), String> {
     not_a_share(fs, path)?;
     let root = fs.stat(path, false).await?.ok_or("it isn't there any more")?;
-    let w = walk(fs, path, root, false, m).await?;
+    // The bin takes a folder whole, so there is no tree to walk first: that would only count what
+    // it holds, and fail on one too deep or too big to list, which the bin takes all the same.
+    let w = if fs.bins() {
+        Walked { nodes: vec![Node { parent: 0, depth: 0, path: path.into(), e: root, id: None }], failed: vec![] }
+    } else {
+        walk(fs, path, root, false, m).await?
+    };
     m.total.store(w.nodes.len() as u64, Relaxed);
     let mut failed = w.failed;
     failed.extend(delete_nodes(fs, &w.nodes, m).await);
@@ -1294,7 +1346,10 @@ async fn move_one(fs: &Arc<Fs>, from: &str, to: &str, over: bool, m: &Meter<'_>)
         }
         return Err(why);
     }
-    // Exactly what was copied: a file that came meanwhile stays, and its folder with it.
+    // Exactly what was copied, file by file, where a server has no bin: a file that came meanwhile
+    // stays, and its folder with it. On this computer the original goes to the bin whole, one item
+    // to put back (the same as any delete there, and as the spec says of a move out of the left
+    // column); a file that came meanwhile goes with it, and is in the bin.
     let left = delete_nodes(fs, &r.from.nodes, &quiet).await;
     if left.is_empty() { Ok(()) } else { Err(format!("copied, but not all of the original would go: {}", failures(&left))) }
 }
@@ -1441,6 +1496,7 @@ impl Browser {
             error: &st.error,
             transfers: Self::transfers(&st),
             listing: st.listing > 0,
+            bin: st.fs.as_ref().is_some_and(|fs| fs.bins()),
         };
         let _ = self.app.emit("files", snap);
     }
@@ -2305,6 +2361,167 @@ mod tests {
         dir
     }
 
+    /// Folders in which a test has the bin refuse (`to_bin`), and in which a rename says it would
+    /// cross to another drive (`rename_across`). By folder, so tests that run together never see
+    /// each other's.
+    static BROKEN_BINS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static OTHER_DRIVE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    fn within(folders: &Mutex<Vec<PathBuf>>, path: &str) -> bool {
+        folders.lock().unwrap().iter().any(|d| Path::new(path).starts_with(d))
+    }
+
+    /// Why the bin won't take `path` in this test, if it is under a folder that has it refuse.
+    pub(super) fn broken_bin(path: &str) -> Option<String> {
+        within(&BROKEN_BINS, path).then(|| "the bin is full".into())
+    }
+
+    /// Whether `from` is under a folder a test calls another drive.
+    pub(super) fn crosses_drives(from: &str) -> bool {
+        within(&OTHER_DRIVE, from)
+    }
+
+    /// What this test put in the bin from under a folder, found through the crate's listing where the
+    /// system gives one (Windows and the freedesktop ones), and taken out again when it goes out of
+    /// scope, even if the test failed. Only items that came from under that folder: never the rest.
+    // (Where the system gives no list the folder is never looked at.)
+    #[cfg_attr(not(any(windows, all(unix, not(target_os = "macos")))), allow(dead_code))]
+    struct Bin(PathBuf);
+
+    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+    impl Bin {
+        fn items(&self) -> Vec<trash::TrashItem> {
+            let key = |p: &Path| if cfg!(windows) { p.to_string_lossy().to_lowercase() } else { p.to_string_lossy().into_owned() };
+            let dir = key(&dunce::canonicalize(&self.0).unwrap());
+            let mut all = trash::os_limited::list().unwrap();
+            all.retain(|i| key(&i.original_path()).starts_with(&format!("{dir}{}", std::path::MAIN_SEPARATOR)));
+            all
+        }
+
+        /// Where each came from, below the folder, `/`-separated and sorted.
+        fn held(&self) -> Option<Vec<String>> {
+            let dir = dunce::canonicalize(&self.0).unwrap().to_string_lossy().len();
+            let mut all: Vec<String> =
+                self.items().iter().map(|i| i.original_path().to_string_lossy()[dir + 1..].replace('\\', "/")).collect();
+            if cfg!(windows) {
+                all.iter_mut().for_each(|n| *n = n.to_lowercase());
+            }
+            all.sort();
+            Some(all)
+        }
+
+        /// Puts the item that came from `name` back where it was.
+        fn restore(&self, name: &str) {
+            let item = self.items().into_iter().find(|i| i.name == name).unwrap();
+            trash::os_limited::restore_all([item]).unwrap();
+        }
+    }
+
+    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+    impl Drop for Bin {
+        fn drop(&mut self) {
+            let _ = trash::os_limited::purge_all(self.items());
+        }
+    }
+
+    /// (No list to look in: the tests then see only that the call worked, and that nothing was
+    /// deleted another way.)
+    #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
+    impl Bin {
+        fn held(&self) -> Option<Vec<String>> {
+            None
+        }
+        fn restore(&self, _: &str) {}
+    }
+
+    /// A delete on this computer goes to the bin, a folder as one item with all in it, and a
+    /// thing put back is as it was.
+    #[tokio::test]
+    async fn a_local_delete_can_be_put_back() {
+        let here = this_computer();
+        let dir = scratch("bin-test");
+        let bin = Bin(dir.clone());
+        std::fs::create_dir_all(dir.join("folder/sub")).unwrap();
+        std::fs::write(dir.join("folder/sub/inner"), "inner").unwrap();
+        std::fs::write(dir.join("folder/top"), "top").unwrap();
+        std::fs::write(dir.join("one.txt"), "one").unwrap();
+        for name in ["one.txt", "folder"] {
+            let (done, total) = Default::default();
+            delete_tree(&here, &dir.join(name).to_string_lossy(), &Meter::new(&done, &total, &|| {})).await.unwrap();
+            assert!(std::fs::symlink_metadata(dir.join(name)).is_err(), "{name} is still there");
+            assert_eq!((done.load(Relaxed), total.load(Relaxed)), (1, 1), "one call for what was picked, not for what is in it");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        if let Some(held) = bin.held() {
+            assert_eq!(held, ["folder", "one.txt"], "the folder is one item, not its files");
+            bin.restore("folder");
+            assert_eq!(std::fs::read(dir.join("folder/sub/inner")).unwrap(), b"inner");
+            assert_eq!(std::fs::read(dir.join("folder/top")).unwrap(), b"top");
+            // Put back, it is no longer in the bin.
+            assert_eq!(bin.held().unwrap(), ["one.txt"]);
+        }
+        drop(bin);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Where the bin won't take a thing, a delete says so and leaves it: never deleted for good.
+    #[tokio::test]
+    async fn a_place_without_a_bin_refuses() {
+        let here = this_computer();
+        let dir = scratch("no-bin-test");
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        std::fs::write(dir.join("folder/inner"), "inner").unwrap();
+        std::fs::write(dir.join("one.txt"), "one").unwrap();
+        BROKEN_BINS.lock().unwrap().push(dir.clone());
+        let (done, total) = Default::default();
+        let m = Meter::new(&done, &total, &|| {});
+        for name in ["one.txt", "folder"] {
+            let said = delete_tree(&here, &dir.join(name).to_string_lossy(), &m).await.unwrap_err();
+            assert!(said.contains("has no bin"), "{said}");
+        }
+        assert_eq!(std::fs::read(dir.join("one.txt")).unwrap(), b"one");
+        assert_eq!(std::fs::read(dir.join("folder/inner")).unwrap(), b"inner");
+        BROKEN_BINS.lock().unwrap().retain(|d| *d != dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A move to another drive copies first, and the original goes to the bin only once the copy is
+    /// whole: with a bin that refuses it stays, and both are there.
+    #[tokio::test]
+    async fn a_move_across_drives_ends_with_one_whole_copy() {
+        let here = this_computer();
+        let dir = scratch("across-test");
+        let bin = Bin(dir.clone());
+        let at = dir.to_string_lossy().into_owned();
+        let (done, total) = Default::default();
+        let m = Meter::new(&done, &total, &|| {});
+        std::fs::create_dir_all(dir.join("to")).unwrap();
+        for name in ["gone", "stays"] {
+            std::fs::create_dir_all(dir.join(name).join("sub")).unwrap();
+            std::fs::write(dir.join(name).join("a"), "a").unwrap();
+            std::fs::write(dir.join(name).join("sub/b"), "bb").unwrap();
+            OTHER_DRIVE.lock().unwrap().push(dir.join(name));
+        }
+        let to = dir.join("to").to_string_lossy().into_owned();
+        let go = async |name: &str| paste(&here, &here, &here.join(&at, name), &to, true, Clash::Keep, &m).await;
+        go("gone").await.unwrap();
+        assert!(!dir.join("gone").exists(), "the original is gone");
+        assert_eq!(std::fs::read(dir.join("to/gone/a")).unwrap(), b"a");
+        assert_eq!(std::fs::read(dir.join("to/gone/sub/b")).unwrap(), b"bb");
+        if let Some(held) = bin.held() {
+            assert_eq!(held, ["gone"], "the original went to the bin whole");
+        }
+        BROKEN_BINS.lock().unwrap().push(dir.join("stays"));
+        let said = go("stays").await.unwrap_err();
+        assert!(said.contains("copied, but") && said.contains("has no bin"), "{said}");
+        assert_eq!(std::fs::read(dir.join("stays/sub/b")).unwrap(), b"bb", "the original is where it was");
+        assert_eq!(std::fs::read(dir.join("to/stays/sub/b")).unwrap(), b"bb", "and the copy is whole");
+        BROKEN_BINS.lock().unwrap().retain(|d| *d != dir.join("stays"));
+        OTHER_DRIVE.lock().unwrap().retain(|d| !d.starts_with(&dir));
+        drop(bin);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// This computer is a backend like a server: its folders list as a server's do, and a tree
     /// copied to it and back, or within it, is the same tree.
     #[tokio::test]
@@ -2353,6 +2570,7 @@ mod tests {
         let (done, total) = Default::default();
         let quiet = Meter::new(&done, &total, &|| {});
         let dir = scratch("links-test");
+        let bin = Bin(dir.clone());
         std::fs::create_dir_all(dir.join("outside")).unwrap();
         std::fs::write(dir.join("outside/secret"), "s").unwrap();
         std::fs::create_dir_all(dir.join("inside")).unwrap();
@@ -2377,6 +2595,17 @@ mod tests {
         copy_tree(&here, &here, &inside, &again.to_string_lossy(), false, &quiet).await.unwrap();
         assert!(again.join("mine").exists() && std::fs::symlink_metadata(again.join("out")).is_err());
         assert_eq!(std::fs::read(dir.join("outside/secret")).unwrap(), b"s");
+        // Deleted, the link goes to the bin as the link, and what it leads to stays.
+        let out = dir.join("inside").join("out");
+        delete_tree(&here, &out.to_string_lossy(), &quiet).await.unwrap();
+        assert!(std::fs::symlink_metadata(&out).is_err(), "the link is gone");
+        assert_eq!(std::fs::read(dir.join("outside/secret")).unwrap(), b"s");
+        if let Some(held) = bin.held() {
+            assert_eq!(held, ["inside/out"]);
+        }
+        // Taken out of the bin again, it is the link that goes, not what it led to.
+        drop(bin);
+        assert_eq!(std::fs::read(dir.join("outside/secret")).unwrap(), b"s", "emptying the bin spares it too");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
