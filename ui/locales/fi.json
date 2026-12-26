@@ -1766,5 +1766,15 @@
   "Notes from one agent to the next: handoff_save, handoffs.": "Muistiinpanoja agentilta seuraavalle: handoff_save, handoffs.",
   "Using the cloud copy keeps a restore point of this device's first.": "Pilvikopion käyttäminen tallentaa ensin palautuspisteen tästä laitteesta.",
   "What you changed isn't saved.": "Muutoksiasi ei ole tallennettu.",
-  "Before the cloud copy": "Ennen pilvikopiota"
+  "Before the cloud copy": "Ennen pilvikopiota",
+  "Editor options": "Editorin asetukset",
+  "Word wrap": "Rivitys",
+  "A file over 1 MB can't wrap.": "Yli 1 Mt:n tiedostoa ei rivitetä.",
+  "Over 1 MB": "Yli 1 Mt",
+  "How wide a tab is drawn. The file isn't changed.": "Kuinka leveänä sarkain piirretään. Tiedosto ei muutu.",
+  "Tab size {n}": "Sarkaimen leveys {n}",
+  "Indent guides": "Sisennysviivat",
+  "Show whitespace": "Näytä välilyönnit",
+  "A dot for each space and an arrow for each tab. Copying leaves them out.": "Piste jokaisesta välilyönnistä ja nuoli jokaisesta sarkaimesta. Kopioinnissa niitä ei oteta mukaan.",
+  "Scroll past end": "Vieritä lopun yli"
 }

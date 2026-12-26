@@ -1766,5 +1766,15 @@
   "Notes from one agent to the next: handoff_save, handoffs.": "Notas de un agente al siguiente: handoff_save, handoffs.",
   "Using the cloud copy keeps a restore point of this device's first.": "Al usar la copia de la nube se guarda antes un punto de restauración de este dispositivo.",
   "What you changed isn't saved.": "Lo que has cambiado no está guardado.",
-  "Before the cloud copy": "Antes de la copia de la nube"
+  "Before the cloud copy": "Antes de la copia de la nube",
+  "Editor options": "Opciones del editor",
+  "Word wrap": "Ajuste de línea",
+  "A file over 1 MB can't wrap.": "Un archivo de más de 1 MB no se ajusta.",
+  "Over 1 MB": "Más de 1 MB",
+  "How wide a tab is drawn. The file isn't changed.": "Qué ancho se dibuja un tabulador. El archivo no cambia.",
+  "Tab size {n}": "Tabulador de {n}",
+  "Indent guides": "Guías de sangría",
+  "Show whitespace": "Mostrar espacios",
+  "A dot for each space and an arrow for each tab. Copying leaves them out.": "Un punto por cada espacio y una flecha por cada tabulador. Al copiar no se incluyen.",
+  "Scroll past end": "Desplazar más allá del final"
 }

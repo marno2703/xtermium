@@ -7,9 +7,11 @@
   import { listen } from "@tauri-apps/api/event";
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { bytes, COOP_MSG_TEXT, type Session } from "./api";
-  import { LANGS, langOf, paint, type Lang, type Span } from "./highlight";
+  import { canWrap, guideColumns, lineAt, marked, TAB_SIZES, tabSize } from "./editorview";
+  import { LANGS, langOf, paint, type Lang } from "./highlight";
   import { _ } from "./i18n.svelte";
   import Icon from "./Icon.svelte";
+  import { menu as menuAt } from "./menu";
   import { dialogTakesKeys } from "./Modal.svelte";
   import { app, failed, fileTabs, toast } from "./state.svelte";
 
@@ -233,9 +235,9 @@
     at = ((to % hits.length) + hits.length) % hits.length;
     field.setSelectionRange(hits[at], hits[at] + query.length);
     // (Counted in place: a slice and a split would copy megabytes for one number.)
-    let line = 0;
-    for (let i = text.indexOf("\n"); i >= 0 && i < hits[at]; i = text.indexOf("\n", i + 1)) line++;
-    field.scrollTop = Math.max(0, line * lineHeight - field.clientHeight / 2);
+    let [line, from] = [0, 0];
+    for (let i = text.indexOf("\n"); i >= 0 && i < hits[at]; i = text.indexOf("\n", i + 1)) [line, from] = [line + 1, i + 1];
+    field.scrollTop = Math.max(0, rowOf(line, hits[at] - from) - field.clientHeight / 2);
   }
   /** Typing starts again at the first match from the caret on. */
   function search() {
@@ -254,18 +256,44 @@
     e.preventDefault();
   }
 
-  // ---- line numbers and syntax colours ----
-  // The text stays in a plain text field (`wrap="off"`, so line n is n line-heights down). The
-  // numbers stand beside it, and for a known language the same lines are drawn in colour under
-  // it while the field's own letters are see-through. Only the lines on screen are made.
+  // ---- line numbers, syntax colours, indent guides and marks ----
+  // The text stays in a plain text field. The numbers stand beside it, and the same lines are drawn
+  // under it (in colour for a known language, and with the guides and marks the options ask for)
+  // while the field's own letters are see-through where the layer draws them. Only the lines on
+  // screen are made.
+  // With wrapping on, a line is as many rows tall as the browser lays it out, so nothing here
+  // guesses where it breaks: the `ruler` lays each line out in the field's font, width and tab
+  // size, and says how many rows it takes; where a line starts is the rows before it.
+  const opt = $derived(app.settings);
+  const tab = $derived(tabSize(opt?.editor_tab));
+  const guidesOn = $derived(opt?.editor_guides ?? true);
+  const marksOn = $derived(opt?.editor_marks ?? false);
+  const pastEnd = $derived(opt?.editor_past_end ?? false);
+  /** Too long to be laid out wrapped as fast as it is typed in. */
+  const tooBig = $derived(!canWrap(text.length));
+  const wrapped = $derived(!!opt?.editor_wrap && !tooBig);
   /** Picked in the bar; null: the one the file's name or first line says. */
   let chosen = $state<Lang | null>(null);
   const lang = $derived(chosen ?? (strings ? "" : langOf(path || session.name, text.slice(0, 200))));
   const lines = $derived(text.split("\n"));
   /** How far the field is scrolled, how tall it is and how tall a line in it is. */
   let [top, left, tall, lineHeight] = $state([0, 0, 0, 18]);
+  /** The field's width and height inside its scrollbars: what it wraps at and scrolls in. */
+  let [wide, high] = $state([0, 0]);
+  /** Counts the changes to where the lines are (the ruler took new text) and to how wide they are (a font came). */
+  let [epoch, fonts] = $state([0, 0]);
+  /** The field's width inside its scrollbar, as the layout has it: the sizes the page reports are
+   *  whole pixels, and at a zoom of 80% the field is 1222.93 wide, where a line that just fits
+   *  would break one way at 1223 and another at 1222.93. */
+  const widthOf = (f: HTMLElement) => f.getBoundingClientRect().width - (f.offsetWidth - f.clientWidth);
+  function measure() {
+    if (field) [wide, high] = [widthOf(field), field.clientHeight];
+  }
   function scrolled() {
-    if (field) [top, left] = [field.scrollTop, field.scrollLeft];
+    if (!field) return;
+    [top, left] = [field.scrollTop, field.scrollLeft];
+    // A scrollbar that came or went changes the width the text wraps at.
+    if (widthOf(field) !== wide || field.clientHeight !== high) measure();
   }
   // A whole number of pixels, which the field and the lines drawn under it then share (`--line`):
   // two layers that each rounded 18.2 px their own way would drift apart down a long file.
@@ -273,34 +301,155 @@
     const around = field?.closest(".editor");
     if (around) lineHeight = Math.round(parseFloat(getComputedStyle(around).lineHeight)) || 18;
   });
+  // The field's size changes with the pane, and a font that comes late changes every width.
+  $effect(() => {
+    if (!field) return;
+    const watch = new ResizeObserver(measure);
+    watch.observe(field);
+    measure();
+    const later = () => fonts++;
+    document.fonts.addEventListener("loadingdone", later);
+    return () => (watch.disconnect(), document.fonts.removeEventListener("loadingdone", later));
+  });
+
+  let ruler: HTMLDivElement | undefined = $state();
+  /** What the ruler measured: each line's text, the rows it takes at the width, and `before[i]`,
+   *  the rows all lines before line i take (one longer than the lines). */
+  let shown: string[] = [];
+  let rowsOf: number[] = [];
+  let before = new Int32Array(1);
+  let [measuredWide, measuredTab, measuredFonts] = [-1, -1, -1];
+  /** The most lines that are measured on their own: more are measured with all the others. */
+  const FEW = 2000;
+  /** How many rows each of `part`'s lines takes at the ruler's width: laid out there, a block for
+   *  each, by the browser. The ruler is empty between times, so a change to the text doesn't have
+   *  the page lay all of it out again. */
+  function measureRows(part: string[]): number[] {
+    const blocks = part.map((line) => Object.assign(document.createElement("div"), { textContent: line }));
+    const all = document.createDocumentFragment();
+    for (const b of blocks) all.appendChild(b);
+    ruler!.replaceChildren(all);
+    const rows = blocks.map((b) => Math.max(1, Math.round(b.offsetHeight / lineHeight)));
+    ruler!.replaceChildren();
+    return rows;
+  }
+  // Keeps the rows as the text has them. Typing measures the lines that changed; a new width, tab
+  // size or font measures them all.
+  $effect(() => {
+    if (!ruler) return;
+    const [now, w, t, f] = [lines, wide, tab, fonts, wrapped];
+    untrack(() => {
+      if (!wrapped) {
+        if (shown.length) [shown, rowsOf, before] = [[], [], new Int32Array(1)];
+        return;
+      }
+      // Set here, not in the markup: that may land after this runs, and the lines would be
+      // measured at the old width.
+      Object.assign(ruler!.style, { width: `${w}px`, tabSize: String(t) });
+      const same = w === measuredWide && t === measuredTab && f === measuredFonts && shown.length > 0;
+      let [p, s] = [0, 0];
+      if (same) {
+        const most = Math.min(shown.length, now.length);
+        while (p < most && shown[p] === now[p]) p++;
+        while (s < most - p && shown[shown.length - 1 - s] === now[now.length - 1 - s]) s++;
+        if (p === shown.length && p === now.length) return;
+      }
+      const [gone, came] = [shown.length - p - s, now.length - p - s];
+      if (!same || gone > FEW || came > FEW) rowsOf = measureRows(now);
+      else rowsOf = [...rowsOf.slice(0, p), ...measureRows(now.slice(p, p + came)), ...rowsOf.slice(rowsOf.length - s)];
+      [shown, measuredWide, measuredTab, measuredFonts] = [now, w, t, f];
+      before = new Int32Array(rowsOf.length + 1);
+      for (let i = 0; i < rowsOf.length; i++) before[i + 1] = before[i] + rowsOf[i];
+      epoch++;
+    });
+  });
+  /** Where line `i` starts, in pixels down the text. */
+  const startOf = (i: number) => (wrapped && before.length > 1 ? before[Math.min(i, before.length - 1)] * lineHeight : i * lineHeight);
+  const heightOf = (i: number) => (wrapped ? (rowsOf[i] ?? 1) * lineHeight : lineHeight);
+  /** Where the row holding column `col` of line `line` starts: the browser says, by where a range
+   *  over that character sits when the line is laid out in the ruler. */
+  function rowOf(line: number, col: number) {
+    if (!wrapped || !ruler || !lines[line]) return startOf(line);
+    const block = Object.assign(document.createElement("div"), { textContent: lines[line] });
+    ruler.replaceChildren(block);
+    const r = document.createRange();
+    r.setStart(block.firstChild!, Math.min(col, lines[line].length));
+    r.setEnd(block.firstChild!, Math.min(col + 1, lines[line].length));
+    const box = r.getClientRects()[0];
+    const row = box ? Math.floor((box.top - block.getBoundingClientRect().top) / lineHeight) : 0;
+    ruler.replaceChildren();
+    return startOf(line) + row * lineHeight;
+  }
+  // The line at the top is kept through a change of wrapping, which changes how tall everything is.
+  let [topLine, wasWrapped] = [0, false];
+  $effect.pre(() => {
+    const now = wrapped;
+    untrack(() => {
+      if (now === wasWrapped) return;
+      wasWrapped = now;
+      const keep = topLine;
+      tick().then(() => {
+        if (!field) return;
+        field.scrollTop = startOf(keep);
+        if (now) field.scrollLeft = 0;
+        scrolled();
+      });
+    });
+  });
   // The state each line starts in (highlight.ts `paint`), as far down as was needed so far. A
   // change keeps what's above the first line that differs, so typing at the end of a long file
   // doesn't read it all again.
   let states: string[] = [""];
   let seen: string[] = [];
   let seenLang: Lang = "";
+  /** What a line without a language is drawn with: no more than a minified file's first
+   *  thousands of characters are made into marks. */
+  const PLAIN = 2000;
+  type Row = { n: number; h: number; guides: number[]; spans: [cls: string, text: string, kind?: string][] };
   const view = $derived.by(() => {
-    const first = Math.max(0, Math.floor(top / lineHeight) - 8);
-    const last = Math.min(lines.length, Math.ceil((top + tall) / lineHeight) + 8);
-    const rows: { n: number; spans: Span[] }[] = [];
-    if (!lang) return { first, last, rows };
-    if (lang !== seenLang) states = [""];
-    else if (lines !== seen) {
-      let same = 0;
-      while (same < seen.length && same < lines.length && seen[same] === lines[same]) same++;
-      states.length = Math.min(states.length, same + 1);
+    void epoch;
+    const n = lines.length;
+    const at = wrapped ? lineAt(startOf, n, top) : Math.floor(top / lineHeight);
+    topLine = at;
+    const first = Math.max(0, at - 8);
+    const last = Math.min(n, (wrapped ? lineAt(startOf, n, top + tall) + 1 : Math.ceil((top + tall) / lineHeight)) + 8);
+    const rows: Row[] = [];
+    const drawing = !!lang || guidesOn || marksOn;
+    const y = startOf(first);
+    const numbers = Array.from({ length: Math.max(0, last - first) }, (_x, i) => ({ n: first + i + 1, h: heightOf(first + i) }));
+    if (!drawing) return { first, last, rows, y, numbers, drawing };
+    if (lang) {
+      if (lang !== seenLang) states = [""];
+      else if (lines !== seen) {
+        let same = 0;
+        while (same < seen.length && same < lines.length && seen[same] === lines[same]) same++;
+        states.length = Math.min(states.length, same + 1);
+      }
+      [seen, seenLang] = [lines, lang];
+      for (let i = states.length - 1; i < first; i++) states[i + 1] = paint(lang, lines[i], states[i])[1];
     }
-    [seen, seenLang] = [lines, lang];
-    for (let i = states.length - 1; i < first; i++) states[i + 1] = paint(lang, lines[i], states[i])[1];
     for (let i = first; i < last; i++) {
-      const [spans, next] = paint(lang, lines[i], states[i]);
-      states[i + 1] = next;
-      rows.push({ n: i, spans });
+      let spans: [string, string][];
+      if (lang) {
+        const [made, next] = paint(lang, lines[i], states[i]);
+        states[i + 1] = next;
+        spans = made;
+      } else spans = marksOn ? [["", lines[i].slice(0, PLAIN)]] : []; // (guides alone need no text)
+      rows.push({ n: i, h: numbers[i - first].h, guides: guidesOn ? guideColumns(lines[i], tab) : [], spans: marksOn ? marked(spans) : spans });
     }
-    return { first, last, rows };
+    return { first, last, rows, y, numbers, drawing };
   });
-  /** The numbers beside the lines on screen. */
-  const numbers = $derived(Array.from({ length: Math.max(0, view.last - view.first) }, (_, i) => view.first + i + 1));
+
+  // ---- the "…" menu: the editor's options, which are the app's (Settings), so every editor follows ----
+  let opts = $state<{ x: number; y: number } | null>(null);
+  type Flag = "editor_wrap" | "editor_guides" | "editor_marks" | "editor_past_end";
+  const flip = (k: Flag) => app.settings && (app.settings[k] = !app.settings[k]);
+  /** A menu's room: its right edge under the button's, which is at the bar's end. */
+  function openOptions(e: MouseEvent) {
+    e.stopPropagation();
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    opts = opts ? null : { x: document.documentElement.dir === "rtl" ? r.right : Math.max(4, r.right - 190), y: r.bottom + 3 };
+  }
 
   /** Escape was the last key in the text: the next Tab moves on to the next control, as anywhere
    *  else, where it otherwise types a tab (there'd be no way out of the text by keyboard). */
@@ -431,6 +580,12 @@
   });
 </script>
 
+<svelte:window onclick={() => (opts = null)} />
+
+{#snippet more()}
+  <button class="flat icon-only" title={_("Editor options")} aria-label={_("Editor options")} aria-haspopup="menu" aria-expanded={!!opts} onclick={openOptions}><Icon name="dots-vertical-rounded" /></button>
+{/snippet}
+
 <div class="file">
   {#if remote}
     <div class="bar">
@@ -448,6 +603,7 @@
       {:else if !watching}
         <button class="flat" onclick={() => ask(true)}>{_("Ask for control")}</button>
       {/if}
+      {#if stamp}{@render more()}{/if}
     </div>
   {:else}
   <div class="bar">
@@ -469,6 +625,7 @@
       </div>
       <span class="weak" title={_("The file's encoding, kept as it is")}>{ENCODINGS[encoding]}</span>
     {/if}
+    {#if stamp}{@render more()}{/if}
   </div>
   {/if}
   <!-- The owner's side: who may change the shared text, and who asks to. -->
@@ -512,15 +669,17 @@
   {/if}
   {#if stamp}
     <!-- Left to right whatever the interface's language: the numbers and the colours are laid out so. -->
-    <div class="editor" dir="ltr" style:--line="{lineHeight}px">
+    <div class="editor" dir="ltr" style:--line="{lineHeight}px" style:--tab={tab}>
       <div class="numbers" aria-hidden="true" style:width="calc({String(lines.length).length}ch + 21px)">
-        <div style:transform="translateY({view.first * lineHeight - top}px)">{#each numbers as n (n)}<div>{n}</div>{/each}</div>
+        <div style:transform="translateY({view.y - top}px)">{#each view.numbers as r (r.n)}<div style:height={wrapped ? `${r.h}px` : null}>{r.n}</div>{/each}</div>
       </div>
       <div class="code" bind:clientHeight={tall}>
-        {#if lang}
-          <div class="paint" aria-hidden="true">
-            <div style:transform="translate({-left}px, {view.first * lineHeight - top}px)">
-              {#each view.rows as r (r.n)}<div>{#each r.spans as [cls, run], i (i)}<span class={cls}>{run}</span>{/each}</div>{/each}
+        <!-- Lines laid out as the field lays them out, to count their rows: never seen. -->
+        <div class="ruler" aria-hidden="true" bind:this={ruler}></div>
+        {#if view.drawing}
+          <div class="paint" class:wrap={wrapped} class:ghost={!lang} aria-hidden="true" style:width={wrapped ? `${wide}px` : null}>
+            <div style:transform="translate({-left}px, {view.y - top}px)">
+              {#each view.rows as r (r.n)}<div style:height={wrapped ? `${r.h}px` : null}>{#each r.guides as g (g)}<i class="guide" style:left="{g}ch"></i>{/each}{#each r.spans as [cls, run, kind], i (i)}<span class="{cls} {kind ? `ws ws-${kind}` : ''}">{run}</span>{/each}</div>{/each}
             </div>
           </div>
         {/if}
@@ -528,6 +687,8 @@
           bind:this={field}
           bind:value={text}
           class:painted={!!lang}
+          class:wrapped
+          style:padding-bottom={pastEnd ? `${Math.max(8, high - lineHeight - 8)}px` : null}
           tabindex="0"
           aria-label={_("The file's text")}
           readonly={(!!remote && !mine) || strings}
@@ -536,7 +697,7 @@
           spellcheck="false"
           autocomplete="off"
           autocapitalize="off"
-          wrap="off"
+          wrap={wrapped ? "soft" : "off"}
           onkeydown={key}
           {onfocus}
         ></textarea>
@@ -560,6 +721,22 @@
     </div>
   {/if}
 </div>
+
+{#if opts}
+  <div class="menu" {@attach menuAt(() => (opts = null), opts.x, opts.y)}>
+    <button role="menuitemcheckbox" aria-checked={wrapped} disabled={tooBig} title={tooBig ? _("A file over 1 MB can't wrap.") : ""} onclick={() => flip("editor_wrap")}>
+      {#if wrapped}<Icon name="check" />{/if}{_("Word wrap")}{#if tooBig}<span class="weak">{_("Over 1 MB")}</span>{/if}
+    </button>
+    {#each TAB_SIZES as n, i (n)}
+      <button class:sep={i === 0} role="menuitemradio" aria-checked={tab === n} title={_("How wide a tab is drawn. The file isn't changed.")} onclick={() => app.settings && (app.settings.editor_tab = n)}>
+        {#if tab === n}<Icon name="check" />{/if}{_("Tab size {n}", { n })}
+      </button>
+    {/each}
+    <button class="sep" role="menuitemcheckbox" aria-checked={guidesOn} onclick={() => flip("editor_guides")}>{#if guidesOn}<Icon name="check" />{/if}{_("Indent guides")}</button>
+    <button role="menuitemcheckbox" aria-checked={marksOn} title={_("A dot for each space and an arrow for each tab. Copying leaves them out.")} onclick={() => flip("editor_marks")}>{#if marksOn}<Icon name="check" />{/if}{_("Show whitespace")}</button>
+    <button role="menuitemcheckbox" aria-checked={pastEnd} onclick={() => flip("editor_past_end")}>{#if pastEnd}<Icon name="check" />{/if}{_("Scroll past end")}</button>
+  </div>
+{/if}
 
 <style>
   .file {
@@ -614,6 +791,9 @@
     --syn-name: var(--k-ssh);
     --syn-type: var(--k-shell);
     --syn-function: var(--k-browser);
+    /* indent guides and whitespace marks: fainter than the numbers, still seen on both themes */
+    --guide: color-mix(in srgb, var(--weak) 35%, transparent);
+    --mark: color-mix(in srgb, var(--weak) 65%, transparent);
   }
   .numbers {
     flex: none;
@@ -633,6 +813,14 @@
     line-height: var(--line);
     white-space: pre;
   }
+  /* wrapped: a line is as tall as its rows (set on it), and breaks where the field breaks */
+  .paint.wrap div div {
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+  }
+  .paint div div {
+    position: relative;
+  }
   .code {
     position: relative;
     flex: 1;
@@ -643,9 +831,54 @@
     position: absolute;
     inset: 0;
     overflow: hidden;
+    box-sizing: border-box;
     padding: 8px 13px;
-    tab-size: 4;
+    tab-size: var(--tab);
     pointer-events: none;
+  }
+  /* no language: the field's own letters show, and this layer draws only guides and marks */
+  .paint.ghost span {
+    color: transparent;
+  }
+  .guide {
+    position: absolute;
+    top: 0;
+    width: 1px;
+    height: var(--line);
+    background: var(--guide);
+  }
+  /* A mark is the background of the space or tab it marks, which stays in the text: nothing is added
+     to a line, and a space that hangs past the end of a wrapped row hangs with its mark. */
+  .paint .ws-sp {
+    background: radial-gradient(circle at center, var(--mark) 0 1.2px, transparent 1.6px);
+  }
+  .paint .ws-tab {
+    background:
+      linear-gradient(var(--mark), var(--mark)) left 1px center / calc(100% - 3px) 1px no-repeat,
+      linear-gradient(to top right, transparent calc(50% - 0.6px), var(--mark) calc(50% - 0.6px) calc(50% + 0.6px), transparent calc(50% + 0.6px)) right 1px top calc(50% - 3px) / 4px 3px no-repeat,
+      linear-gradient(to bottom right, transparent calc(50% - 0.6px), var(--mark) calc(50% - 0.6px) calc(50% + 0.6px), transparent calc(50% + 0.6px)) right 1px bottom calc(50% - 3px) / 4px 3px no-repeat;
+  }
+  /* lines laid out as the field lays them out, to count their rows; never seen, and empty between measurements */
+  .ruler {
+    position: absolute;
+    top: 0;
+    left: 0;
+    height: 0;
+    overflow: hidden;
+    visibility: hidden;
+    pointer-events: none;
+    box-sizing: border-box;
+    padding: 0 13px;
+    font: inherit;
+    line-height: var(--line);
+    tab-size: var(--tab);
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    text-align: left;
+    unicode-bidi: normal;
+  }
+  .ruler :global(div) {
+    min-height: var(--line);
   }
   .paint .c {
     color: var(--syn-comment);
@@ -697,12 +930,23 @@
     color: var(--fg);
     font: inherit;
     line-height: var(--line);
-    tab-size: 4;
+    tab-size: var(--tab);
+    white-space: pre;
+    overflow-wrap: normal;
     resize: none;
     outline: none;
     /* its own text runs left to right too (app.css sets fields the other way round in Arabic) */
     text-align: left;
     unicode-bidi: normal;
+  }
+  textarea.wrapped {
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+  }
+  .menu .weak {
+    margin-inline-start: auto;
+    padding-inline-start: 13px;
+    font-size: var(--t-s);
   }
   /* The letters are the coloured ones under it; the caret and the selection stay its own. */
   textarea.painted {

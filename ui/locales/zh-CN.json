@@ -1766,5 +1766,15 @@
   "Notes from one agent to the next: handoff_save, handoffs.": "一个智能体留给下一个的笔记：handoff_save、handoffs。",
   "Using the cloud copy keeps a restore point of this device's first.": "使用云端副本前，会先为本设备保留一个还原点。",
   "What you changed isn't saved.": "你的更改尚未保存。",
-  "Before the cloud copy": "使用云端副本前"
+  "Before the cloud copy": "使用云端副本前",
+  "Editor options": "编辑器选项",
+  "Word wrap": "自动换行",
+  "A file over 1 MB can't wrap.": "超过 1 MB 的文件不会换行。",
+  "Over 1 MB": "超过 1 MB",
+  "How wide a tab is drawn. The file isn't changed.": "制表符画多宽。文件本身不会改变。",
+  "Tab size {n}": "制表符宽度 {n}",
+  "Indent guides": "缩进参考线",
+  "Show whitespace": "显示空白字符",
+  "A dot for each space and an arrow for each tab. Copying leaves them out.": "空格用点表示，制表符用箭头表示。复制时不会带上它们。",
+  "Scroll past end": "可滚动到末尾之后"
 }

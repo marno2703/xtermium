@@ -1766,5 +1766,15 @@
   "Notes from one agent to the next: handoff_save, handoffs.": "Notater fra én agent til den neste: handoff_save, handoffs.",
   "Using the cloud copy keeps a restore point of this device's first.": "Når du bruker skykopien, lagres først et gjenopprettingspunkt for denne enheten.",
   "What you changed isn't saved.": "Endringene dine er ikke lagret.",
-  "Before the cloud copy": "Før skykopien"
+  "Before the cloud copy": "Før skykopien",
+  "Editor options": "Redigeringsvalg",
+  "Word wrap": "Linjeskift",
+  "A file over 1 MB can't wrap.": "En fil over 1 MB brytes ikke.",
+  "Over 1 MB": "Over 1 MB",
+  "How wide a tab is drawn. The file isn't changed.": "Hvor bred en tabulator tegnes. Filen endres ikke.",
+  "Tab size {n}": "Tabulatorstørrelse {n}",
+  "Indent guides": "Innrykkslinjer",
+  "Show whitespace": "Vis mellomrom",
+  "A dot for each space and an arrow for each tab. Copying leaves them out.": "En prikk for hvert mellomrom og en pil for hver tabulator. De tas ikke med ved kopiering.",
+  "Scroll past end": "Rull forbi slutten"
 }

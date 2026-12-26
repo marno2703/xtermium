@@ -1766,5 +1766,15 @@
   "Notes from one agent to the next: handoff_save, handoffs.": "エージェントから次のエージェントへのメモ: handoff_save、handoffs。",
   "Using the cloud copy keeps a restore point of this device's first.": "クラウドのコピーを使うと、先にこのデバイスの復元ポイントが作成されます。",
   "What you changed isn't saved.": "変更はまだ保存されていません。",
-  "Before the cloud copy": "クラウドのコピーの前"
+  "Before the cloud copy": "クラウドのコピーの前",
+  "Editor options": "エディタのオプション",
+  "Word wrap": "折り返し",
+  "A file over 1 MB can't wrap.": "1 MB を超えるファイルは折り返しません。",
+  "Over 1 MB": "1 MB 超",
+  "How wide a tab is drawn. The file isn't changed.": "タブを描く幅。ファイルは変わりません。",
+  "Tab size {n}": "タブ幅 {n}",
+  "Indent guides": "インデントガイド",
+  "Show whitespace": "空白を表示",
+  "A dot for each space and an arrow for each tab. Copying leaves them out.": "スペースは点、タブは矢印で示します。コピーには含まれません。",
+  "Scroll past end": "末尾を越えてスクロール"
 }

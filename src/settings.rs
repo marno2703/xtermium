@@ -104,6 +104,16 @@ pub struct Settings {
     pub right_click_paste: bool,
     /// Trim whitespace off the start and end of what's pasted into a terminal.
     pub strip_paste: bool,
+    /// The file editor's own: a long line goes on in the next row.
+    pub editor_wrap: bool,
+    /// How wide a tab is drawn there: 2, 4 or 8 (`clean.rs` makes anything else 4).
+    pub editor_tab: u8,
+    /// Thin lines at each tab stop inside a line's indentation.
+    pub editor_guides: bool,
+    /// Faint marks over spaces and tabs.
+    pub editor_marks: bool,
+    /// The last line can be scrolled up to the top.
+    pub editor_past_end: bool,
     /// Save each terminal tab's output to a text file in the logs folder. Off: big outputs cost.
     pub log_to_file: bool,
     /// Seal logs with the data key. Off: a log is a text file any program reads.
@@ -516,6 +526,11 @@ impl Default for Settings {
             copy_on_select: true,
             right_click_paste: true,
             strip_paste: true,
+            editor_wrap: false,
+            editor_tab: 4,
+            editor_guides: true,
+            editor_marks: false,
+            editor_past_end: false,
             log_to_file: false,
             log_encrypt: false,
             log_path: String::new(),
@@ -818,6 +833,19 @@ mod tests {
     use super::*;
 
     /// Highlight colours read on a white terminal and stay as chosen on a dark one.
+    /// Settings stored before the editor's options existed load with their defaults, and a tab
+    /// size the editor doesn't offer becomes 4.
+    #[test]
+    fn editor_options_default_and_clean() {
+        let old: Settings = toml::from_str("theme = \"Dark\"\n").unwrap();
+        assert_eq!((old.editor_wrap, old.editor_tab, old.editor_guides, old.editor_marks, old.editor_past_end), (false, 4, true, false, false));
+        for (given, kept) in [(2, 2), (4, 4), (8, 8), (0, 4), (3, 4), (16, 4), (255, 4)] {
+            let mut s = Settings { editor_tab: given, ..Settings::default() };
+            s.sanitize();
+            assert_eq!(s.editor_tab, kept, "tab size {given}");
+        }
+    }
+
     #[test]
     fn highlight_colours_read_on_any_terminal() {
         for h in Highlight::defaults() {

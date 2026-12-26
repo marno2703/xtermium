@@ -1766,5 +1766,15 @@
   "Notes from one agent to the next: handoff_save, handoffs.": "Anteckningar från en agent till nästa: handoff_save, handoffs.",
   "Using the cloud copy keeps a restore point of this device's first.": "När du använder molnkopian sparas först en återställningspunkt för den här enheten.",
   "What you changed isn't saved.": "Dina ändringar är inte sparade.",
-  "Before the cloud copy": "Före molnkopian"
+  "Before the cloud copy": "Före molnkopian",
+  "Editor options": "Redigerarens alternativ",
+  "Word wrap": "Radbrytning",
+  "A file over 1 MB can't wrap.": "En fil över 1 MB radbryts inte.",
+  "Over 1 MB": "Över 1 MB",
+  "How wide a tab is drawn. The file isn't changed.": "Hur bred en tabb ritas. Filen ändras inte.",
+  "Tab size {n}": "Tabbstorlek {n}",
+  "Indent guides": "Indragslinjer",
+  "Show whitespace": "Visa blanksteg",
+  "A dot for each space and an arrow for each tab. Copying leaves them out.": "En punkt för varje blanksteg och en pil för varje tabb. De kopieras inte.",
+  "Scroll past end": "Rulla förbi slutet"
 }

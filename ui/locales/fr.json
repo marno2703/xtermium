@@ -1766,5 +1766,15 @@
   "Notes from one agent to the next: handoff_save, handoffs.": "Notes d'un agent au suivant : handoff_save, handoffs.",
   "Using the cloud copy keeps a restore point of this device's first.": "Utiliser la copie du cloud garde d'abord un point de restauration de cet appareil.",
   "What you changed isn't saved.": "Vos modifications ne sont pas enregistrées.",
-  "Before the cloud copy": "Avant la copie du cloud"
+  "Before the cloud copy": "Avant la copie du cloud",
+  "Editor options": "Options de l'éditeur",
+  "Word wrap": "Retour à la ligne",
+  "A file over 1 MB can't wrap.": "Un fichier de plus de 1 Mo ne passe pas à la ligne.",
+  "Over 1 MB": "Plus de 1 Mo",
+  "How wide a tab is drawn. The file isn't changed.": "La largeur dessinée d'une tabulation. Le fichier ne change pas.",
+  "Tab size {n}": "Tabulation de {n}",
+  "Indent guides": "Repères d'indentation",
+  "Show whitespace": "Afficher les espaces",
+  "A dot for each space and an arrow for each tab. Copying leaves them out.": "Un point pour chaque espace, une flèche pour chaque tabulation. La copie les laisse de côté.",
+  "Scroll past end": "Défiler au-delà de la fin"
 }
