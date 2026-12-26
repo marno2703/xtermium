@@ -97,7 +97,7 @@ fn summary(tool: &str, args: &Value) -> (String, Option<usize>) {
         "open" if args.get("session").is_some() => text("session").into(),
         "open" if args.get("shell").is_some() => text("shell").into(),
         "open" if args.get("url").is_some() => bare(text("url")),
-        "open" => crate::automation::without_password(text("address")),
+        "open" => crate::automation::address_for_log(text("address")),
         "files" => text("path").into(),
         "file_read" => text("remote").into(),
         "file_write" => return (text("remote").into(), long("text")),
@@ -261,7 +261,7 @@ mod tests {
             assert_eq!(chars, Some(secret.len()), "{tool}");
         }
         assert_eq!(summary("web_fill", &json!({ "ref": 12, "value": "x" })).0, "#12");
-        for address in ["ftp://me:hunter2@files.lan", "sftp://me:hunter2@web1/x", "s3://key:hunter2@backups"] {
+        for address in ["ftp://me:hunter2@files.lan", "sftp://me:hunter2@web1/x", "s3://key:hunter2@backups", "ftp://me:hu/nter2@files.lan", "ftp://me:hu@nter2@files.lan", "ssh://me:hunter2@web1", "ftp://me:hunter2@[::1]"] {
             assert!(!summary("open", &json!({ "address": address })).0.contains("hunter2"), "{address}");
         }
         assert_eq!(summary("open", &json!({ "address": "ftp://me@files.lan" })).0, "ftp://me@files.lan");

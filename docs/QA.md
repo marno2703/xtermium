@@ -323,7 +323,8 @@ command line and MCP port. Still to see:
   answer remembered for that host: seen against local test servers only.
 - Assistants on a File transfer tab: seen through the test copy's command line and MCP port, over
   SFTP; not with a real assistant, S3 or FTP, nor an upload or a download.
-- `ftp://`, `sftp://` and `s3://` tabs reopened with your tabs, and an address tab kept as a
+- An `s3://` tab reopened with your tabs (`sftp://` and `ftp://` ones come back with the app
+  and ask for their password again, as an SSH address tab does), and an address tab kept as a
   session (only `session_save` does that today, as for an SSH address).
 - The session editor keeping what was typed across the three ways (SFTP, S3, FTP).
 - A File transfer tab moved to a window of its own, reopened with your tabs, and a tab that was

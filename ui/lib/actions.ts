@@ -239,8 +239,15 @@ const PORTS: Record<"ssh" | "rdp" | "telnet" | "vnc", number> = { ssh: 22, rdp: 
 /** The File transfer ways' usual ports. Only their words pick them: `host:21` stays an SSH address, as it was. */
 const FILES_PORTS = { sftp: 22, ftp: 21, s3: 443 };
 
-/** Whether `q` is a File transfer address with a password in it (`ftp://me:pw@host`): never taken, the password is asked for. */
-export const passwordIn = (q: string) => /^(?:sftp|ftp|s3)(?:\s+|:\/\/)[^/@\s:]+:[^/@\s]*@/i.test(q.trim());
+/** Whether `q` is a File transfer address with a password in it (`ftp://me:pw@host`): never taken, the password is
+ *  asked for. Fails closed as src/automation.rs `holds_password`: a ':' before the last '@' is one, whatever it holds. */
+export function passwordIn(q: string): boolean {
+  const m = /^(?:sftp|ftp|s3)(?::\/\/|\s+)/i.exec(q.trim());
+  if (!m) return false;
+  const after = q.trim().slice(m[0].length);
+  const at = after.lastIndexOf("@");
+  return at >= 0 && after.slice(0, at).includes(":");
+}
 
 /** How an address reads in the palette and names its tab: `user@host:port`, and a File transfer one as it was typed, without its default port or folder. */
 export function addressLabel(a: Address): string {
@@ -268,7 +275,7 @@ function filesAddress(q: string): Address | null {
  *  "prod" is a search. */
 export function quickConnect(q: string): Address | null {
   // A word of the File transfer ways is theirs alone: "s3://key@bucket" is no SSH login named "s3://key".
-  if (/^(?:sftp|ftp|s3)(?:\s|:\/\/)/i.test(q.trim())) return filesAddress(q);
+  if (/^(?:sftp|ftp|s3)(?:\s|:\/\/)/i.test(q.trim())) return passwordIn(q) ? null : filesAddress(q);
   const m = /^(?:(ssh|rdp|telnet|vnc)(?:\s+|:\/\/))?((?:[^@\s]+@)?(?:\[[0-9a-fA-F:.]+\]|[A-Za-z0-9._-]+)(?::\d{1,5})?)$/i.exec(q.trim());
   if (!m) return null;
   const proto = m[1]?.toLowerCase() as keyof typeof PORTS | undefined;

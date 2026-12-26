@@ -425,20 +425,34 @@ pub(crate) fn asked_session(store: &Store, args: &Value) -> Result<(Session, boo
     } else {
         let address = text("address").ok_or("give a session, a shell, a url or an address")?;
         // Not repeated: it is a password.
-        if without_password(address) != address {
-            return Err("an address can't hold a password: leave it out, and the person is asked for it when xtermium connects".into());
+        if holds_password(address) {
+            return Err("an address can't hold a password, and a ':' before an '@' is taken for one: leave it out, and the person is asked for it when xtermium connects".into());
         }
         quick_connect(address).ok_or("not an address xtermium can connect to")?
     };
     Ok((session, false))
 }
 
-/// A File transfer address (`sftp://`, `ftp://`, `s3://`, or the word and a space) with its password
-/// taken out: `ftp://me:pw@host` is `ftp://me@host`. What is the same comes back as it was.
-pub(crate) fn without_password(q: &str) -> String {
-    static PASSWORD: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^(\s*(?:sftp|ftp|s3)(?:\s+|://)[^/@\s:]+):[^/@\s]*@").unwrap());
-    PASSWORD.replace(q, "$1@").into_owned()
+/// Whether `q` is a File transfer address (`sftp://`, `ftp://`, `s3://`, or the word and a space) with a
+/// password in it. Fails closed: a ':' before the last '@' is one, whatever it holds (a '/', an '@', a
+/// space, a '%'), so `ftp://me:pa/ss@host` is. A port before an '@' in a folder (`sftp://host:2222/a@b`)
+/// is taken for one too, and refused in the same words.
+pub(crate) fn holds_password(q: &str) -> bool {
+    static WORD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^\s*(?:sftp|ftp|s3)(?:://|\s+)").unwrap());
+    WORD.find(q).is_some_and(|w| colon_before_last_at(&q[w.end()..]))
+}
+
+fn colon_before_last_at(rest: &str) -> bool {
+    rest.rfind('@').is_some_and(|i| rest[..i].contains(':'))
+}
+
+/// An address as the activity log may write it: as typed, unless a ':' stands before its last '@',
+/// which may be a password (any scheme: `ssh://me:pw@host` is read as a user "me:pw", but isn't written).
+pub(crate) fn address_for_log(q: &str) -> String {
+    static WORD: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^\s*(?:[a-z][a-z0-9+.-]*://|(?:sftp|ftp|s3|ssh|rdp|telnet|vnc)\s+)").unwrap());
+    let rest = WORD.find(q).map_or(q, |w| &q[w.end()..]);
+    if colon_before_last_at(rest) { "(address withheld)".into() } else { q.into() }
 }
 
 /// A File transfer session for `sftp://me@host:2222/folder`, `ftp://host` or `s3://bucket/prefix` (or
@@ -471,6 +485,9 @@ fn files_address(q: &str) -> Option<Session> {
         }
     };
     let tls = if how == FilesHow::Ftp { FtpTls::None } else { FtpTls::Explicit };
+    if how == FilesHow::S3 {
+        crate::s3::bucket_name(&bucket).ok()?;
+    }
     let kind = Kind::Files { how, target, jump: None, endpoint: String::new(), region: String::new(), bucket, path_style: false, tls, start, local: Default::default() };
     Some(Session::new(label, "", kind))
 }
@@ -483,6 +500,9 @@ fn quick_connect(q: &str) -> Option<Session> {
     // A word of the File transfer ways is theirs alone: "s3://key@bucket" is no SSH login named "s3://key".
     static WORD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^(sftp|ftp|s3)(\s|://)").unwrap());
     if WORD.is_match(q.trim()) {
+        if holds_password(q) {
+            return None;
+        }
         return files_address(q);
     }
     static SHAPE: std::sync::LazyLock<regex::Regex> =
@@ -2266,6 +2286,11 @@ mod tests {
         assert_eq!(at("s3://Backups").as_deref(), Some("S3  :443 backups  Explicit"));
         assert_eq!(at("s3://backups/2026/logs/").as_deref(), Some("S3  :443 backups /2026/logs/ Explicit"));
         assert_eq!(at("ftp://files.example/").as_deref(), Some("Ftp  files.example:21   None"), "a bare slash is the top");
+        // A bucket's name goes by the rule s3.rs has, before any question about keys.
+        for q in ["s3://a", "s3://has_underscore", "s3://my.bucket-1"] {
+            let Some(Session { kind: Kind::Files { bucket, .. }, .. }) = quick_connect(q) else { panic!("{q}") };
+            assert!(crate::s3::bucket_name(&bucket).is_ok(), "{q}");
+        }
         let name = |q: &str| quick_connect(q).unwrap().name;
         assert_eq!((name("sftp://me@web1:2222/x").as_str(), name("sftp web1").as_str(), name("ftp://files.example:21").as_str(), name("s3://Backups/x").as_str()), ("sftp://me@web1:2222", "sftp://web1", "ftp://files.example", "s3://backups"));
         // No password in an address, no user or port on a bucket; and no falling back to an SSH login named "s3://key".
@@ -2274,21 +2299,43 @@ mod tests {
         }
     }
 
-    /// An address with a password in it is refused without repeating it, and the activity log
-    /// never has it.
+    /// A ':' before the last '@' of a File transfer address is a password, whatever it holds: it's
+    /// refused without being repeated, and the log has nothing of it, the real line included.
     #[test]
     fn an_address_holds_no_password() {
         let store = Store::default();
-        for q in ["ftp://me:hunter2@files.example", "sftp://me:hunter2@web1/x", "S3://key:hunter2@backups", "sftp me:hunter2@web1"] {
+        let mut all = vec![];
+        for pw in ["hunter2", "hu/nter2", "hu@nter2", "hu:nter2", "hu%40nter2", "hu#nter2", "hu?nter2", "hu nter2", "hu\\nter2", "@hunter2", "hunter2@"] {
+            for host in ["files.example", "[::1]", "[::1]:2222/x", "files.example:2222/a/b"] {
+                all.extend(["ftp", "sftp", "s3", "FTP"].map(|w| format!("{w}://me:{pw}@{host}")));
+            }
+            all.push(format!("sftp me:{pw}@web1"));
+        }
+        for q in &all {
+            assert!(holds_password(q), "{q}");
             let Err(said) = asked_session(&store, &json!({ "address": q })) else { panic!("{q} was taken") };
-            assert!(said.contains("password") && !said.contains("hunter2"), "{q}: {said}");
-            assert!(!without_password(q).contains("hunter2") && without_password(q).contains('@'), "{q}");
+            assert!(said.contains("password") && !said.contains("hunter2") && !said.contains("hu"), "{q}: {said}");
+            // The line the log writes, and what it's shown as.
+            let line = crate::agent_log::summed_up("open", &json!({ "address": q }));
+            let shown = address_for_log(q);
+            for text in [&line, &shown] {
+                assert!(!text.contains("nter2") && !text.contains("hu") && !text.contains("me:"), "{q}: {text}");
+            }
         }
-        assert_eq!(without_password("ftp://me:pw@files.example"), "ftp://me@files.example");
-        for q in ["ftp://me@files.example", "sftp://web1/a:b@c", "sftp://[::1]:22", "me@192.0.2.15:2222", "ssh://me@web1"] {
-            assert_eq!(without_password(q), q);
+        // A folder with an @ in it, or a port before one, is held to the same fail-closed rule, in words that fit.
+        for q in ["sftp://host:2222/a@b", "s3://bucket/a:b@c", "ftp://me@host:2121/x@y"] {
+            let Err(said) = asked_session(&store, &json!({ "address": q })) else { panic!("{q} was taken") };
+            assert!(said.contains("':' before an '@'"), "{q}: {said}");
+        }
+        // Nothing else is a password: a user, a port, a path with a colon, the old addresses as they were.
+        for q in ["ftp://me@files.example", "sftp://me@files.example:2222/a:b", "sftp://[::1]:22", "sftp://host/a@b", "s3://bucket/a:b", "me@192.0.2.15:2222", "ssh://me@web1", "rdp CORP\\admin@dc1:3389"] {
+            assert!(!holds_password(q), "{q}");
             assert!(asked_session(&store, &json!({ "address": q })).is_ok(), "{q}");
+            assert_eq!(address_for_log(q), q);
         }
+        // An old address with one is parsed as ever, but the log doesn't write it.
+        assert!(!holds_password("ssh://me:hunter2@web1") && !address_for_log("ssh://me:hunter2@web1").contains("hunter2"));
+        assert!(!address_for_log("me:hunter2@web1").contains("hunter2"));
         let s = asked_session(&store, &json!({ "address": "ftp://me@files.example/in" })).unwrap();
         assert!(!s.1, "it's no saved session");
         // Kept as a session the way an address tab is (`session_save` with what the tab was opened as), it's

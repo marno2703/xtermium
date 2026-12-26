@@ -135,8 +135,15 @@ test("quick connect: File transfer addresses", () => {
   // No password in an address, and nothing but a bucket's name in an S3 one.
   for (const q of ["ftp://me:pw@files.example", "sftp://me:@web1", "s3://key:secret@backups", "sftp web1:22 me:pw@x"]) assert.equal(quickConnect(q), null, q);
   for (const q of ["s3://AKIA@backups", "s3://backups:9000", "s3://", "sftp://", "sftp", "ftp:files.example", "sftp://web1:99999", "sftp://web1:0"]) assert.equal(quickConnect(q), null, q);
-  assert.ok(passwordIn("ftp://me:pw@files.example") && passwordIn("sftp me:pw@web1") && passwordIn("s3://k:s@b"));
-  assert.ok(!passwordIn("sftp://me@web1:22/a:b@c") && !passwordIn("ssh://me:pw@web1") && !passwordIn("sftp://[::1]:22") && !passwordIn("me:pw@web1"), "only these three, and only before the first slash");
+  // A ':' before the last '@' is a password whatever it holds, so nothing of one is read as a host or a folder.
+  for (const pw of ["pw", "p/w", "p@w", "p:w", "p%40w", "p#w", "p?w", "p w", "@pw"]) {
+    for (const q of [`ftp://me:${pw}@files.example`, `sftp://me:${pw}@[::1]:2222/x`, `s3://k:${pw}@b`, `sftp me:${pw}@web1`]) {
+      assert.ok(passwordIn(q), q);
+      assert.equal(quickConnect(q), null, q);
+    }
+  }
+  for (const q of ["sftp://host:2222/a@b", "s3://bucket/a:b@c"]) assert.ok(passwordIn(q) && quickConnect(q) === null, "refused as the Rust side does: " + q);
+  for (const q of ["sftp://me@web1:22/a:b", "sftp://host/a@b", "ssh://me:pw@web1", "sftp://[::1]:22", "me:pw@web1", "s3://bucket/a:b"]) assert.ok(!passwordIn(q), q);
   // What was an address before still is, exactly: other schemes, and the ports that name a protocol.
   assert.deepEqual(quickConnect("host:21"), { type: "ssh", host: "host", port: 21, user: "" }, "21 doesn't pick FTP");
   assert.deepEqual(quickConnect("192.0.2.5:22"), { type: "ssh", host: "192.0.2.5", port: 22, user: "" });

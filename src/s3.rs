@@ -306,7 +306,7 @@ fn object_key(key: &str) -> Result<(), String> {
 }
 
 /// A bucket's name as a request can carry it.
-fn bucket_name(b: &str) -> Result<(), String> {
+pub(crate) fn bucket_name(b: &str) -> Result<(), String> {
     if b.chars().any(|c| c.is_control() || c.is_whitespace() || "/?#@\\".contains(c)) {
         return Err("a bucket's name has no spaces, slashes or other such characters".into());
     }
