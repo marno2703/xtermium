@@ -41,6 +41,9 @@
   /** `done` and `total` are bytes, or for a delete files and folders. Jobs run one at a time, in
    *  turn: one not `started` waits for the ones before. */
   type Transfer = {
+    id: number;
+    /** It is writing straight into a file that was there: a stop now leaves that file half written. */
+    over: boolean;
     what: "download" | "upload" | "copy" | "move" | "delete";
     label: string;
     started: boolean;
@@ -362,8 +365,10 @@
 
   // The jobs as the panel lists them: what runs, how many wait, then what's done, the last first.
   const running = $derived(snap?.transfers.filter((t) => t.ok === null && t.started) ?? []);
-  const waiting = $derived(snap?.transfers.filter((t) => !t.started).length ?? 0);
+  const waiting = $derived(snap?.transfers.filter((t) => !t.started && t.ok === null) ?? []);
   const finished = $derived(snap?.transfers.filter((t) => t.ok !== null).reverse() ?? []);
+  /** The job a Stop was asked for, while the panel asks first (`Transfer.over`). */
+  let stopping = $state<Transfer | null>(null);
   const ICONS = { download: "download", upload: "upload", copy: "copy", move: "transfer-alt", delete: "trash" };
 </script>
 
@@ -481,7 +486,7 @@
     {#if snap.transfers.length}
       <div class="row"><strong class="grow">{_("Transfers")}</strong><button onclick={() => cmd({ op: "clear" })}>{_("Clear finished")}</button></div>
       <div class="transfers">
-        {#each running as t, i (i)}
+        {#each running as t (t.id)}
           <div class="row">
             <Icon name="loader-alt" spin />
             <Icon name={ICONS[t.what]} />
@@ -493,13 +498,21 @@
               </div>
               <progress max={t.total || 1} value={t.done}></progress>
             </div>
+            <button class="flat icon-only" title={_("Stop")} aria-label={_("Stop {name}", { name: t.label })} onclick={() => (t.over ? (stopping = t) : cmd({ op: "stop", id: t.id }))}><Icon name="stop" /></button>
           </div>
         {/each}
-        {#if waiting}<div class="weak">{_("{n} more waiting", { n: waiting })}</div>{/if}
-        {#each finished as t, i (i)}
+        {#if waiting.length}
+          <div class="row">
+            <span class="weak grow">{_("{n} more waiting", { n: waiting.length })}</span>
+            <button class="flat" onclick={() => waiting.forEach((t) => cmd({ op: "stop", id: t.id }))}>{_("Stop them")}</button>
+          </div>
+        {/if}
+        {#each finished as t (t.id)}
           <div class="row">
             {#if t.ok}
               <Icon name="check-circle" color="var(--ok)" /><span class="grow">{t.label} {t.message}</span>
+            {:else if t.message === "stopped"}
+              <Icon name="stop" /><Icon name={ICONS[t.what]} /><span class="grow weak">{_("{name}: stopped", { name: t.label })}</span>
             {:else}
               <Icon name="x-circle" color="var(--error)" /><Icon name={ICONS[t.what]} /><span class="grow error">{t.label}: {t.message}</span>
             {/if}
@@ -579,6 +592,18 @@
       <button class="primary danger" onclick={() => (cmd({ op: "delete", paths: paths(d.dir, d.names) }), (deleting = null))}>{_("Delete")}</button>
       <!-- it can't be undone: Enter cancels -->
       <button {@attach (el) => el.focus()} onclick={() => (deleting = null)}>{_("Cancel")}</button>
+    </div>
+  </Modal>
+{/if}
+
+{#if stopping}
+  {@const t = stopping}
+  <Modal title={_("Stop replacing {name}?", { name: t.label })} onclose={() => (stopping = null)}>
+    <p>{_("It is being written straight over a file that was already there. If you stop now, that file stays half written and its old contents are gone.")}</p>
+    <div class="row">
+      <button class="primary danger" onclick={() => (cmd({ op: "stop", id: t.id }), (stopping = null))}>{_("Stop anyway")}</button>
+      <!-- it can't be undone: Enter lets it finish -->
+      <button {@attach (el) => el.focus()} onclick={() => (stopping = null)}>{_("Let it finish")}</button>
     </div>
   </Modal>
 {/if}

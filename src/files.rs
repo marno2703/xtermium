@@ -17,7 +17,7 @@ use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use smb2::{ClientConfig, ErrorKind, RenameOptions, SmbClient, Tree};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
@@ -74,6 +74,13 @@ enum What {
 }
 
 struct Transfer {
+    /// Its own number in this panel, so a Stop names it whatever was cleared meanwhile.
+    id: u64,
+    /// The person stopped it (`Cmd::Stop`): the job ends at its next file or megabyte.
+    stop: Arc<AtomicBool>,
+    /// It is writing straight into a file that was there (`Fs::over`): stopped now, that file is
+    /// left half written. The panel asks before it stops such a job.
+    over: Arc<AtomicBool>,
     what: What,
     label: String,
     /// Its turn has come: jobs run one at a time.
@@ -96,6 +103,8 @@ struct State {
     queue: Arc<tokio::sync::Mutex<()>>,
     /// Operations whose listing is on its way: a slow host's can take seconds.
     listing: usize,
+    /// The last `Transfer::id` given.
+    ids: u64,
 }
 
 /// What the UI's panel shows.
@@ -120,6 +129,8 @@ struct Progress {
 
 #[derive(Serialize, Clone)]
 struct TransferView {
+    id: u64,
+    over: bool,
     what: What,
     label: String,
     started: bool,
@@ -145,6 +156,8 @@ pub enum Cmd {
     /// Copies, or with `cut` moves, `paths` on tab `from` into the folder `to` on this one.
     /// Between two tabs it always copies.
     Paste { from: u32, paths: Vec<String>, to: String, cut: bool, #[serde(default)] clash: Clash },
+    /// Ends a job that runs, or takes one that waits out of the line.
+    Stop { id: u64 },
     Clear,
     Dismiss,
 }
@@ -527,6 +540,7 @@ impl Fs {
                         }
                         dst.write_all(&part).await.map_err(|e| e.to_string())?;
                         m.add(part.len() as u64);
+                        m.go()?;
                         at = o(i as u64) + part.len() as u64;
                     }
                 }
@@ -557,6 +571,7 @@ impl Fs {
                     }
                     w.write_chunk(&buf[..n]).await.map_err(|e| e.to_string())?;
                     m.add(n as u64);
+                    m.go()?;
                 }
                 w.finish().await.map_err(|e| e.to_string())
             }
@@ -570,9 +585,15 @@ impl Fs {
     ///
     /// The server copies it itself, where the account may run commands; else it is sent a second time.
     /// ponytail: on a share (SMB), a Windows server, and where nothing can be made beside it, it's written
-    /// straight away, as before: a connection lost then costs the old text.
-    async fn over(&self, remote: &str, from: &Side, path: &str, mode: u32, m: &Meter<'_>) -> Result<u64, String> {
-        let (Fs::Sftp(_, shell), Some(new)) = (self, self.beside(remote).await) else { return self.take(remote, from, path, mode, m).await };
+    /// straight away, as before: a connection lost then costs the old text, and so does a stop, which
+    /// the panel therefore asks about (`there`: a file is at `remote` already).
+    async fn over(&self, remote: &str, from: &Side, path: &str, mode: u32, m: &Meter<'_>, there: bool) -> Result<u64, String> {
+        let (Fs::Sftp(_, shell), Some(new)) = (self, self.beside(remote).await) else {
+            m.writes_over(there);
+            let r = self.take(remote, from, path, mode, m).await;
+            m.writes_over(false);
+            return r;
+        };
         let n = match self.take(&new, from, path, 0o600, m).await {
             Ok(n) => n,
             Err(e) => {
@@ -757,11 +778,43 @@ struct Meter<'a> {
     total: &'a AtomicU64,
     tick: &'a (dyn Fn() + Send + Sync),
     last: Mutex<Instant>,
+    /// Set once the person stops the job; None for work that must run to its end.
+    stop: Option<&'a AtomicBool>,
+    /// Set while a file that was there is written straight into (`Transfer::over`).
+    over: Option<&'a AtomicBool>,
 }
+
+/// What a stopped job's row says.
+const STOPPED: &str = "stopped";
 
 impl<'a> Meter<'a> {
     fn new(done: &'a AtomicU64, total: &'a AtomicU64, tick: &'a (dyn Fn() + Send + Sync)) -> Self {
-        Self { done, total, tick, last: Mutex::new(Instant::now()) }
+        Self { done, total, tick, last: Mutex::new(Instant::now()), stop: None, over: None }
+    }
+
+    /// The same, for a job the person can stop; `over` is told while a stop would cost a file.
+    fn until(self, stop: &'a AtomicBool, over: &'a AtomicBool) -> Self {
+        Self { stop: Some(stop), over: Some(over), ..self }
+    }
+
+    /// Says whether a file that was there is being written straight into just now.
+    fn writes_over(&self, on: bool) {
+        if let Some(o) = self.over
+            && o.swap(on, Relaxed) != on
+        {
+            (self.tick)();
+        }
+    }
+
+    /// Whether the person stopped the job. Asked between files and between chunks, so a stop goes
+    /// the way of any failure: half a file is cleaned up, and what must finish (a quiet meter's
+    /// work: the last step of a replace, a move's originals) is never cut short.
+    fn stopped(&self) -> bool {
+        self.stop.is_some_and(|s| s.load(Relaxed))
+    }
+
+    fn go(&self) -> Result<(), String> {
+        if self.stopped() { Err(STOPPED.into()) } else { Ok(()) }
     }
 
     fn add(&self, n: u64) {
@@ -882,7 +935,7 @@ struct Walked {
 /// the folder it's in, unless it was reached through a link: where the server numbers its files,
 /// that tells, but for a link beside what it leads to; so without `follow`, the folder the walk
 /// starts in counts as a link if another beside it has its number.
-async fn walk(side: &Side, path: &str, e: Entry, follow: bool) -> Result<Walked, String> {
+async fn walk(side: &Side, path: &str, e: Entry, follow: bool, m: &Meter<'_>) -> Result<Walked, String> {
     let mut first = Node { parent: 0, depth: 0, path: path.into(), e, id: None };
     if !follow && first.e.dir && side.smb() && !in_share(path)?.1.is_empty() {
         let (all, [dot, _]) = side.children(parent(path), false).await?;
@@ -894,6 +947,7 @@ async fn walk(side: &Side, path: &str, e: Entry, follow: bool) -> Result<Walked,
     let mut failed = vec![];
     let mut i = 0;
     while i < nodes.len() {
+        m.go()?;
         let n = &nodes[i];
         if n.e.dir && !n.e.link {
             let (at, depth) = (n.path.clone(), n.depth + 1);
@@ -955,7 +1009,7 @@ async fn copy_tree(from: &Side, to: &Side, path: &str, target: &str, replace: bo
     if root.link || root.special() {
         return Err("it is neither a file nor a folder".into());
     }
-    let mut r = Copied { from: walk(from, path, root, true).await?, skipped: 0, changed: 0 };
+    let mut r = Copied { from: walk(from, path, root, true, m).await?, skipped: 0, changed: 0 };
     let left_out = |e: &Entry| e.link || e.special();
     m.total.store(r.from.nodes.iter().filter(|n| !n.e.dir && !left_out(&n.e)).map(|n| n.e.size).sum(), Relaxed);
     (m.tick)();
@@ -963,6 +1017,11 @@ async fn copy_tree(from: &Side, to: &Side, path: &str, target: &str, replace: bo
     let mut at: Vec<Option<(String, bool)>> = vec![];
     let mut taken = HashSet::new();
     for (i, n) in r.from.nodes.iter().enumerate() {
+        // What has arrived stays; the file on its way was cleaned up as any that fails.
+        if m.stopped() {
+            r.from.failed.push(STOPPED.into());
+            break;
+        }
         let (dst, look) = match at.get(n.parent) {
             None => (Ok(target.to_string()), replace),
             Some(Some((dir, was))) => (to.place(dir, &n.e.name), *was),
@@ -990,7 +1049,7 @@ async fn copy_tree(from: &Side, to: &Side, path: &str, target: &str, replace: bo
                 None if n.e.dir => to.mkdir(&dst, n.e.mode).await.map(|()| (dst, false, n.e.size)),
                 // Opened for writing, the source itself would be emptied before it was read.
                 Some(o) if same_file(from, to, &n.path, &n.e, &dst, o).await => Err("the same file is there already".into()),
-                _ => match copy_file(from, to, n, &dst, m).await {
+                _ => match copy_file(from, to, n, &dst, m, old.is_some()).await {
                     Ok(size) => Ok((dst, false, size)),
                     Err(e) => {
                         // Half a file is nothing to keep, but what was there before isn't ours.
@@ -1009,6 +1068,11 @@ async fn copy_tree(from: &Side, to: &Side, path: &str, target: &str, replace: bo
             Ok((dst, was, size)) => {
                 r.changed += usize::from(size != n.e.size);
                 at.push(Some((dst, was)));
+            }
+            // Stopped in the middle of this one: what there was of it is gone again.
+            Err(_) if m.stopped() => {
+                r.from.failed.push(STOPPED.into());
+                break;
             }
             Err(e) => {
                 r.from.failed.push(if i == 0 { e } else { format!("{}: {e}", n.path) });
@@ -1041,7 +1105,7 @@ async fn same_file(from: &Side, to: &Side, path: &str, e: &Entry, dst: &str, the
 }
 
 /// Copies one file: how many bytes it was. A copy on a server is checked to be whole.
-async fn copy_file(from: &Side, to: &Side, n: &Node, dst: &str, m: &Meter<'_>) -> Result<u64, String> {
+async fn copy_file(from: &Side, to: &Side, n: &Node, dst: &str, m: &Meter<'_>, there: bool) -> Result<u64, String> {
     let (a, b) = match (from, to) {
         (Side::Remote(a), Side::Local) => {
             let size = a.download(&n.path, Path::new(dst), m).await?;
@@ -1052,14 +1116,14 @@ async fn copy_file(from: &Side, to: &Side, n: &Node, dst: &str, m: &Meter<'_>) -
             }
             return Ok(size);
         }
-        (Side::Local, Side::Remote(b)) => return b.over(dst, from, &n.path, n.e.mode, m).await,
+        (Side::Local, Side::Remote(b)) => return b.over(dst, from, &n.path, n.e.mode, m, there).await,
         (Side::Remote(a), Side::Remote(b)) => (a, b),
         (Side::Local, Side::Local) => return Err("both ends are this computer".into()),
     };
     let inside = if Arc::ptr_eq(a, b) { a.copy_inside(&n.path, dst, m).await? } else { None };
     match inside {
         Some(size) => b.whole(dst, size).await,
-        None => b.over(dst, from, &n.path, n.e.mode, m).await,
+        None => b.over(dst, from, &n.path, n.e.mode, m, there).await,
     }
 }
 
@@ -1069,6 +1133,10 @@ async fn delete_nodes(fs: &Fs, nodes: &[Node], m: &Meter<'_>) -> Vec<String> {
     // Folders something stayed in: they can't go either, and needn't be reported too.
     let mut kept = HashSet::new();
     for (i, n) in nodes.iter().enumerate().rev() {
+        if m.stopped() {
+            failed.push(STOPPED.into());
+            break;
+        }
         if kept.contains(&i) {
             kept.insert(n.parent);
         } else if let Err(e) = fs.delete(&n.path, n.e.dir, n.e.link).await {
@@ -1083,7 +1151,7 @@ async fn delete_nodes(fs: &Fs, nodes: &[Node], m: &Meter<'_>) -> Vec<String> {
 async fn delete_tree(fs: &Arc<Fs>, path: &str, m: &Meter<'_>) -> Result<(), String> {
     not_a_share(fs, path)?;
     let root = fs.stat(path, false).await?.ok_or("it isn't there any more")?;
-    let w = walk(&Side::Remote(fs.clone()), path, root, false).await?;
+    let w = walk(&Side::Remote(fs.clone()), path, root, false, m).await?;
     m.total.store(w.nodes.len() as u64, Relaxed);
     let mut failed = w.failed;
     failed.extend(delete_nodes(fs, &w.nodes, m).await);
@@ -1097,6 +1165,10 @@ async fn move_tree(fs: &Arc<Fs>, from: &str, to: &str, replace: bool, m: &Meter<
     let mut todo = vec![(from.to_string(), to.to_string())];
     let (mut merged, mut failed) = (vec![], vec![]);
     while let Some((a, b)) = todo.pop() {
+        if m.stopped() {
+            failed.push(STOPPED.into());
+            break;
+        }
         let one = async {
             let src = fs.stat(&a, false).await?.ok_or("it isn't there any more")?;
             let Some(old) = fs.stat(&b, false).await? else { return move_one(fs, &a, &b, false, m).await };
@@ -1314,6 +1386,8 @@ impl Browser {
                     Some(Err(m)) => (Some(false), m.clone()),
                 };
                 TransferView {
+                    id: t.id,
+                    over: t.over.load(Relaxed),
                     what: t.what,
                     label: t.label.clone(),
                     started: t.started,
@@ -1373,7 +1447,7 @@ impl Browser {
         t.lock().unwrap().started = true;
         let tick = || self.publish_progress();
         let m = Meter::new(&done, &total, &tick);
-        let r = fs.over(&remote, &from, &local.to_string_lossy(), 0, &m).await.map(drop);
+        let r = fs.over(&remote, &from, &local.to_string_lossy(), 0, &m, false).await.map(drop);
         t.lock().unwrap().result = Some(r.clone().map(|()| format!("uploaded to {remote}")));
         self.publish();
         r.map(|()| serde_json::json!({ "uploaded": remote, "bytes": size }))
@@ -1519,6 +1593,19 @@ impl Browser {
                     self.jobs(Job::Paste { fs, to, cut, clash }, paths);
                 }
             }
+            Cmd::Stop { id } => {
+                let st = self.state.lock().unwrap();
+                if let Some(t) = st.transfers.iter().find(|t| t.lock().unwrap().id == id) {
+                    let mut t = t.lock().unwrap();
+                    t.stop.store(true, Relaxed);
+                    // One that waits says so now; its turn then passes it by.
+                    if !t.started && t.result.is_none() {
+                        t.result = Some(Err(STOPPED.into()));
+                    }
+                }
+                drop(st);
+                self.publish_progress();
+            }
             Cmd::Clear => {
                 self.state.lock().unwrap().transfers.retain(|t| t.lock().unwrap().result.is_none());
                 self.publish();
@@ -1580,9 +1667,12 @@ impl Browser {
     /// Adds a row to the panel's transfers, with its `done` and `total`.
     fn transfer(&self, what: What, label: String, total: u64) -> (Arc<Mutex<Transfer>>, Arc<AtomicU64>, Arc<AtomicU64>) {
         let (done, total) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(total)));
-        let t = Transfer { what, label, started: false, done: done.clone(), total: total.clone(), result: None };
+        let mut st = self.state.lock().unwrap();
+        st.ids += 1;
+        let t = Transfer { id: st.ids, stop: Default::default(), over: Default::default(), what, label, started: false, done: done.clone(), total: total.clone(), result: None };
         let t = Arc::new(Mutex::new(t));
-        self.state.lock().unwrap().transfers.push(t.clone());
+        st.transfers.push(t.clone());
+        drop(st);
         (t, done, total)
     }
 
@@ -1608,10 +1698,20 @@ impl Browser {
         tauri::async_runtime::spawn(async move {
             let _turn = queue.lock().await;
             for (path, (t, done, total)) in paths.iter().zip(rows) {
-                t.lock().unwrap().started = true;
+                let (stop, over) = {
+                    let mut t = t.lock().unwrap();
+                    // Stopped while it waited.
+                    if t.result.is_some() {
+                        continue;
+                    }
+                    t.started = true;
+                    (t.stop.clone(), t.over.clone())
+                };
                 let tick = || b.publish_progress();
                 tick();
-                let r = job.run(&fs, path, &Meter::new(&done, &total, &tick)).await;
+                let r = job.run(&fs, path, &Meter::new(&done, &total, &tick).until(&stop, &over)).await;
+                // One word, whatever else went wrong on the way.
+                let r = if r.is_err() && stop.load(Relaxed) { Err(STOPPED.into()) } else { r };
                 // What's gone, or has moved, is seen in the listing: only a failure keeps its row.
                 if r.is_ok() && matches!(what, What::Delete | What::Move) {
                     b.state.lock().unwrap().transfers.retain(|o| !Arc::ptr_eq(o, &t));
@@ -1672,6 +1772,7 @@ async fn copy(mut r: impl AsyncRead + Unpin, mut w: impl AsyncWrite + Unpin, m: 
         w.write_all(&buf[..n]).await?;
         all += n as u64;
         m.add(n as u64);
+        m.go().map_err(std::io::Error::other)?;
     }
     w.shutdown().await?;
     Ok(all)
@@ -1820,7 +1921,7 @@ mod tests {
     async fn held(fs: &Arc<Fs>, path: &str) -> Vec<(String, String)> {
         let Some(root) = fs.stat(path, false).await.unwrap() else { return vec![] };
         let mut all = vec![];
-        for n in walk(&Side::Remote(fs.clone()), path, root, false).await.unwrap().nodes {
+        for n in walk(&Side::Remote(fs.clone()), path, root, false, &Meter::new(&Default::default(), &Default::default(), &|| {})).await.unwrap().nodes {
             let Fs::Sftp(s, _) = &**fs else { unreachable!() };
             let what = if n.e.link { "->".into() } else if n.e.dir { "/".into() } else { String::from_utf8(s.read(&n.path).await.unwrap()).unwrap() };
             all.push((n.path[path.len()..].to_string(), what));
@@ -1863,6 +1964,62 @@ mod tests {
         copy_tree(&here, &there, &local, "/to/src", true, &m).await.unwrap().verdict(String::new()).unwrap();
         assert_eq!(held(&fs, "/to/src/a.txt").await, pairs(&[("", "a")]));
         assert_eq!(held(&fs, "/to/src/mine").await, pairs(&[("", "m")]), "a merge leaves the rest alone");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Stopped, a job does nothing more: a download makes nothing here, a delete leaves the rest,
+    /// and a move leaves the original where it was.
+    #[tokio::test]
+    async fn a_stopped_job_does_nothing_more() {
+        let fs = tree().await;
+        let (done, total) = Default::default();
+        let (stop, over) = (AtomicBool::new(true), AtomicBool::new(false));
+        let m = Meter::new(&done, &total, &|| {}).until(&stop, &over);
+        let dir = crate::config::dir().join("stop-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = Side::Local.place(&dir.to_string_lossy(), "src").unwrap();
+        let there = Side::Remote(fs.clone());
+        assert_eq!(walk(&there, "/src", fs.stat("/src", false).await.unwrap().unwrap(), false, &m).await.err().unwrap(), STOPPED);
+        // Stopped once the folder is listed: the first tick comes then.
+        stop.store(false, Relaxed);
+        let tick = || stop.store(true, Relaxed);
+        let late = Meter::new(&done, &total, &tick).until(&stop, &over);
+        let r = copy_tree(&there, &Side::Local, "/src", &local, false, &late).await.unwrap();
+        assert_eq!(r.verdict("saved".into()).unwrap_err(), STOPPED);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let before = held(&fs, "/src").await;
+        assert_eq!(delete_tree(&fs, "/src", &late).await.unwrap_err(), STOPPED);
+        assert_eq!(move_tree(&fs, "/src", "/to/src", true, &m).await.unwrap_err(), STOPPED);
+        assert_eq!(held(&fs, "/src").await, before);
+        // Stopped in the middle of a file (the second tick comes with its first bytes, a tenth of a
+        // second after the meter was made): the row says so, and nothing of the file stays.
+        stop.store(false, Relaxed);
+        let ticks = AtomicU64::new(0);
+        let tick = || stop.store(ticks.fetch_add(1, Relaxed) > 0, Relaxed);
+        let mid = Meter::new(&done, &total, &tick).until(&stop, &over);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let one = dir.join("a.txt");
+        let r = copy_tree(&there, &Side::Local, "/src/a.txt", &one.to_string_lossy(), false, &mid).await.unwrap();
+        assert_eq!(r.verdict("saved".into()).unwrap_err(), STOPPED);
+        assert!(!one.exists());
+        // A file written straight into (here an empty one, which has nothing to keep beside it)
+        // says so while it is, for the panel to ask before a stop; one kept beside first never does.
+        stop.store(false, Relaxed);
+        std::fs::write(&one, "new").unwrap();
+        let mut held = crate::ssh::tests::MemFs::default();
+        held.files.insert("/empty".into(), "".into());
+        held.files.insert("/full".into(), "old".into());
+        let fs = mem(held).await;
+        let said = AtomicBool::new(false);
+        let tick = || {
+            said.fetch_or(over.load(Relaxed), Relaxed);
+        };
+        let m = Meter::new(&done, &total, &tick).until(&stop, &over);
+        fs.over("/full", &Side::Local, &one.to_string_lossy(), 0, &m, true).await.unwrap();
+        assert!(!said.load(Relaxed));
+        fs.over("/empty", &Side::Local, &one.to_string_lossy(), 0, &m, true).await.unwrap();
+        assert!(said.load(Relaxed) && !over.load(Relaxed));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1958,7 +2115,7 @@ mod tests {
         let local = crate::config::dir().join("in-place-test");
         std::fs::write(&local, "new").unwrap();
         for f in ["/link", "/theirs"] {
-            fs.over(f, &Side::Local, &local.to_string_lossy(), 0, &quiet).await.unwrap();
+            fs.over(f, &Side::Local, &local.to_string_lossy(), 0, &quiet, true).await.unwrap();
         }
         std::fs::remove_file(&local).unwrap();
         let Fs::Sftp(s, _) = &*fs else { unreachable!() };
@@ -1966,7 +2123,7 @@ mod tests {
         assert_eq!((s.read("/f").await.unwrap(), s.read("/theirs").await.unwrap()), (b"new".to_vec(), b"new".to_vec()));
         assert_eq!(s.metadata("/theirs").await.unwrap().uid, Some(0));
         // A write that fails with the connection still there leaves the old one, and nothing else.
-        fs.over("/ours", &Side::Local, &local.to_string_lossy(), 0, &quiet).await.unwrap_err();
+        fs.over("/ours", &Side::Local, &local.to_string_lossy(), 0, &quiet, true).await.unwrap_err();
         assert_eq!(s.read("/ours").await.unwrap(), b"old");
         assert_eq!(fs.list("/").await.unwrap().len(), 4);
     }
