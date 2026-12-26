@@ -41,7 +41,7 @@
 
 **Interfaces:**
 - Produces: `Fs::Local`; `Fs::join(&self, dir: &str, name: &str) -> String`, `Fs::parent(&self, path: &str) -> String`, `Fs::place(&self, dir: &str, name: &str) -> Result<String, String>` (today's `Side::join`, free `parent` and `Side::place`); `Fs::can(&self, what: Can) -> bool` with `enum Can { Links, Modes, Rename, EmptyFolders }`; `copy_tree(from: &Arc<Fs>, to: &Arc<Fs>, path, target, replace, m)`; `Browser::local(app: AppHandle, tab: u32, start: String) -> Browser`.
-- Local paths are the system's own (`C:\Users\x`, `/home/x`). On Windows the path `""` lists the drives as folders.
+- Local paths are the system's own (`D:\site`, `/srv/site`). On Windows the path `""` lists the drives as folders.
 
 - [ ] **Step 1: Write the failing tests** `local_lists_and_copies`, `local_links_are_not_followed` and (`#[cfg(windows)]`) `windows_roots_and_long_paths`: in a scratch folder under `crate::config::dir()`, `Fs::Local.list` gives the entries `Entry`-shaped (name, dir, link, size, secs); `copy_tree` from `tree()` (the MemFs fixture) to `Fs::Local` and back gives `COPIED`; a symlink (a junction on Windows) to a folder outside is listed with `link: true`, is left out of a copy, and `walk` never lists what is behind it; `Fs::Local.list("")` on Windows holds `C:`; a file under a 300-character path copies.
 - [ ] **Step 2: Run** `cargo test --bin xtermium files::` and see them fail to compile.
