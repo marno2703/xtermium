@@ -1774,8 +1774,8 @@
   "Open a folder on the other side first.": "Abre primero una carpeta del otro lado.",
   "opening…": "abriendo…",
   "Unencrypted": "Sin cifrar",
-  "Copy the picked files to the other side (F5)": "Copiar los archivos elegidos al otro lado (F5)",
-  "Copy the picked files to the other side": "Copiar los archivos elegidos al otro lado",
   "File transfer tabs can't be shared yet.": "Las pestañas de transferencia de archivos aún no se pueden compartir.",
-  "Only terminal, RDP and File transfer tabs can move to a window of their own.": "Solo las pestañas de terminal, RDP y transferencia de archivos pueden pasar a una ventana propia."
+  "Only terminal, RDP and File transfer tabs can move to a window of their own.": "Solo las pestañas de terminal, RDP y transferencia de archivos pueden pasar a una ventana propia.",
+  "Copy the picked files to the server (F5)": "Copiar los archivos elegidos al servidor (F5)",
+  "Copy the picked files to this computer (F5)": "Copiar los archivos elegidos a este equipo (F5)"
 }

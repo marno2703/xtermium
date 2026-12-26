@@ -9,17 +9,18 @@
   import type { Transfer } from "./FileList.svelte";
 
   /** `of`: the number of the list a job belongs to, which it is stopped and cleared in. */
-  let { lists }: { lists: { of: number; transfers: Transfer[] }[] } = $props();
+  let { lists, onerror }: { lists: { of: number; transfers: Transfer[] }[]; /** A command failed: say so on the list it was for. */ onerror: (of: number, e: unknown) => void } = $props();
 
   type Job = Transfer & { of: number };
   const all = $derived(lists.flatMap((l) => l.transfers.map((t): Job => ({ ...t, of: l.of }))));
   const running = $derived(all.filter((t) => t.ok === null && t.started));
   const waiting = $derived(all.filter((t) => !t.started && t.ok === null));
-  const finished = $derived(all.filter((t) => t.ok !== null).reverse());
+  // (A list's jobs come last first; the backend gives no time to order two lists' finished jobs by, so the second list's follow the first's.)
+  const finished = $derived(lists.flatMap((l) => l.transfers.filter((t) => t.ok !== null).reverse().map((t): Job => ({ ...t, of: l.of }))));
   /** The job a Stop was asked for, while the panel asks first (`Transfer.over`). */
   let stopping = $state<Job | null>(null);
   const ICONS = { download: "download", upload: "upload", copy: "copy", move: "transfer-alt", delete: "trash" };
-  const cmd = (id: number, c: object) => void invoke("files", { id, cmd: c }).catch(() => {});
+  const cmd = (id: number, c: object) => void invoke("files", { id, cmd: c }).catch((e) => onerror(id, e));
 </script>
 
 <div class="row"><strong class="grow">{_("Transfers")}</strong><button onclick={() => lists.forEach((l) => cmd(l.of, { op: "clear" }))}>{_("Clear finished")}</button></div>

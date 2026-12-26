@@ -147,12 +147,14 @@
     }),
     getCurrentWebview().onDragDropEvent((e) => {
       const p = e.payload;
-      // Every panel hears it: the one under the pointer takes it. Nothing is sent to this computer.
-      const at = "position" in p && !local ? folderAt(p.position.x / devicePixelRatio, p.position.y / devicePixelRatio) : null;
+      // Every panel hears it: the one under the pointer takes it, and this computer's never does.
+      const at = "position" in p ? folderAt(p.position.x / devicePixelRatio, p.position.y / devicePixelRatio) : null;
+      const mine = at?.tab === tab && !local ? at : null;
       if (p.type === "drop") {
-        over = null;
-        if (at?.tab === tab) arrive({ op: "upload", tab, to: at.dir, cut: false, paths: p.paths, clash: [] });
-      } else over = at && { ...at, text: _("Drop to upload to {path}", { path: at.dir }) };
+        if (over?.tab === tab) over = null;
+        if (mine) arrive({ op: "upload", tab, to: mine.dir, cut: false, paths: p.paths, clash: [] });
+      } else if (mine) over = { ...mine, text: _("Drop to upload to {path}", { path: mine.dir }) };
+      else if (over?.tab === tab) over = null;
     }),
   ];
   $effect(() => void ways.set(tab, how));

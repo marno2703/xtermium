@@ -1774,8 +1774,8 @@
   "Open a folder on the other side first.": "افتح أولًا مجلدًا في الجانب الآخر.",
   "opening…": "جارٍ الفتح…",
   "Unencrypted": "غير مشفّر",
-  "Copy the picked files to the other side (F5)": "انسخ الملفات المحددة إلى الجانب الآخر (F5)",
-  "Copy the picked files to the other side": "انسخ الملفات المحددة إلى الجانب الآخر",
   "File transfer tabs can't be shared yet.": "لا يمكن مشاركة ألسنة نقل الملفات بعد.",
-  "Only terminal, RDP and File transfer tabs can move to a window of their own.": "يمكن نقل ألسنة الطرفية وRDP ونقل الملفات فقط إلى نافذة خاصة بها."
+  "Only terminal, RDP and File transfer tabs can move to a window of their own.": "يمكن نقل ألسنة الطرفية وRDP ونقل الملفات فقط إلى نافذة خاصة بها.",
+  "Copy the picked files to the server (F5)": "انسخ الملفات المحددة إلى الخادم (F5)",
+  "Copy the picked files to this computer (F5)": "انسخ الملفات المحددة إلى هذا الحاسوب (F5)"
 }

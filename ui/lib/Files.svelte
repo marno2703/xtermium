@@ -124,7 +124,7 @@
   <!-- Always here, so it hears the first state; shown unless a login or the off notice is. -->
   <FileList {tab} title={_("Files")} how={how === "off" ? "sftp" : how} {cwd} bind:snap hidden={off || !opened} {onedit} onreauth={how === "smb" || rdp ? () => (opened = false) : undefined} />
   {#if !off && opened && snap?.connected && snap.transfers.length}
-    <Transfers lists={[{ of: tab, transfers: snap.transfers }]} />
+    <Transfers lists={[{ of: tab, transfers: snap.transfers }]} onerror={(_of, e) => problem(e)} />
   {/if}
   <footer class="who row" title={session.name}>
     <SessionIcon icon={lookOf(session).icon} color={lookOf(session).color} size={13} />{session.name}<span class="weak">{host(session.kind)}</span>

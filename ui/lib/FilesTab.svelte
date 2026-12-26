@@ -90,7 +90,8 @@
 </script>
 
 {#snippet copy()}
-  <button class="icon-only copy" data-keys disabled={!sendable} title={_("Copy the picked files to the other side (F5)")} aria-label={_("Copy the picked files to the other side")} onclick={() => source()?.send()}>
+  {@const way = toRight ? _("Copy the picked files to the server (F5)") : _("Copy the picked files to this computer (F5)")}
+  <button class="icon-only copy" data-keys disabled={!sendable} title={way} aria-label={way} onclick={() => source()?.send()}>
     <Icon name={toRight ? "chevrons-right" : "chevrons-left"} />
   </button>
 {/snippet}
@@ -160,6 +161,11 @@
             { of: ids.local, transfers: left?.transfers ?? [] },
             { of: ids.id, transfers: right?.transfers ?? [] },
           ]}
+          onerror={(of, e) => {
+            // Said on the list the job belongs to.
+            if (of === ids?.local) left = left && { ...left, error: String(e) };
+            else right = right && { ...right, error: String(e) };
+          }}
         />
       </div>
     {/if}

@@ -91,16 +91,19 @@
   /** The ways a File transfer session reaches its server (src/config.rs `FilesHow`). */
   const HOWS: [FilesHow, string][] = [["sftp", "SFTP"], ["s3", "S3"], ["ftp", "FTP"]];
   type Files = Extract<Kind, { type: "files" }>;
+  /** What was typed before a look at another way, to come back to: the user of SFTP and FTP, the
+   *  access key id of S3, and SFTP's jump host. */
+  const held: { user: string; key: string; jump: Files["jump"] } = { user: "", key: "", jump: null };
   /** Another way brings its usual port, unless a port of the person's own is set. */
-  /** What was typed for each way, to come back to: a user or a jump host typed for SFTP survives a look at S3. */
-  const typed: Partial<Record<FilesHow, { user: string; jump: Files["jump"] }>> = {};
   function setHow(f: Files, how: FilesHow) {
+    if (how === f.how) return;
     if ([21, 22, 443, 990].includes(f.port)) f.port = { sftp: 22, s3: 443, ftp: 21 }[how];
-    typed[f.how] = { user: f.user, jump: f.jump };
+    if (f.how === "sftp") held.jump = f.jump;
+    if (f.how === "s3") held.key = f.user;
+    else held.user = f.user;
     // A user typed for one way isn't the other's access key id, and a jump host is SFTP's alone.
-    const back = typed[how];
-    if ((f.how === "s3") !== (how === "s3")) f.user = back?.user ?? "";
-    f.jump = how === "sftp" ? (back?.jump ?? f.jump) : null;
+    if ((f.how === "s3") !== (how === "s3")) f.user = how === "s3" ? held.key : held.user;
+    f.jump = how === "sftp" ? held.jump : null;
     f.how = how;
   }
   /** FTP over TLS from the first byte is on 990, the rest on 21. */

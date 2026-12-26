@@ -1774,8 +1774,8 @@
   "Open a folder on the other side first.": "Ανοίξτε πρώτα έναν φάκελο στην άλλη πλευρά.",
   "opening…": "άνοιγμα…",
   "Unencrypted": "Χωρίς κρυπτογράφηση",
-  "Copy the picked files to the other side (F5)": "Αντιγραφή των επιλεγμένων αρχείων στην άλλη πλευρά (F5)",
-  "Copy the picked files to the other side": "Αντιγραφή των επιλεγμένων αρχείων στην άλλη πλευρά",
   "File transfer tabs can't be shared yet.": "Οι καρτέλες μεταφοράς αρχείων δεν μπορούν ακόμη να κοινοποιηθούν.",
-  "Only terminal, RDP and File transfer tabs can move to a window of their own.": "Μόνο οι καρτέλες τερματικού, RDP και μεταφοράς αρχείων μπορούν να μεταφερθούν σε δικό τους παράθυρο."
+  "Only terminal, RDP and File transfer tabs can move to a window of their own.": "Μόνο οι καρτέλες τερματικού, RDP και μεταφοράς αρχείων μπορούν να μεταφερθούν σε δικό τους παράθυρο.",
+  "Copy the picked files to the server (F5)": "Αντιγραφή των επιλεγμένων αρχείων στον διακομιστή (F5)",
+  "Copy the picked files to this computer (F5)": "Αντιγραφή των επιλεγμένων αρχείων σε αυτόν τον υπολογιστή (F5)"
 }
