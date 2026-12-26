@@ -522,6 +522,19 @@ impl Fs {
         }
     }
 
+    /// Removes the folder `path` only if nothing is in it: one that holds something stays, as
+    /// `rmdir` leaves it on a server. A folder a move emptied goes this way and never to the bin,
+    /// since a folder that still holds something would go there with it.
+    async fn delete_empty_dir(&self, path: &str) -> Result<(), String> {
+        match self {
+            Fs::Local => {
+                let path = path.to_string();
+                tokio::task::spawn_blocking(move || std::fs::remove_dir(path)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+            }
+            _ => self.delete(path, true, false).await,
+        }
+    }
+
     /// What is at `path`, None for nothing. `follow`: a link counts as what it leads to.
     async fn stat(&self, path: &str, follow: bool) -> Result<Option<Entry>, String> {
         let name = last(path).to_string();
@@ -1313,9 +1326,11 @@ async fn move_tree(fs: &Arc<Fs>, from: &str, to: &str, replace: bool, m: &Meter<
             return Err(format!("more than {MOST} folders"));
         }
     }
-    // The folders emptied into others, the deepest first; one something stayed in stays too.
+    // The folders emptied into others, the deepest first; one something stayed in stays too,
+    // whichever the place (`delete_empty_dir`), so a move that failed or was stopped leaves every
+    // file that didn't move where it was.
     for dir in merged.iter().rev() {
-        if let Err(e) = fs.delete(dir, true, false).await
+        if let Err(e) = fs.delete_empty_dir(dir).await
             && failed.is_empty()
         {
             failed.push(format!("{dir}: {e}"));
@@ -1340,7 +1355,9 @@ async fn move_one(fs: &Arc<Fs>, from: &str, to: &str, over: bool, m: &Meter<'_>)
     let (done, total) = Default::default();
     let quiet = Meter::new(&done, &total, &|| {});
     if let Some(why) = why {
-        // If `to` was free, what's there now is this copy.
+        // If `to` was free, what's there now is this copy. On this computer it goes to the bin
+        // whole, like any delete there, and never for good: anything that arrived in it
+        // meanwhile goes with it, and can be put back from there.
         if !over {
             let _ = delete_tree(fs, to, &quiet).await;
         }
@@ -2392,7 +2409,9 @@ mod tests {
     impl Bin {
         fn items(&self) -> Vec<trash::TrashItem> {
             let key = |p: &Path| if cfg!(windows) { p.to_string_lossy().to_lowercase() } else { p.to_string_lossy().into_owned() };
-            let dir = key(&dunce::canonicalize(&self.0).unwrap());
+            // A folder that is gone has nothing of ours in the bin to take out.
+            let Ok(dir) = dunce::canonicalize(&self.0) else { return vec![] };
+            let dir = key(&dir);
             let mut all = trash::os_limited::list().unwrap();
             all.retain(|i| key(&i.original_path()).starts_with(&format!("{dir}{}", std::path::MAIN_SEPARATOR)));
             all
@@ -2400,7 +2419,8 @@ mod tests {
 
         /// Where each came from, below the folder, `/`-separated and sorted.
         fn held(&self) -> Option<Vec<String>> {
-            let dir = dunce::canonicalize(&self.0).unwrap().to_string_lossy().len();
+            let Ok(dir) = dunce::canonicalize(&self.0) else { return Some(vec![]) };
+            let dir = dir.to_string_lossy().len();
             let mut all: Vec<String> =
                 self.items().iter().map(|i| i.original_path().to_string_lossy()[dir + 1..].replace('\\', "/")).collect();
             if cfg!(windows) {
@@ -2518,6 +2538,59 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("to/stays/sub/b")).unwrap(), b"bb", "and the copy is whole");
         BROKEN_BINS.lock().unwrap().retain(|d| *d != dir.join("stays"));
         OTHER_DRIVE.lock().unwrap().retain(|d| !d.starts_with(&dir));
+        drop(bin);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A move that fails or is stopped leaves its folders where they were: one still holding
+    /// something is neither removed nor put in the bin, and everything that didn't move is where it was.
+    #[tokio::test]
+    async fn a_stopped_or_failed_merge_move_keeps_what_did_not_move() {
+        let here = this_computer();
+        let dir = scratch("merge-move-test");
+        let bin = Bin(dir.clone());
+        let make = |folder: &str, files: &[&str]| {
+            for f in files {
+                let path = dir.join(folder).join(f);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, f).unwrap();
+            }
+        };
+        let (done, total) = Default::default();
+        let (stop, over) = (AtomicBool::new(false), AtomicBool::new(false));
+        let tick = || stop.store(true, Relaxed);
+        let quiet = Meter::new(&done, &total, &|| {});
+        let stops = Meter::new(&done, &total, &tick).until(&stop, &over);
+        // (Not through `paste`: `Fs::place` gives a name that is free here, so a merge is asked of
+        // `move_tree` directly.)
+        let to = dir.join("to/src").to_string_lossy().into_owned();
+        let from = |name: &str| dir.join(name).join("src").to_string_lossy().into_owned();
+
+        // A child that can't go (a folder of its name is there): the rest goes, it stays, and so do
+        // the folders it is in.
+        make("fail/src", &["a", "b", "sub/x", "sub/c"]);
+        make("to/src", &["b/inside", "sub/c/inside"]);
+        let said = move_tree(&here, &from("fail"), &to, true, &quiet).await.unwrap_err();
+        assert!(said.contains("is a folder there"), "{said}");
+        for kept in ["b", "sub/c"] {
+            assert_eq!(std::fs::read(dir.join("fail/src").join(kept)).unwrap(), kept.as_bytes(), "{kept} stays");
+        }
+        assert!(!dir.join("fail/src/a").exists() && !dir.join("fail/src/sub/x").exists());
+        assert_eq!(std::fs::read(dir.join("to/src/a")).unwrap(), b"a");
+        assert_eq!(std::fs::read(dir.join("to/src/sub/x")).unwrap(), b"sub/x");
+
+        // Stopped after the folders are merged, before the files have moved: nothing is lost.
+        make("stop/src", &["a", "b", "sub/x"]);
+        OTHER_DRIVE.lock().unwrap().push(dir.join("stop"));
+        let said = move_tree(&here, &from("stop"), &to, true, &stops).await.unwrap_err();
+        OTHER_DRIVE.lock().unwrap().retain(|d| *d != dir.join("stop"));
+        assert!(said.contains(STOPPED), "{said}");
+        for kept in ["a", "b", "sub/x"] {
+            assert_eq!(std::fs::read(dir.join("stop/src").join(kept)).unwrap(), kept.as_bytes(), "{kept} stays");
+        }
+        if let Some(held) = bin.held() {
+            assert!(held.is_empty(), "nothing of it went to the bin: {held:?}");
+        }
         drop(bin);
         std::fs::remove_dir_all(&dir).unwrap();
     }
