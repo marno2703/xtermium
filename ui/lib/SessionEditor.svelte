@@ -398,7 +398,11 @@
       {#if c.pin}
         {@const pin = c.pin}
         <!-- What a pin opens: the container by its name, as a place's list gave it, and a shell or the logs. -->
-        <span>{_("Container")}</span><input bind:value={pin.name} spellcheck="false" aria-invalid={!nameOk(pin.name)} />
+        <span>{c.engine === "kubernetes" ? _("Pod or owner") : _("Container")}</span><input bind:value={pin.name} placeholder={c.engine === "kubernetes" ? "deployment/web" : ""} spellcheck="false" aria-invalid={!nameOk(pin.name)} />
+        {#if c.engine === "kubernetes"}
+          <!-- An owner (deployment/web, statefulset/db, daemonset/agent, job/x) opens its first ready pod, each time it opens; pod/NAME is one pod. -->
+          <span>{_("Container in it")}</span><input bind:value={() => pin.container ?? "", (v) => (pin.container = v)} placeholder={_("the only one")} spellcheck="false" />
+        {/if}
         <span>{_("Opens")}</span>
         <div class="seg">
           <button class:selected={pin.open !== "logs"} aria-pressed={pin.open !== "logs"} onclick={() => (pin.open = "shell")}>{_("Shell")}</button>

@@ -90,6 +90,8 @@ Containers of a Containers session (Docker; a session by name, folder/name or id
                                          (run, read, type and key work in it as in any terminal)
   xtermium container <session> <name> start|stop|restart
                                          stop and restart always ask the person at the screen first
+                                         (a Kubernetes pod: --namespace <ns> --container <name>; it has no start or stop,
+                                         and restart restarts the Deployment, StatefulSet or DaemonSet that owns it)
 
 For the person at the screen
   xtermium edit-tab <tab> [--name <name>] [--color <#rrggbb>] [--window <name|new>]
@@ -189,6 +191,7 @@ fn options(cmd: &str) -> &'static [&'static str] {
         "handoff-save" => &["--dir", "--for", "--text"],
         "files" => &["--limit"],
         "containers" => &["--grep", "--limit"],
+        "container" => &["--container", "--namespace"],
         "open" => &["--shell", "--dir", "--address", "--url", "--window"],
         "run" => &["--until", "--wait", "--lines", "--grep"],
         "read" => &["--lines", "--from", "--grep"],
@@ -204,7 +207,7 @@ fn options(cmd: &str) -> &'static [&'static str] {
     }
 }
 /// Flags that take a value; every other `--flag` is on or off.
-const VALUED: &[&str] = &["--wait", "--lines", "--until", "--timeout", "--out", "--max-width", "--region", "--at", "--address", "--url", "--dir", "--chars", "--text", "--grep", "--from", "--limit", "--folder", "--query", "--window", "--name", "--color", "--for"];
+const VALUED: &[&str] = &["--wait", "--lines", "--until", "--timeout", "--out", "--max-width", "--region", "--at", "--address", "--url", "--dir", "--chars", "--text", "--grep", "--from", "--limit", "--folder", "--query", "--window", "--name", "--color", "--for", "--container", "--namespace"];
 
 fn parse(args: &[String]) -> Option<Result<Call, String>> {
     let cmd = args.first()?.as_str();
@@ -284,7 +287,13 @@ fn parse(args: &[String]) -> Option<Result<Call, String>> {
             // The session and the name are one word each: quote one that has spaces.
             "container" => {
                 let [session, name, action] = plain.as_slice() else { return Err("give a session, a container's name and shell, logs, start, stop or restart (quote a name that has spaces)".into()) };
-                ("container", json!({ "session": session, "name": name, "action": action }))
+                let mut a = json!({ "session": session, "name": name, "action": action });
+                for (flag, key) in [("--container", "container"), ("--namespace", "namespace")] {
+                    if let Some(v) = value(flag)? {
+                        a[key] = json!(v);
+                    }
+                }
+                ("container", a)
             }
             "handoff" => ("handoffs", json!({ "id": words(0, "a handoff's id (see `xtermium handoffs`)")? })),
             "handoffs" | "handoff-save" => {
@@ -617,6 +626,10 @@ mod tests {
         assert_eq!(p("containers Lab web").unwrap().unwrap(), ("containers", json!({ "session": "Lab web" })));
         assert!(p("containers").unwrap().is_err());
         assert_eq!(p("container web api stop").unwrap().unwrap(), ("container", json!({ "session": "web", "name": "api", "action": "stop" })));
+        assert_eq!(
+            p("container web web-1 shell --namespace shop --container sidecar").unwrap().unwrap(),
+            ("container", json!({ "session": "web", "name": "web-1", "action": "shell", "container": "sidecar", "namespace": "shop" }))
+        );
         assert!(p("container web api").unwrap().is_err() && p("container web").unwrap().is_err() && p("container web api stop now").unwrap().is_err());
         assert!(USAGE.contains("xtermium containers <session>") && USAGE.contains("xtermium container <session> <name> start|stop|restart"));
         assert_eq!(p("tunnel stop db").unwrap().unwrap(), ("tunnel_stop", json!({ "name": "db" })));

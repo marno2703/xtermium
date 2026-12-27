@@ -869,7 +869,33 @@ pub async fn exec_pty(
     sink: impl FnMut(&[u8]),
 ) -> Result<()> {
     let line = words.iter().map(|w| quoted(w)).collect::<Vec<_>>().join(" ");
-    session(ssh, Some(line), term, size, prompt, link, rx, sink).await
+    session(ssh, Some(Cmd::Line(line)), term, size, prompt, link, rx, sink).await
+}
+
+/// What a program to run is worked out from, once the connection is up: it is given the connection (to ask the server
+/// something first, on a channel of its own) and answers with the words to run.
+pub type Late = Box<dyn FnOnce(Arc<Conn>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<String>>> + Send>> + Send>;
+
+/// What a session runs in place of the shell.
+enum Cmd {
+    Line(String),
+    Late(Late),
+}
+
+/// [`exec_pty`] for a program that is chosen on the connection that runs it (a pod that is ready now): `late` is asked
+/// once the connection is up, so a person is asked for a password or a host key once, not twice. Its error is the tab's.
+#[allow(clippy::too_many_arguments)]
+pub async fn exec_pty_late(
+    ssh: &config::Ssh,
+    late: Late,
+    term: &str,
+    size: (u16, u16),
+    prompt: &Prompter,
+    link: Arc<Mutex<Link>>,
+    rx: UnboundedReceiver<Ctl>,
+    sink: impl FnMut(&[u8]),
+) -> Result<()> {
+    session(ssh, Some(Cmd::Late(late)), term, size, prompt, link, rx, sink).await
 }
 
 /// What a program run by [`exec_pty`] ended with when that wasn't 0, and the last of what it printed.
@@ -891,7 +917,7 @@ impl std::error::Error for Ended {}
 #[allow(clippy::too_many_arguments)]
 async fn session(
     ssh: &config::Ssh,
-    command: Option<String>,
+    command: Option<Cmd>,
     term: &str,
     size: (u16, u16),
     prompt: &Prompter,
@@ -937,6 +963,11 @@ async fn session(
                 }
             }
         }))
+    };
+    let command = match command {
+        Some(Cmd::Late(late)) => Some(late(conn.clone()).await?.iter().map(|w| quoted(w)).collect::<Vec<_>>().join(" ")),
+        Some(Cmd::Line(line)) => Some(line),
+        None => None,
     };
     let ch = conn.handle.channel_open_session().await?;
     ch.request_pty(false, term, size.0 as u32, size.1 as u32, 0, 0, &[]).await?;

@@ -507,11 +507,6 @@
       .slice(0, 5),
   );
   function open(session: Session, from?: Tab): number | undefined {
-    // A pinned container is a terminal tab; a place is a list, for Docker and Podman so far.
-    if (session.kind.type === "containers" && !session.kind.pin && session.kind.engine === "kubernetes") {
-      toast(_("{engine} places can't be opened yet.", { engine: ENGINES.find(([e]) => e === (session.kind as { engine: string }).engine)?.[1] ?? "" }));
-      return;
-    }
     siteIcon(session);
     // A file on a server is read over that session's tab: it opens first when it isn't open.
     if (session.kind.type === "file" && session.kind.session) {

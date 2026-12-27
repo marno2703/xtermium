@@ -20,17 +20,26 @@ export type Item = {
   containers: string[];
   namespace: string;
   restarts: number;
+  /** A pod's ready containers of all of them (`1/2`). */
+  ready: string;
+  /** A pod's owner as `kind/name` (`deployment/web`), "" for a bare pod. */
+  owner: string;
+  /** The containers of a pod whose logs can be read; `containers` are those a shell can open. */
+  logged: string[];
 };
 /** `actionable[i]` is whether `items[i]` may be acted on (its name is one the program takes). */
-export type Listed = { items: Item[]; actionable: boolean[]; context: string; said: string };
+/** `namespace` is the one a Kubernetes list was read in ("" every one). */
+export type Listed = { items: Item[]; actionable: boolean[]; context: string; namespace: string; said: string };
+/** What the context picker offers: the kubeconfig's contexts and the one in use. */
+export type Choices = { contexts: string[]; current: string };
 /** What an action is done to (src/containers.rs `Target`). */
-export type Target = { kind: Item["kind"]; name: string; id?: string; container?: string; namespace?: string; elsewhere?: string };
+export type Target = { kind: Item["kind"]; name: string; id?: string; container?: string; namespace?: string; elsewhere?: string; owner?: string };
 
-/** What a row is called among the others: a container and a service may share a name. */
-export const rowKey = (i: Item) => `${i.kind}/${i.name}`;
+/** What a row is called among the others: a container and a service may share a name, and a pod's name is its namespace's. */
+export const rowKey = (i: Item) => (i.namespace ? `${i.kind}/${i.namespace}/${i.name}` : `${i.kind}/${i.name}`);
 
 /** The target of an action: the row as the list gave it. A Swarm task that runs on another node says which. */
-export const targetOf = (i: Item): Target => ({ kind: i.kind, id: i.id, name: i.name, container: "", namespace: i.namespace, elsewhere: i.kind === "task" && !i.here ? i.node : "" });
+export const targetOf = (i: Item): Target => ({ kind: i.kind, id: i.id, name: i.name, container: "", namespace: i.namespace, elsewhere: i.kind === "task" && !i.here ? i.node : "", owner: i.owner });
 
 export type Phase = "running" | "paused" | "restarting" | "stopped";
 /** What a container is doing, from the words its engine gave: a paused one is `running: false` too. */
@@ -48,7 +57,7 @@ export function tone(i: Item): Tone {
   if (i.kind === "service") {
     const m = /(\d+)(?: of |\/)(\d+)/.exec(i.state);
     // a job runs to its end: no count of it says whether it is well
-    if (!m || /^replicated-job/.test(i.state)) return "off";
+    if (!m || /^(replicated|global)-job/.test(i.state)) return "off";
     const [up, want] = [Number(m[1]), Number(m[2])];
     return up === want ? (want > 0 ? "ok" : "off") : up > 0 ? "warn" : "error";
   }
@@ -57,12 +66,22 @@ export function tone(i: Item): Tone {
     if (/^(failed|rejected|orphaned)\b/i.test(i.state)) return "error";
     return /^(shutdown|complete|remove)\b/i.test(i.state) ? "off" : "warn";
   }
+  if (i.kind === "pod") {
+    if (i.running) return "ok";
+    if (/^(Completed|Succeeded)$/.test(i.state)) return "off";
+    // what is only on its way (not ready yet, being made or deleted) is not what is wrong
+    if (/^(Running|Pending|ContainerCreating|PodInitializing|Terminating|Init:\d+\/\d+)$/.test(i.state)) return "warn";
+    return /BackOff|Err|Error|OOMKilled|Evicted|Failed|Unknown|CreateContainer|Init:/i.test(i.state) ? "error" : "warn";
+  }
   const p = phase(i);
   if (p === "running") return "ok";
   if (p !== "stopped") return "warn";
   const code = /^exited \((\d+)\)/i.exec(i.state)?.[1];
   return (code !== undefined && code !== "0") || /^dead\b/i.test(i.state) ? "error" : "off";
 }
+
+/** Whether `kubectl rollout restart` takes the owner (`kind/name`): a Deployment, a StatefulSet or a DaemonSet. */
+export const restartable = (owner: string) => /^(deployment|statefulset|daemonset)\//.test(owner);
 
 export type Offer = { shell: boolean; logs: boolean; start: boolean; stop: boolean; restart: boolean; details: boolean; pin: boolean };
 
@@ -78,6 +97,8 @@ export function offers(i: Item, actionable: boolean): Offer {
   if (!actionable) return none;
   if (i.kind === "service") return { ...none, logs: true, details: true };
   if (i.kind === "task") return { ...none, shell: i.here && i.running && !!i.id, logs: i.here && !!i.id };
+  // A pod: a shell where a container runs, logs where one ran, and a restart for what its owner can do (there is no start or stop).
+  if (i.kind === "pod") return { ...none, shell: i.containers.length > 0, logs: i.logged.length > 0, restart: restartable(i.owner), details: true, pin: true };
   if (i.kind !== "container") return none;
   const p = phase(i);
   return { shell: p === "running", logs: true, start: p === "stopped", stop: p !== "stopped", restart: p !== "stopped", details: true, pin: true };
@@ -90,14 +111,14 @@ export type Row = { item: Item; at: number; head: string | null; swarm?: boolean
 
 const order = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
-/** The rows to show: those holding every word of `query` (in name, image, state, group or node, in any
+/** The rows to show: those holding every word of `query` (in name, image, state, group, node, namespace or owner, in any
  *  case), the group of no name first and then the others as they came, each with the running first
  *  and then by name, so a poll doesn't shuffle them. A Swarm's services come after the containers, each
  *  with its tasks under it (a task's group is its service): a service stays while one of its tasks matches. */
 export function rows(items: Item[], query: string): Row[] {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   const holds = (i: Item) => {
-    const hay = `${i.name} ${i.image} ${i.state} ${i.group} ${i.node}`.toLowerCase();
+    const hay = `${i.name} ${i.image} ${i.state} ${i.group} ${i.node} ${i.namespace} ${i.owner}`.toLowerCase();
     return words.every((w) => hay.includes(w));
   };
   const all = items.map((item, at) => ({ item, at })).filter(({ item: i }) => i.kind !== "service" && i.kind !== "task" && holds(i));
@@ -124,19 +145,30 @@ export function rows(items: Item[], query: string): Row[] {
 /** The unsaved session a shell or logs tab runs: the place's own, as a pin of `item`, named
  *  `<item> · <place>` (a Swarm service is pinned as `service/<name>`: no container's name has a slash). It carries `context`, the one the list it was clicked in came with, so it goes where
  *  that list came from, unless the place names a context itself. */
-export function pinned(place: Session, item: Item, open: "shell" | "logs", context: string): Session {
+export function pinned(place: Session, item: Item, open: "shell" | "logs", context: string, container = ""): Session {
   const { id: _id, folder: _folder, notes: _notes, modified: _modified, ...rest } = structuredClone(place);
   if (rest.kind.type !== "containers") throw new Error("not a Containers session");
-  return { ...rest, id: "", folder: "", notes: "", name: `${item.name} · ${place.name}`, kind: { ...rest.kind, context: rest.kind.context || context, pin: { name: item.kind === "service" ? `service/${item.name}` : item.name, open } } };
+  // A pod is held by its uid, so one made again under the name is another (the tab says so); the pod's own namespace is the
+  // tab's, whatever the place lists.
+  const kube = item.kind === "pod";
+  const name = item.kind === "service" ? `service/${item.name}` : kube ? `pod/${item.name}@${item.id}` : item.name;
+  const pin = { name, ...(container ? { container } : {}), open };
+  return { ...rest, id: "", folder: "", notes: "", name: `${item.name} · ${place.name}`, // (A pod goes where the list it was clicked in was read, which a picker may have moved off the place's own context.)
+    kind: { ...rest.kind, context: kube ? context || rest.kind.context : rest.kind.context || context, ...(kube ? { namespace: item.namespace } : {}), pin } };
 }
 
 /** "Pin as a session": the session a click on Shell would open, saved. It lands beside the place's own
  *  (its folder, "" for a place that was opened without being saved), named after the container, or as
  *  Duplicate names a copy when that name is taken there (`copy(name, n)`: n is 1, then 2, 3…). It has no id:
  *  the page gives it one. A pin stands on its own fields, so it opens whatever happens to the place's session. */
-export function pinSession(place: Session, item: Item, context: string, taken: Session[], copy: (name: string, n: number) => string): Session {
-  const s = pinned(place, item, "shell", context);
-  return { ...s, name: freeName(item.name, place.folder, taken, copy), folder: place.folder };
+export function pinSession(place: Session, item: Item, context: string, taken: Session[], copy: (name: string, n: number) => string, container = ""): Session {
+  const s = pinned(place, item, "shell", context, container);
+  // A pod that an owner rolls, or a Job, is pinned as that owner (the first pod of it that is ready is opened, now and at every
+  // Reconnect); any other pod by its name.
+  const owned = item.kind === "pod" && /^(deployment|statefulset|daemonset|job)\//.test(item.owner);
+  if (item.kind === "pod" && s.kind.type === "containers" && s.kind.pin) s.kind.pin.name = owned ? item.owner : `pod/${item.name}`;
+  const name = owned ? item.owner.split("/").slice(1).join("/") : item.name;
+  return { ...s, name: freeName(name, place.folder, taken, copy), folder: place.folder };
 }
 
 /** `name` if no session of `folder` has it, else the first copy's name that is free: as Duplicate names them. */

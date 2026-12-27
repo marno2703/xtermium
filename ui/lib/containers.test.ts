@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Session } from "./api.ts";
-import { listTakes, nameOk, offers, phase, pinned, pinSession, placeFor, polls, rowKey, rows, targetOf, tone, type Item } from "./containers.ts";
+import { listTakes, nameOk, offers, phase, pinned, pinSession, placeFor, polls, restartable, rowKey, rows, targetOf, tone, type Item } from "./containers.ts";
 
 const item = (name: string, more: Partial<Item> = {}): Item => ({
   kind: "container",
@@ -17,6 +17,9 @@ const item = (name: string, more: Partial<Item> = {}): Item => ({
   containers: [],
   namespace: "",
   restarts: 0,
+  ready: "",
+  owner: "",
+  logged: [],
   ...more,
 });
 const names = (r: { item: Item }[]) => r.map((x) => x.item.name);
@@ -80,7 +83,8 @@ test("a name docker wouldn't take, and anything that isn't a container, a servic
   const none = { shell: false, logs: false, start: false, stop: false, restart: false, details: false, pin: false };
   assert.deepEqual(offers(item("web; rm -rf /"), false), none);
   assert.deepEqual(offers(item("web; rm -rf /", { kind: "service" }), false), none);
-  assert.deepEqual(offers(item("web", { kind: "pod" }), true), none);
+  assert.deepEqual(offers(item("web", { kind: "pod" }), false), none);
+  assert.deepEqual(offers({ ...item("web"), kind: "nothing" as Item["kind"] }, true), none);
 });
 
 const service = (name: string, more: Partial<Item> = {}) => item(name, { kind: "service", id: "gre8zmeb0hse", state: "3 of 3 replicas", ...more });
@@ -147,6 +151,7 @@ test("a service and a task are told by their replicas and their words", () => {
   assert.equal(tone(service("a", { state: "global: 3/3" })), "ok", "a global service's own words");
   assert.equal(tone(service("a", { state: "global: 2/3" })), "warn");
   assert.equal(tone(service("a", { state: "replicated-job: 0/1 (0/1 completed)" })), "off", "a job has run or it hasn't");
+  assert.equal(tone(service("a", { state: "global-job: 0/3 (0/3 completed)" })), "off", "nor does a global job's count say it is unwell");
   assert.equal(tone(task("a.1.x", "a")), "ok");
   assert.equal(tone(task("a.1.x", "a", { running: false, state: "Failed 3 seconds ago: task: non-zero exit (1)" })), "error");
   assert.equal(tone(task("a.1.x", "a", { running: false, state: "Rejected 1 second ago" })), "error");
@@ -283,4 +288,93 @@ test("only a container the program would take can be pinned: not a Swarm service
   assert.ok(offers(item("web", { running: false, state: "Exited (0) 1 hour ago" }), true).pin, "a stopped one can be pinned: its shell fails with Docker's words until it is up");
   assert.ok(!offers(item("web"), false).pin);
   for (const kind of ["service", "task"] as const) assert.ok(!offers(item("web", { kind }), true).pin, kind);
+});
+
+// ---- Kubernetes (task 8): pods, as the real cluster's list reads them
+
+const pod = (name: string, more: Partial<Item> = {}) =>
+  item(name, { kind: "pod", id: `uid-${name}`, namespace: "shop", state: "Running", ready: "1/1", owner: "deployment/web", group: "Deployment web · shop", containers: ["web"], logged: ["web"], image: "busybox:1.36", ...more });
+
+test("a pod offers a shell where a container runs, logs where one ran, details always, and a restart to what rolls", () => {
+  const up = offers(pod("web-1"), true);
+  assert.deepEqual([up.shell, up.logs, up.details, up.restart, up.pin, up.start, up.stop], [true, true, true, true, true, false, false], "Kubernetes has no start or stop");
+  // Completed: its logs, no shell. Pending with no node, or an image that can't be pulled: neither, and its description says why
+  const done = offers(pod("migrate", { running: false, state: "Completed", ready: "0/1", owner: "job/migrate", containers: [] }), true);
+  assert.deepEqual([done.shell, done.logs, done.details, done.restart], [false, true, true, false], "a Job runs once");
+  const stuck = offers(pod("stuck", { running: false, state: "Pending", ready: "0/1", owner: "", containers: [], logged: [] }), true);
+  assert.deepEqual([stuck.shell, stuck.logs, stuck.details, stuck.restart, stuck.pin], [false, false, true, false, true]);
+  // a crash loop between two runs: the last run's logs, no shell; Terminating: logs, no shell
+  assert.deepEqual([offers(pod("c", { running: false, state: "CrashLoopBackOff", containers: [] }), true).shell, offers(pod("c", { running: false, state: "CrashLoopBackOff", containers: [] }), true).logs], [false, true]);
+  assert.equal(offers(pod("t", { running: false, state: "Terminating", containers: [] }), true).shell, false);
+  // only the three owners kubectl rolls
+  for (const [owner, can] of [["deployment/web", true], ["statefulset/db", true], ["daemonset/agent", true], ["job/migrate", false], ["replicaset/web-x", false], ["cronjob/x", false], ["", false]] as const) {
+    assert.equal(restartable(owner), can, owner);
+    assert.equal(offers(pod("p", { owner }), true).restart, can, owner);
+  }
+  // a name the program wouldn't take offers nothing
+  assert.deepEqual(Object.values(offers(pod("web; rm"), false)), [false, false, false, false, false, false, false]);
+});
+
+test("the same pod name in two namespaces is two rows, each with its own namespace to the backend", () => {
+  const [a, b] = [pod("solo", { namespace: "shop", id: "u1", owner: "", group: "" }), pod("solo", { namespace: "lab", id: "u2", owner: "", group: "" })];
+  assert.notEqual(rowKey(a), rowKey(b));
+  assert.deepEqual(names(rows([a, b], "")), ["solo", "solo"]);
+  assert.deepEqual(names(rows([a, b], "lab")), ["solo"], "the namespace is in the search");
+  assert.equal(targetOf(b).namespace, "lab");
+  assert.equal(targetOf(b).id, "u2", "the uid: the row clicked, and no other pod made again under its name");
+  assert.equal(targetOf(pod("web-1")).owner, "deployment/web");
+  // a container's keys don't change: no namespace in them
+  assert.equal(rowKey(item("web")), "container/web");
+});
+
+test("pods are grouped by their owner, bare pods first with no heading", () => {
+  const all = [pod("web-b"), pod("solo", { owner: "", group: "" }), pod("db-0", { owner: "statefulset/db", group: "StatefulSet db · shop" }), pod("web-a")];
+  const r = rows(all, "");
+  assert.deepEqual(names(r), ["solo", "web-a", "web-b", "db-0"]);
+  assert.deepEqual(r.map((x) => x.head), [null, "Deployment web · shop", null, "StatefulSet db · shop"]);
+  assert.deepEqual(names(rows(all, "statefulset")), ["db-0"], "the owner is in the search");
+});
+
+test("a pod's state is told by its words and its tone sums them up", () => {
+  const tones = (s: string, running = false) => tone(pod("x", { state: s, running }));
+  assert.equal(tones("Running", true), "ok");
+  assert.equal(tones("Running"), "warn", "running and not ready");
+  for (const s of ["Pending", "ContainerCreating", "Init:0/1", "PodInitializing", "Terminating"]) assert.equal(tones(s), "warn", s);
+  for (const s of ["CrashLoopBackOff", "ImagePullBackOff", "ErrImagePull", "Error", "OOMKilled", "Evicted", "Init:CrashLoopBackOff", "Init:Error", "CreateContainerConfigError", "Failed"]) assert.equal(tones(s), "error", s);
+  for (const s of ["Completed", "Succeeded"]) assert.equal(tones(s), "off", s);
+});
+
+test("a pod's tab goes to the cluster of the list it was clicked in, even where the place names another context", () => {
+  const ctx = (s: Session) => (s.kind as { context: string }).context;
+  const kube = place({ engine: "kubernetes", on: "", context: "saved" });
+  assert.equal(ctx(pinned(kube, pod("web-1"), "shell", "picked")), "picked", "this tab's picker chose it");
+  assert.equal(ctx(pinned(kube, pod("web-1"), "shell", "saved")), "saved");
+  assert.equal(ctx(pinned(place({ context: "saved" }), item("web"), "shell", "other")), "saved", "Docker keeps the place's own");
+});
+
+test("a shell or logs tab of a pod is pinned by its uid, in the pod's namespace, with the container asked for", () => {
+  const kube = place({ engine: "kubernetes", on: "", context: "", namespace: "" });
+  const s = pinned(kube, pod("web-1", { namespace: "lab" }), "shell", "xtm8", "web");
+  assert.deepEqual(s.kind, { type: "containers", engine: "kubernetes", on: "", context: "xtm8", namespace: "lab", program: "", shell: "zsh", pin: { name: "pod/web-1@uid-web-1", container: "web", open: "shell" } });
+  assert.equal(s.name, "web-1 · Docker on web1");
+  // the namespace of the place is the list's when no pod is named: a place of one namespace keeps it
+  assert.equal((pinned(place({ engine: "kubernetes", namespace: "shop" }), pod("web-1", { namespace: "shop" }), "logs", "c").kind as { namespace: string }).namespace, "shop");
+  // no container key when there is none to name
+  assert.ok(!("container" in (pinned(kube, pod("web-1"), "logs", "c").kind as { pin: object }).pin));
+});
+
+test("Pin as a session names the owner when it rolls or is a Job, so it opens a pod that is ready then; else the pod", () => {
+  const kube = place({ engine: "kubernetes", on: "", context: "" });
+  const pin = (i: Item, container = "") => (pinSession(kube, i, "xtm8", [], copy, container).kind as { pin: { name: string; container?: string }; namespace: string }).pin;
+  assert.deepEqual(pin(pod("web-1"), "web"), { name: "deployment/web", container: "web", open: "shell" });
+  assert.equal(pin(pod("db-0", { owner: "statefulset/db" })).name, "statefulset/db");
+  assert.equal(pin(pod("agent-x", { owner: "daemonset/agent" })).name, "daemonset/agent");
+  assert.equal(pin(pod("migrate-x", { owner: "job/migrate" })).name, "job/migrate");
+  assert.equal(pin(pod("solo", { owner: "" })).name, "pod/solo", "a bare pod by its name: made again, it is the same pin");
+  assert.equal(pin(pod("w", { owner: "replicaset/x" })).name, "pod/w");
+  const s = pinSession(kube, pod("web-1", { namespace: "lab" }), "xtm8", [], copy);
+  assert.equal(s.name, "web", "named after what it opens");
+  assert.equal((s.kind as { namespace: string }).namespace, "lab");
+  assert.equal(pinSession(kube, pod("solo", { owner: "" }), "xtm8", [], copy).name, "solo");
+  assert.equal(pinSession(kube, pod("web-1"), "xtm8", [saved("web", "prod")], copy).name, "web (copy)");
 });

@@ -1,0 +1,72 @@
+Name:             initing
+Namespace:        shop
+Priority:         0
+Service Account:  default
+Node:             abded850262c/172.17.0.2
+Start Time:       Sun, 27 Dec 2026 06:41:30 +0200
+Labels:           <none>
+Annotations:      <none>
+Status:           Pending
+IP:               10.42.0.13
+IPs:
+  IP:  10.42.0.13
+Init Containers:
+  wait-for-db:
+    Container ID:  containerd://9d17b7cd9619d9387e61f41e436ade435e1aaf2c775cf0c8d3c5b39ef257f975
+    Image:         busybox:1.36
+    Image ID:      docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
+    Port:          <none>
+    Host Port:     <none>
+    Command:
+      sh
+      -c
+      echo waiting for db; sleep 3600
+    State:          Running
+      Started:      Sun, 27 Dec 2026 06:41:30 +0200
+    Ready:          False
+    Restart Count:  0
+    Environment:    <none>
+    Mounts:
+      /var/run/secrets/kubernetes.io/serviceaccount from kube-api-access-rwxbh (ro)
+Containers:
+  app:
+    Container ID:  
+    Image:         busybox:1.36
+    Image ID:      
+    Port:          <none>
+    Host Port:     <none>
+    Command:
+      sleep
+      3600
+    State:          Waiting
+      Reason:       PodInitializing
+    Ready:          False
+    Restart Count:  0
+    Environment:    <none>
+    Mounts:
+      /var/run/secrets/kubernetes.io/serviceaccount from kube-api-access-rwxbh (ro)
+Conditions:
+  Type                        Status
+  PodReadyToStartContainers   True 
+  Initialized                 False 
+  Ready                       False 
+  ContainersReady             False 
+  PodScheduled                True 
+Volumes:
+  kube-api-access-rwxbh:
+    Type:                    Projected (a volume that contains injected data from multiple sources)
+    TokenExpirationSeconds:  3607
+    ConfigMapName:           kube-root-ca.crt
+    Optional:                false
+    DownwardAPI:             true
+QoS Class:                   BestEffort
+Node-Selectors:              <none>
+Tolerations:                 node.kubernetes.io/not-ready:NoExecute op=Exists for 300s
+                             node.kubernetes.io/unreachable:NoExecute op=Exists for 300s
+Events:
+  Type    Reason     Age   From               Message
+  ----    ------     ----  ----               -------
+  Normal  Scheduled  13m   default-scheduler  Successfully assigned shop/initing to abded850262c
+  Normal  Pulled     13m   kubelet            spec.initContainers{wait-for-db}: Container image "busybox:1.36" already present on machine and can be accessed by the pod
+  Normal  Created    13m   kubelet            spec.initContainers{wait-for-db}: Container created
+  Normal  Started    13m   kubelet            spec.initContainers{wait-for-db}: Container started

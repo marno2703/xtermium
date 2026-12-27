@@ -90,6 +90,10 @@ pub struct Target {
 /// A host and port as compared: `norm`alised.
 type Place = (String, u16);
 
+/// What stands for a Kubernetes cluster whose address couldn't be read: no host is that, and a place with it takes the
+/// strictest rule of every saved session (`World::rule`), which is the stricter way.
+const UNKNOWN: &str = "?cluster";
+
 /// Whether two places are one, or one is a bucket (`bucket@host`) of the server the other names
 /// (`host`, a session with no bucket, which reaches every bucket its key sees): a rule on either holds for both.
 /// Two buckets of one server don't overlap.
@@ -203,10 +207,15 @@ impl World<'_> {
                 .collect(),
             Kind::Files { target, jump, .. } => direct(&target.host, target.port, jump.clone().or_else(|| self.store.endpoint_gateway(target))),
             // A place on a server is that server's; on this computer, or with its server gone, it has none of its own (yet).
-            Kind::Containers { on, .. } => match self.store.sessions.iter().find(|s| !on.is_empty() && s.id == *on) {
-                Some(Session { kind: server @ Kind::Ssh(_), .. }) => self.places(server),
-                _ => vec![],
-            },
+            Kind::Containers { on, .. } => {
+                let mut v = match self.store.sessions.iter().find(|s| !on.is_empty() && s.id == *on) {
+                    Some(Session { kind: server @ Kind::Ssh(_), .. }) => self.places(server),
+                    _ => vec![],
+                };
+                // A cluster is its API server too, wherever kubectl runs; one that can't be read is every place.
+                v.extend(cluster_place(kind));
+                v
+            }
             Kind::Shell { .. } | Kind::Agent { .. } | Kind::File { .. } => vec![],
         };
         let mut i = 0;
@@ -222,6 +231,7 @@ impl World<'_> {
     /// `address`, but a place on a server shows the server.
     fn address(&self, kind: &Kind) -> String {
         match kind {
+            Kind::Containers { engine: crate::config::Engine::Kubernetes, .. } => cluster_words(kind),
             Kind::Containers { on, .. } => match self.store.sessions.iter().find(|s| !on.is_empty() && s.id == *on) {
                 Some(Session { kind: server @ Kind::Ssh(_), .. }) => address(server),
                 _ => address(kind),
@@ -238,9 +248,11 @@ impl World<'_> {
         let own = own.map_or(AgentRule::Default, |s| self.saved().find(|x| !s.id.is_empty() && x.id == s.id).map_or(s.agent_rule, |x| x.agent_rule));
         let default = if self.default == AgentRule::Default { AgentRule::Read } else { self.default };
         let own = if own == AgentRule::Default { default } else { own };
+        // A place that can't say where it is (a cluster whose address wasn't read) is every place.
+        let anywhere = places.iter().any(|p| p.0 == UNKNOWN);
         self.saved()
             .filter(|s| s.agent_rule > own && s.agent_rule != AgentRule::Default)
-            .filter(|s| self.places(&s.kind).iter().any(|p| places.iter().any(|q| overlap(p, q))))
+            .filter(|s| anywhere || self.places(&s.kind).iter().any(|p| places.iter().any(|q| overlap(p, q))))
             .map(|s| s.agent_rule)
             .fold(own, AgentRule::max)
     }
@@ -398,6 +410,35 @@ impl World<'_> {
     }
 }
 
+/// The API server of a Kubernetes place's cluster, as `config view` read it (`containers::cluster_known`): its host and
+/// port, or `UNKNOWN` when that isn't known (not read yet, or it couldn't be). None for any other place.
+fn cluster_place(kind: &Kind) -> Option<Place> {
+    let key = crate::containers::kind_key(kind)?;
+    Some(match crate::containers::cluster_known(&key) {
+        Some(Ok((host, port))) => (norm(&host), port),
+        _ => (UNKNOWN.into(), 0),
+    })
+}
+
+/// A Kubernetes place's address as the person is told it: where its cluster is, or that nobody knows and why the rule is
+/// the strictest of all.
+fn cluster_words(kind: &Kind) -> String {
+    let base = address(kind);
+    let Some(key) = crate::containers::kind_key(kind) else { return base };
+    match crate::containers::cluster_known(&key) {
+        Some(Ok((host, port))) => format!("{base} → {host}:{port}"),
+        Some(Err(e)) => format!("{base} (the cluster's address couldn't be read, so the strictest rule of any session holds: {})", visible(&cut_words(&e, 120), false)),
+        None => format!("{base} (the cluster's address isn't known yet, so the strictest rule of any session holds)"),
+    }
+}
+
+fn cut_words(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.into(),
+    }
+}
+
 /// Characters that don't show, or that show something else than what is there: bidirectional
 /// controls, zero-width ones, tags, and spaces that aren't a space.
 pub(crate) fn hidden(c: char) -> bool {
@@ -431,7 +472,9 @@ fn detail(tool: &str, args: &Value) -> String {
         let text = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or_default();
         let line = |label: &str, v: String| if v.is_empty() { String::new() } else { format!("\n{label}: {v}") };
         let id: String = text("id").chars().take(12).collect();
-        return visible(&format!("{} {}{}{}{}{}", text("action"), text("name"), line("image", text("image").into()), line("state", text("state").into()), line("id", id), line("context", text("context").into())), false);
+        // A Kubernetes pod: where it is, what owns it (a restart goes to that), and the container a shell or logs open in.
+        let kube = format!("{}{}{}", line("namespace", text("namespace").into()), line("owner", text("owner").into()), line("container", text("container").into()));
+        return visible(&format!("{} {}{}{}{}{}{}", text("action"), text("name"), line("image", text("image").into()), line("state", text("state").into()), line("id", id), kube, line("context", text("context").into())), false);
     }
     let only = match tool {
         "run" => "command",
@@ -695,6 +738,15 @@ fn look(handle: &AppHandle, tool: &str, args: &Value) -> Result<(Vec<Target>, Ve
             None => drop(crate::web::opened_as(handle, id).map(|t| tabs.insert(id, t))),
         }
     }
+    // A Kubernetes place counts as its cluster's API server, which `kubectl config view` says (it starts nothing that signs in,
+    // and is read once in five minutes for each place). The programs run before the rules decide; only those of sessions
+    // that are saved or have a tab are run, never one a call carries. A place on a server is read by its own tab.
+    let kinds: Vec<Kind> = {
+        let (store, rest) = (app.store.lock().unwrap(), app.rest.lock().unwrap());
+        let saved = store.sessions.iter().chain(&rest.sessions).chain(rest.workspaces.iter().flat_map(|w| &w.data.sessions));
+        saved.map(|s| &s.kind).chain(tabs.values().map(|(s, _)| &s.kind)).filter(|k| crate::containers::kind_key(k).is_some()).cloned().collect()
+    };
+    kinds.iter().for_each(crate::containers::prime_here);
     let (default, grants) = {
         let s = app.settings.lock().unwrap();
         (s.agent_rule, s.agent_grants.clone())
@@ -1014,6 +1066,76 @@ mod tests {
         assert_eq!(w.session(Some(&s), &s).host, "db1.example:22");
         let s = named("local", place(""), Same);
         assert_eq!(w.session(Some(&s), &s).host, "docker");
+    }
+
+    fn kube(on: &str, context: &str, program: &str) -> Kind {
+        Kind::Containers {
+            engine: crate::config::Engine::Kubernetes,
+            on: on.into(),
+            context: context.into(),
+            namespace: String::new(),
+            program: crate::config::Portable::One(program.into()),
+            shell: String::new(),
+            pin: None,
+            via: None,
+        }
+    }
+
+    /// A Kubernetes place is also its cluster's API server, wherever kubectl runs: the strictest rule of any session that
+    /// reaches that host and port holds, an SSH session to it, another place of the same cluster, but not another port.
+    /// A cluster whose address can't be read counts as every place, the stricter way, and says so.
+    #[test]
+    fn a_cluster_is_a_place() {
+        use crate::containers::{cluster_set, kind_key};
+        let (rest, none) = (Store::default(), Tabs::new());
+        let (a, b, lost) = (kube("", "prod", "xtm-ct8-guard-a"), kube("", "other-name", "xtm-ct8-guard-b"), kube("", "gone", "xtm-ct8-guard-c"));
+        cluster_set(&kind_key(&a).unwrap(), Ok(("10.0.0.5".into(), 6443)));
+        cluster_set(&kind_key(&b).unwrap(), Ok(("10.0.0.5".into(), 6443)));
+        cluster_set(&kind_key(&lost).unwrap(), Err("couldn't read the cluster's address: error: current-context must exist in order to minify".into()));
+        let store = Store {
+            sessions: vec![
+                named("api-box", ssh("10.0.0.5", 6443), Read),
+                named("ssh-box", ssh("10.0.0.5", 22), Allow),
+                named("prod", a.clone(), Same),
+                named("twin", b.clone(), Same),
+                named("far", kube("", "far", "xtm-ct8-guard-far"), Same),
+                named("unknown", lost.clone(), Same),
+                named("elsewhere", ssh("192.168.0.1", 22), Ask),
+            ],
+            ..Default::default()
+        };
+        cluster_set(&kind_key(&store.sessions[4].kind).unwrap(), Ok(("10.0.0.5".into(), 443)));
+        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        assert_eq!(w.places(&a), [("10.0.0.5".to_string(), 6443)]);
+        // the SSH session to the API port is read only: so is the place on this computer, and another place of the cluster
+        assert_eq!(w.rule(Some(&store.sessions[2]), &w.places(&a)), Read);
+        assert_eq!(w.rule(Some(&store.sessions[3]), &w.places(&b)), Read, "another name for the same server");
+        // the SSH session to the same host's port 22, and a cluster on another port, don't reach it
+        assert_eq!(w.rule(None, &w.places(&ssh("10.0.0.5", 22))), Allow);
+        assert_eq!(w.rule(Some(&store.sessions[4]), &w.places(&store.sessions[4].kind)), Allow, "10.0.0.5:443 is not :6443");
+        // what the question shows: the cluster's server
+        assert_eq!(w.session(Some(&store.sessions[2]), &store.sessions[2]).host, "kubernetes prod → 10.0.0.5:6443");
+        // a cluster that can't be read: the strictest rule of any session holds (the Read of api-box, and the Ask), said in the host
+        let t = w.session(Some(&store.sessions[5]), &store.sessions[5]);
+        assert_eq!(t.rule, Read);
+        assert!(t.host.contains("kubernetes gone") && t.host.contains("address couldn't be read") && t.host.contains("strictest"), "{}", t.host);
+        // and it makes no other session stricter
+        assert_eq!(w.rule(None, &w.places(&ssh("192.168.0.1", 22))), Ask);
+        let calm = Store { sessions: vec![named("unknown", lost.clone(), Same), named("elsewhere", ssh("192.168.0.1", 22), Ask)], ..Default::default() };
+        let w = World { store: &calm, ..w };
+        assert_eq!(w.rule(Some(&calm.sessions[0]), &w.places(&lost)), Ask, "an Ask somewhere is as strict as it gets here");
+        // a place on a server whose cluster isn't known is its server's, and unknown
+        let on = kube("idweb", "x", "xtm-ct8-guard-on");
+        let web = Store { sessions: vec![named("web", ssh("web.example", 22), Read), named("p", on.clone(), Same)], ..Default::default() };
+        let w = World { store: &web, ..w };
+        let places = w.places(&on);
+        assert!(places.contains(&("web.example".to_string(), 22)) && places.len() == 2, "{places:?}");
+        // a tab's session as the page made it (a context the list resolved) is read by its own key
+        let mut pinned = kube("", "prod", "xtm-ct8-guard-a");
+        if let Kind::Containers { pin, .. } = &mut pinned {
+            *pin = Some(crate::config::Pin { name: "pod/x@u".into(), container: String::new(), open: crate::config::PinOpen::Shell });
+        }
+        assert_eq!(w.places(&pinned), [("10.0.0.5".to_string(), 6443)]);
     }
 
     fn pinned(on: &str) -> Kind {

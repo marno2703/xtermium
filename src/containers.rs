@@ -36,6 +36,12 @@ pub enum Action {
     Services,
     /// The tasks of these services (every one's, in one program).
     Tasks(Vec<String>),
+    /// Kubernetes: the contexts of the kubeconfig, the namespaces of a context, the uid a pod has now, and the
+    /// cluster's address (what the guard reads).
+    Contexts,
+    Namespaces,
+    Uid,
+    Cluster,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -63,6 +69,10 @@ pub struct Target {
     /// everything that isn't a task). Such a task has no shell or logs here.
     #[serde(default)]
     pub elsewhere: String,
+    /// A Kubernetes pod's owner as its row named it (`deployment/web`): what a restart goes to. The pod's own uid
+    /// is `id`, and a restart checks it first.
+    #[serde(default)]
+    pub owner: String,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -80,6 +90,13 @@ pub struct Item {
     pub containers: Vec<String>,
     pub namespace: String,
     pub restarts: u32,
+    /// A pod's ready containers of all its containers (`1/2`); "" for what isn't a pod.
+    pub ready: String,
+    /// A pod's owner as `kind/name` in lower case (`deployment/web`, a ReplicaSet of a Deployment read as the
+    /// Deployment); "" for a bare pod.
+    pub owner: String,
+    /// The containers of a pod whose logs can be read (init ones too): `containers` are those a shell can open.
+    pub logged: Vec<String>,
 }
 
 /// The program a session names, as words: "" is the engine's own; spaces split (`sudo docker`);
@@ -184,9 +201,6 @@ fn shell_words(shell: &str) -> Result<Vec<String>, String> {
 
 /// The words of a program and its arguments for `action`. A name goes in only through `named`.
 pub fn argv(place: &Place, action: &Action, target: Option<&Target>) -> Result<Vec<String>, String> {
-    if place.engine == Engine::Kubernetes {
-        return Err("not yet".into());
-    }
     let podman = place.engine == Engine::Podman;
     let mut out = if place.program.is_empty() { program_words(place.engine, "") } else { place.program.clone() };
     if out[0].is_empty() {
@@ -194,6 +208,9 @@ pub fn argv(place: &Place, action: &Action, target: Option<&Target>) -> Result<V
     }
     if out[0].starts_with('-') || out.iter().any(|w| w.chars().any(char::is_control)) {
         return Err(format!("the program \"{}\" can't be used", shown(&cut(&out.join(" "), 64), false)));
+    }
+    if place.engine == Engine::Kubernetes {
+        return kube_argv(place, out, action, target);
     }
     let words = |rest: &[&str]| rest.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     if matches!(action, Action::Context) {
@@ -221,6 +238,7 @@ pub fn argv(place: &Place, action: &Action, target: Option<&Target>) -> Result<V
             out.extend(if podman { words(&["ps", "-a", "--pod", "--format", "json"]) } else { words(&["ps", "-a", "--no-trunc", "--format", "json"]) });
             return Ok(out);
         }
+        Action::Contexts | Action::Namespaces | Action::Uid | Action::Cluster => return Err("that is Kubernetes'".into()),
         Action::Info | Action::Services | Action::Tasks(_) if podman => return Err("Swarm is Docker's: Podman has no services".into()),
         Action::Info => {
             out.extend(words(&["info", "--format", "json"]));
@@ -286,7 +304,7 @@ pub fn argv(place: &Place, action: &Action, target: Option<&Target>) -> Result<V
                 None => out.extend(words(&["logs", "-f", "--tail", "500", name])),
             }
         }
-        _ => return Err("not yet".into()),
+        _ => return Err("not something this engine has".into()),
     }
     Ok(out)
 }
@@ -372,6 +390,9 @@ fn item(kind: ItemKind, id: String, name: &str, image: String, state: String, ru
         containers: vec![],
         namespace: String::new(),
         restarts: 0,
+        ready: String::new(),
+        owner: String::new(),
+        logged: vec![],
     }
 }
 
@@ -525,7 +546,7 @@ pub fn read(engine: Engine, out: &[u8], err: &[u8], code: u32) -> Result<(Vec<It
     match engine {
         Engine::Docker => read_with("docker", "docker's list", out, err, code, false, &container),
         Engine::Podman => read_with("podman", "podman's list", out, err, code, true, &podman_container),
-        Engine::Kubernetes => Err("not yet".into()),
+        Engine::Kubernetes => read_pods(out, err, code, true),
     }
 }
 
@@ -721,7 +742,7 @@ pub struct Pinned {
 pub fn pin_of(kind: &Kind) -> Option<Pinned> {
     let Kind::Containers { pin: Some(pin), via, .. } = kind else { return None };
     let place = via.as_ref().map_or_else(|| "this computer".to_string(), |v| v.target.host.clone());
-    Some(Pinned { name: pin.name.clone(), place, logs: pin.open == crate::config::PinOpen::Logs })
+    Some(Pinned { name: pin.name.split('@').next().unwrap_or_default().to_string(), place, logs: pin.open == crate::config::PinOpen::Logs })
 }
 
 /// How a pinned container's tab ends: `said` is what to add in the tab's own words ("" leaves it to
@@ -773,13 +794,16 @@ pub fn place_of(kind: &Kind) -> Result<(Place, String), String> {
 /// never an id kept from a list.
 pub fn pinned(kind: &Kind) -> Result<(Vec<String>, Option<Ssh>, String), String> {
     let Kind::Containers { pin: Some(pin), via, .. } = kind else { return Err("not a pinned container".into()) };
+    if kube_pin(kind) {
+        return Err("a Kubernetes pin looks its pod up when it opens (resolve)".into());
+    }
     let (place, shell) = place_of(kind)?;
     // A Swarm service is `service/NAME` (no container is named with a slash); a task is its container, by its name.
     let (kind, name) = match pin.name.strip_prefix("service/") {
         Some(n) if place.engine == Engine::Docker => (ItemKind::Service, n.to_string()),
         _ => (ItemKind::Container, pin.name.clone()),
     };
-    let target = Target { kind, name, container: pin.container.clone(), namespace: place.namespace.clone(), id: String::new(), elsewhere: String::new() };
+    let target = Target { kind, name, container: pin.container.clone(), namespace: place.namespace.clone(), id: String::new(), elsewhere: String::new(), owner: String::new() };
     let action = match pin.open {
         crate::config::PinOpen::Shell => Action::Shell { shell },
         crate::config::PinOpen::Logs => Action::Logs,
@@ -787,6 +811,410 @@ pub fn pinned(kind: &Kind) -> Result<(Vec<String>, Option<Ssh>, String), String>
     let words = argv(&place, &action, Some(&target))?;
     let looked_for = words[0].clone();
     Ok((words, via.as_deref().cloned(), looked_for))
+}
+
+// ---- Kubernetes
+
+/// The jsonpath of a pod list (`kubectl get pods -o jsonpath=…`): a line for each pod with sixteen tab-separated
+/// fields (`pod`). `-o json` is 9.8 KB for each running pod, which passes `MAX_OUT` at about 420 pods; this is
+/// about 0.3 KB, so 2,000 pods are some 0.7 MB, and it travels over a server's SSH in a moment.
+const PODS: &str = include_str!("containers/pods.jsonpath");
+
+/// At most this many pods are shown; the note says how many there are.
+const MAX_PODS: usize = 2000;
+
+/// A Kubernetes name: what pods, containers and namespaces are called (a DNS subdomain: lower case letters,
+/// digits, `-` and `.`). Stricter than `named`: no `/`, which `kubectl exec NAME` would read as `type/name`
+/// and reach another thing than the pod.
+pub fn kube_name(name: &str) -> Result<&str, String> {
+    let edge = |c: Option<char>| c.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    if name.len() <= 253 && edge(name.chars().next()) && edge(name.chars().last()) && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-.".contains(c)) {
+        Ok(name)
+    } else {
+        Err(format!("the name \"{}\" can't be a pod's, container's or namespace's (lower case letters, digits, - and .)", shown(&cut(name, 64), false)))
+    }
+}
+
+/// A kubeconfig context's name: `named`'s rule and `+` and `=` (EKS and GKE names are `arn:aws:eks:…/x`, `user@cluster`).
+pub fn kube_context(c: &str) -> Result<&str, String> {
+    let mut chars = c.chars();
+    if c.len() <= 253 && chars.next().is_some_and(|c| c.is_ascii_alphanumeric()) && chars.all(|c| c.is_ascii_alphanumeric() || "_.:/@+=-".contains(c)) {
+        Ok(c)
+    } else {
+        Err(format!("the context \"{}\" isn't a kubeconfig context's name", shown(&cut(c, 64), false)))
+    }
+}
+
+/// What `rollout restart` takes.
+fn restartable(kind: &str) -> bool {
+    matches!(kind, "deployment" | "statefulset" | "daemonset")
+}
+
+/// Why a pod's owner can't be restarted, in words (`owner` is `kind/name`, "" for a bare pod).
+pub fn no_restart(owner: &str) -> String {
+    match owner.split_once('/').map(|(k, _)| k) {
+        None => "A pod with no owner has nothing to restart: delete it and make it again with kubectl.".into(),
+        Some("job") => "A Job runs once, so there is nothing to restart. Run it again from its CronJob, or apply it again.".into(),
+        Some("replicaset") => "A ReplicaSet that no Deployment owns can't be restarted from here.".into(),
+        Some(k) => format!("{} isn't something kubectl rollout restarts: use its own tools.", shown(&cut(k, 40), false)),
+    }
+}
+
+/// The words of a Kubernetes action; `out` is the program (checked by `argv`). The context goes first
+/// on every line that goes to a cluster, so the click is made where the list was read.
+fn kube_argv(place: &Place, mut out: Vec<String>, action: &Action, target: Option<&Target>) -> Result<Vec<String>, String> {
+    let words = |rest: &[&str]| rest.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    match action {
+        Action::Context => {
+            out.extend(words(&["config", "current-context"]));
+            return Ok(out);
+        }
+        Action::Contexts => {
+            out.extend(words(&["config", "get-contexts", "-o", "name"]));
+            return Ok(out);
+        }
+        Action::Start | Action::Stop => return Err("Kubernetes has no start or stop; use restart".into()),
+        Action::Info | Action::Services | Action::Tasks(_) | Action::Remote => return Err("that is Docker's or Podman's, not Kubernetes'".into()),
+        _ => {}
+    }
+    if !place.context.is_empty() {
+        out.extend(["--context".into(), kube_context(&place.context)?.to_string()]);
+    }
+    let t = match action {
+        Action::Cluster => {
+            out.extend(words(&["config", "view", "--minify", "-o", "json"]));
+            return Ok(out);
+        }
+        Action::Namespaces => {
+            out.extend(words(&["get", "namespaces", "-o", "name"]));
+            return Ok(out);
+        }
+        Action::List => {
+            out.extend(words(&["get", "pods", "-o"]));
+            out.push(format!("jsonpath={}", PODS.trim()));
+            if place.namespace.is_empty() {
+                out.push("-A".into());
+            } else {
+                out.extend(["-n".into(), kube_name(&place.namespace)?.to_string()]);
+            }
+            return Ok(out);
+        }
+        _ => target.ok_or("no pod was chosen")?,
+    };
+    if t.kind != ItemKind::Pod {
+        return Err("Kubernetes lists pods".into());
+    }
+    let (name, ns) = (kube_name(&t.name)?, kube_name(&t.namespace)?);
+    let with_container = |out: &mut Vec<String>| -> Result<(), String> {
+        if !t.container.is_empty() {
+            out.extend(["-c".into(), kube_name(&t.container)?.to_string()]);
+        }
+        Ok(())
+    };
+    match action {
+        Action::Shell { shell } => {
+            out.extend(words(&["exec", "-it", name]));
+            with_container(&mut out)?;
+            out.extend(["-n".into(), ns.into(), "--".into()]);
+            out.extend(shell_words(shell)?);
+        }
+        Action::Logs => {
+            out.extend(words(&["logs", "-f", "--tail=500", name]));
+            with_container(&mut out)?;
+            out.extend(["-n".into(), ns.into()]);
+        }
+        Action::Details => out.extend(words(&["describe", "pod", name, "-n", ns])),
+        Action::Uid => out.extend(words(&["get", "pod", name, "-n", ns, "-o", "jsonpath={.metadata.uid}"])),
+        Action::Restart => {
+            let (kind, owner) = t.owner.split_once('/').filter(|(k, _)| restartable(k)).ok_or_else(|| no_restart(&t.owner))?;
+            out.extend(words(&["rollout", "restart"]));
+            out.push(format!("{kind}/{}", kube_name(owner)?));
+            out.extend(["-n".into(), ns.into()]);
+        }
+        _ => return Err("not something to do to a pod".into()),
+    }
+    Ok(out)
+}
+
+/// One container's status from a pod line: `name=ready=restarts=startedAt=waiting=terminated=lastTerminated`.
+#[derive(Default, Clone, Copy)]
+struct Cs<'a> {
+    name: &'a str,
+    ready: bool,
+    restarts: u32,
+    running: bool,
+    waiting: &'a str,
+    terminated: &'a str,
+    last: &'a str,
+}
+
+impl Cs<'_> {
+    /// Whether it ever ran: a running or ended container, or one that was started again.
+    fn ran(&self) -> bool {
+        self.running || !self.terminated.is_empty() || !self.last.is_empty() || self.restarts > 0
+    }
+}
+
+fn statuses(s: &str) -> Vec<Cs<'_>> {
+    s.split(',')
+        .filter(|e| !e.is_empty())
+        .map(|e| {
+            let mut f = e.split('=');
+            let mut next = || f.next().unwrap_or("");
+            Cs { name: next(), ready: next() == "true", restarts: next().parse().unwrap_or(0), running: !next().is_empty(), waiting: next(), terminated: next(), last: next() }
+        })
+        .collect()
+}
+
+/// A pod's owner as `(group, owner)`: `Deployment web` and `deployment/web`. A ReplicaSet named as a Deployment's
+/// controller names it (the Deployment's name and the pod's `pod-template-hash`) is read as that Deployment; any other
+/// is its own. A bare pod has neither.
+fn owner_of(kind: &str, name: &str, hash: &str) -> (String, String) {
+    if kind.is_empty() || name.is_empty() {
+        return (String::new(), String::new());
+    }
+    if kind == "ReplicaSet"
+        && !hash.is_empty()
+        && let Some(deployment) = name.strip_suffix(hash).and_then(|n| n.strip_suffix('-')).filter(|n| !n.is_empty())
+    {
+        return (format!("Deployment {deployment}"), format!("deployment/{deployment}"));
+    }
+    (format!("{kind} {name}"), format!("{}/{name}", kind.to_lowercase()))
+}
+
+/// One line of the pod list (`PODS`), if it is a pod. The state is what `kubectl get pods` calls STATUS:
+/// the phase, or what a container waits or ended with (`CrashLoopBackOff`, `Completed`), `Init:0/1` while an init
+/// container runs, `Terminating` once it is being deleted.
+fn pod(line: &str) -> Option<Option<Item>> {
+    let f: Vec<&str> = line.split('\t').collect();
+    let [ns, name, uid, phase, reason, deleted, owner_kind, owner_name, hash, node, specs, inits, ephemerals, cs, ics, ecs] = f[..] else { return None };
+    if name.is_empty() || uid.is_empty() || ns.is_empty() {
+        return None;
+    }
+    let (cs, ics, ecs) = (statuses(cs), statuses(ics), statuses(ecs));
+    let specs: Vec<(&str, &str)> = specs.split(',').filter(|e| !e.is_empty()).map(|e| e.split_once(' ').unwrap_or((e, ""))).collect();
+    let list = |s: &str| s.split(',').filter(|e| !e.is_empty()).map(String::from).collect::<Vec<_>>();
+    let (inits, ephemerals) = (list(inits), list(ephemerals));
+    let deleting = !deleted.is_empty();
+    // kubectl's own order: what is wrong with an init container first, then the containers from the last
+    let mut state = if reason.is_empty() { phase.to_string() } else { reason.to_string() };
+    let mut initializing = false;
+    for (n, c) in ics.iter().enumerate() {
+        if c.terminated == "Completed" {
+            continue;
+        }
+        state = match (c.terminated, c.waiting) {
+            ("", w) if !w.is_empty() && w != "PodInitializing" => format!("Init:{w}"),
+            (t, _) if !t.is_empty() => format!("Init:{t}"),
+            _ => format!("Init:{n}/{}", inits.len()),
+        };
+        initializing = true;
+        break;
+    }
+    if !initializing {
+        let mut running = false;
+        for c in cs.iter().rev() {
+            if !c.waiting.is_empty() {
+                state = c.waiting.into();
+            } else if !c.terminated.is_empty() {
+                state = c.terminated.into();
+            } else if c.running {
+                running = true;
+            }
+        }
+        if state == "Completed" && running {
+            state = "Running".into();
+        }
+    }
+    if deleting {
+        state = "Terminating".into();
+    }
+    let ready_n = cs.iter().filter(|c| c.ready).count();
+    let ready = !deleting && phase == "Running" && !specs.is_empty() && ready_n == specs.len();
+    let (group, owner) = owner_of(owner_kind, owner_name, hash);
+    let text = |s: &str| shown(&cut(s, MAX_FIELD), false);
+    let known = |n: &str, all: &[Cs], ok: &dyn Fn(&Cs) -> bool| all.iter().any(|c| c.name == n && ok(c));
+    // a shell opens in a container that runs (none while the pod is being deleted); logs are read of any that ran
+    let shell: Vec<String> = if deleting {
+        vec![]
+    } else {
+        specs.iter().map(|(n, _)| *n).chain(ephemerals.iter().map(String::as_str)).filter(|n| known(n, &cs, &|c| c.running) || known(n, &ecs, &|c| c.running)).map(text).collect()
+    };
+    let logged: Vec<String> = inits
+        .iter()
+        .map(String::as_str)
+        .filter(|n| known(n, &ics, &|c| c.ran()))
+        .chain(specs.iter().map(|(n, _)| *n).chain(ephemerals.iter().map(String::as_str)).filter(|n| known(n, &cs, &|c| c.ran()) || known(n, &ecs, &|c| c.ran())))
+        .map(text)
+        .collect();
+    let image = match specs.as_slice() {
+        [] => String::new(),
+        [(_, one)] => (*one).into(),
+        [(_, first), rest @ ..] => format!("{first} +{}", rest.len()),
+    };
+    let mut i = item(ItemKind::Pod, text(uid), name, text(&image), state, ready, String::new());
+    i.group = if group.is_empty() { String::new() } else { format!("{} · {ns}", text(&group)) };
+    (i.owner, i.namespace, i.node) = (text(&owner), text(ns), text(node));
+    i.ready = format!("{ready_n}/{}", specs.len());
+    i.restarts = cs.iter().map(|c| c.restarts).sum();
+    (i.containers, i.logged) = (shell, logged);
+    Some(Some(i))
+}
+
+/// A pod list (`PODS`'s output), by the rules of `read`: a program that ended badly says its own words, a line that
+/// isn't a pod is counted, not dropped, and at most `MAX_PODS` are kept (`all`: no namespace was named), with a note
+/// of how many there were.
+pub fn read_pods(out: &[u8], err: &[u8], code: u32, all: bool) -> Result<(Vec<Item>, String), String> {
+    if code != 0 {
+        return Err(failure("kubectl", code, out, err));
+    }
+    if out.len() > MAX_OUT {
+        return Err("kubectl answered with a list too long to read (over 4 MiB)".into());
+    }
+    let text = String::from_utf8_lossy(out);
+    let warning = words_of(err, b"");
+    let (mut items, mut unread, mut first) = (vec![], 0usize, None::<&str>);
+    for l in text.lines().map(|l| l.trim_end_matches('\r')).filter(|l| !l.trim().is_empty()) {
+        match pod(l) {
+            Some(Some(i)) => items.push(i),
+            Some(None) => {}
+            None => {
+                unread += 1;
+                first.get_or_insert(l);
+            }
+        }
+    }
+    if items.is_empty()
+        && let Some(l) = first
+    {
+        return Err(warning.unwrap_or_else(|| format!("kubectl answered with something that isn't a list of pods: {}", shown(&cut(l, 200), false))));
+    }
+    let mut said: Vec<String> = warning.into_iter().collect();
+    if items.len() > MAX_PODS {
+        let n = items.len();
+        items.truncate(MAX_PODS);
+        said.push(if all {
+            format!("{n} pods run here; the first {MAX_PODS} are shown. Pick a namespace to see the rest.")
+        } else {
+            format!("{n} pods run in this namespace; the first {MAX_PODS} are shown.")
+        });
+    }
+    if unread > 0 {
+        said.push(format!("{unread} line{} of kubectl's list couldn't be read", if unread == 1 { "" } else { "s" }));
+    }
+    items.sort_by_key(|i| !i.running);
+    Ok((items, said.join("\n")))
+}
+
+/// A kubectl answer that lists names one on a line (`get namespaces -o name`: `namespace/shop`, `config get-contexts -o name`):
+/// the names, with a leading `type/` taken off when `strip` says so, each one a name `ok` takes.
+pub fn read_names(out: &[u8], strip: &str, ok: fn(&str) -> bool) -> Vec<String> {
+    let mut names: Vec<String> = String::from_utf8_lossy(out).lines().map(|l| l.trim().trim_start_matches(strip).to_string()).filter(|n| ok(n)).collect();
+    names.dedup();
+    names
+}
+
+/// The API server of the context in use, from `config view --minify -o json` (which leaves secrets out of what it
+/// prints by itself): its host and port, and nothing else of the file is kept.
+pub fn server_of(out: &[u8], err: &[u8], code: u32) -> Result<(String, u16), String> {
+    let said = |why: String| format!("couldn't read the cluster's address: {why}");
+    if code != 0 {
+        return Err(said(failure("kubectl", code, out, err)));
+    }
+    let v: serde_json::Value = serde_json::from_slice(out).map_err(|_| said("kubectl's config view wasn't JSON".into()))?;
+    let server = v.pointer("/clusters/0/cluster/server").and_then(|s| s.as_str()).ok_or_else(|| said("the context names no cluster with a server".into()))?;
+    let url: tauri::Url = server.parse().map_err(|_| said(format!("\"{}\" isn't an address", shown(&cut(server, 64), false))))?;
+    match (url.host_str(), url.port_or_known_default()) {
+        (Some(h), Some(p)) => Ok((h.trim_matches(['[', ']']).to_string(), p)),
+        _ => Err(said(format!("\"{}\" has no host and port", shown(&cut(server, 64), false)))),
+    }
+}
+
+/// Whether a session is a pinned Kubernetes pod or owner: its pod is looked for (`resolve`) each time it opens.
+pub fn kube_pin(kind: &Kind) -> bool {
+    matches!(kind, Kind::Containers { engine: Engine::Kubernetes, pin: Some(_), .. })
+}
+
+/// What a Kubernetes pin names: `pod/NAME` (that pod; with `@UID` only while it is the one with that uid) or
+/// `kind/NAME`, an owner (`deployment/web`), whose first ready pod is the one.
+enum Want {
+    Pod(String, Option<String>),
+    Owner(String),
+}
+
+fn want(pin: &str) -> Result<Want, String> {
+    let (kind, rest) = pin.split_once('/').filter(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_lowercase())).ok_or_else(|| format!("the pin \"{}\" isn't kind/name (deployment/web, pod/web-0)", shown(&cut(pin, 64), false)))?;
+    if kind == "pod" {
+        let (name, uid) = match rest.split_once('@') {
+            Some((n, u)) => (n, Some(u.to_string())),
+            None => (rest, None),
+        };
+        return Ok(Want::Pod(kube_name(name)?.to_string(), uid.filter(|u| !u.is_empty() && u.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))));
+    }
+    Ok(Want::Owner(format!("{kind}/{}", kube_name(rest)?)))
+}
+
+/// The pod a pinned session opens now, among the pods of its place (`pods` as listed), and the words that open it.
+fn choose(place: &Place, open: crate::config::PinOpen, shell: &str, pin: &crate::config::Pin, pods: &[Item]) -> Result<Vec<String>, String> {
+    use crate::config::PinOpen;
+    let in_ns = if place.namespace.is_empty() { "any namespace".to_string() } else { place.namespace.clone() };
+    let pod = match want(&pin.name)? {
+        Want::Pod(name, uid) => {
+            let found = pods.iter().find(|p| p.name == name).ok_or_else(|| format!("There is no pod named {name} in {in_ns}."))?;
+            if uid.as_deref().is_some_and(|u| u != found.id) {
+                return Err(format!("{name} was made again since this tab was opened, so it is another pod now. Open it from the list again."));
+            }
+            found
+        }
+        Want::Owner(owner) => {
+            let mine: Vec<&Item> = pods.iter().filter(|p| p.owner == owner).collect();
+            let spaces: std::collections::BTreeSet<&str> = mine.iter().map(|p| p.namespace.as_str()).collect();
+            if spaces.len() > 1 {
+                return Err(format!("{owner} exists in several namespaces ({}): name one in the session.", spaces.into_iter().collect::<Vec<_>>().join(", ")));
+            }
+            if mine.is_empty() {
+                return Err(format!("There is no pod of {owner} in {in_ns}."));
+            }
+            // a Job's pod that ended has logs to read; for the rest a pod has to be ready
+            let ended = open == PinOpen::Logs && owner.starts_with("job/");
+            mine.iter().find(|p| p.running).or_else(|| mine.iter().find(|p| ended && !p.logged.is_empty())).copied().ok_or_else(|| {
+                let says: Vec<String> = mine.iter().take(3).map(|p| format!("{} {}", p.name, p.state)).collect();
+                format!("None of the {} pod{} of {owner} in {} is ready ({}{}). Press R to try again when one is.", mine.len(), if mine.len() == 1 { "" } else { "s" }, mine[0].namespace, says.join(", "), if mine.len() > 3 { ", …" } else { "" })
+            })?
+        }
+    };
+    let open_in = if open == PinOpen::Shell { &pod.containers } else { &pod.logged };
+    let container = match (pin.container.as_str(), open_in.as_slice()) {
+        ("", [one]) => one.clone(),
+        ("", []) if open == PinOpen::Shell => return Err(format!("No container of {} runs, so there is no shell to open.", pod.name)),
+        ("", []) => return Err(format!("{} has no logs yet.", pod.name)),
+        ("", many) => return Err(format!("{} has containers {}: name one in the pin, so the tab opens in it.", pod.name, many.join(", "))),
+        (c, _) if !open_in.iter().any(|n| n == c) => {
+            return Err(format!("{} has no container named {} that {} (it has {}).", pod.name, shown(&cut(c, 64), false), if open == PinOpen::Shell { "runs" } else { "has logs" }, if open_in.is_empty() { "none".into() } else { open_in.join(", ") }));
+        }
+        (c, _) => c.to_string(),
+    };
+    let target = Target { kind: ItemKind::Pod, name: pod.name.clone(), container, namespace: pod.namespace.clone(), id: pod.id.clone(), elsewhere: String::new(), owner: pod.owner.clone() };
+    let action = if open == PinOpen::Shell { Action::Shell { shell: shell.into() } } else { Action::Logs };
+    argv(place, &action, Some(&target))
+}
+
+/// The words a pinned Kubernetes session runs: its pods are listed (by `go`, which starts a program here or on the
+/// server and answers as `Runner::go` does), the one it names is chosen (`choose`), and the shell or logs line is made
+/// for it. Done at every start and every Reconnect, so `deployment/web` is whatever pod of it is ready then; with none
+/// ready, the words say so and nothing is tried again by itself. The context is the session's, as it is.
+pub async fn resolve<F, Fut>(kind: &Kind, go: F) -> Result<Vec<String>, String>
+where
+    F: FnOnce(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<Done, String>>,
+{
+    let Kind::Containers { pin: Some(pin), .. } = kind else { return Err("not a pinned pod".into()) };
+    let (place, shell) = place_of(kind)?;
+    // Held to the rules before anything runs.
+    want(&pin.name)?;
+    let done = go(argv(&place, &Action::List, None)?).await?;
+    let (pods, _) = read_pods(&done.out, &done.err, done.code, place.namespace.is_empty())?;
+    choose(&place, pin.open, &shell, pin, &pods)
 }
 
 // ---- running
@@ -804,6 +1232,19 @@ enum Fail {
     Missing,
     Closed,
     TooLong(Vec<u8>, Vec<u8>),
+}
+
+/// A failed start in words.
+fn fail_text(f: Fail, program: &str, limit: Duration) -> String {
+    match f {
+        Fail::Start(why) => why,
+        Fail::Missing => missing(program, None),
+        Fail::Closed => "the tab was closed".into(),
+        Fail::TooLong(out, err) => match question(&out, &err) {
+            Some(q) => format!("{program} may have been waiting for input (its last words were \"{q}\") and was ended after {} seconds", limit.as_secs().max(1)),
+            None => format!("{program} took longer than {} seconds and was ended", limit.as_secs().max(1)),
+        },
+    }
 }
 
 /// The 20 seconds a list or an action is given.
@@ -931,15 +1372,7 @@ impl Runner {
                 }
             }
         };
-        let done = ran.map_err(|f| match f {
-            Fail::Start(why) => why,
-            Fail::Missing => missing(&program, None),
-            Fail::Closed => "the tab was closed".into(),
-            Fail::TooLong(out, err) => match question(&out, &err) {
-                Some(q) => format!("{program} may have been waiting for input (its last words were \"{q}\") and was ended after {} seconds", limit.as_secs().max(1)),
-                None => format!("{program} took longer than {} seconds and was ended", limit.as_secs().max(1)),
-            },
-        })?;
+        let done = ran.map_err(|f| fail_text(f, &program, limit))?;
         if let Some(host) = self.host()
             && let Some(m) = lacks(&program, host, done.code, &words_of(&done.err, b"").unwrap_or_default())
         {
@@ -956,6 +1389,26 @@ impl Runner {
             0 => Ok((d.out, d.err)),
             code => Err(failure(&program, code, &d.out, &d.err)),
         }
+    }
+}
+
+/// Runs `words` on `host` over a connection that is up, as `Runner::go` does on a server (a pinned pod's tab, which
+/// asks the server which pod is ready on the connection that will run its shell).
+pub async fn on_conn(conn: &ssh::Conn, words: Vec<String>, host: &str) -> Result<Done, String> {
+    let program = words.first().cloned().unwrap_or_default();
+    let done = match ssh::run_on(conn, &words, LIMIT).await {
+        Ok((out, err, code)) => Done { out, err, code },
+        Err(e) => {
+            return Err(match e.downcast::<ssh::TimedOut>() {
+                Ok(t) => fail_text(Fail::TooLong(t.out, t.err), &program, LIMIT),
+                Err(e) if e.is::<ssh::Lost>() => format!("the connection to {host} was lost"),
+                Err(e) => format!("{program} couldn't be run on {host}: {e:#}"),
+            });
+        }
+    };
+    match lacks(&program, host, done.code, &words_of(&done.err, b"").unwrap_or_default()) {
+        Some(m) => Err(m),
+        None => Ok(done),
     }
 }
 
@@ -1092,6 +1545,60 @@ fn end_tree(child: &mut std::process::Child) {
     }
 }
 
+// ---- a cluster's address, which the guard reads
+
+/// How long an address read from `config view` is taken as it is (a failed read, a short while, so a kubeconfig put right shows soon).
+const CLUSTER_FRESH: Duration = Duration::from_secs(300);
+const CLUSTER_FAILED: Duration = Duration::from_secs(30);
+
+type Cluster = Result<(String, u16), String>;
+
+static CLUSTERS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, (std::time::Instant, Cluster)>>> = std::sync::LazyLock::new(Default::default);
+
+/// What names a Kubernetes place for its cluster's address: the server it runs on ("" is this computer), the
+/// program and the session's own context ("" is the current one). A picked context isn't part of it.
+pub fn cluster_key(on: &str, place: &Place) -> String {
+    format!("{on}\u{1}{}\u{1}{}", place.program.join("\u{2}"), place.context)
+}
+
+/// The key of a saved Kubernetes session, as its tab makes it; None for any other.
+pub fn kind_key(kind: &Kind) -> Option<String> {
+    let Kind::Containers { engine: Engine::Kubernetes, on, context, program, .. } = kind else { return None };
+    let words = program_words(Engine::Kubernetes, if on.is_empty() { program.here() } else { program.there() });
+    Some(cluster_key(on, &Place { engine: Engine::Kubernetes, program: words, context: context.clone(), namespace: String::new() }))
+}
+
+/// The address last read for `key`, while it counts.
+pub fn cluster_known(key: &str) -> Option<Cluster> {
+    let map = CLUSTERS.lock().unwrap();
+    let (at, r) = map.get(key)?;
+    (at.elapsed() < if r.is_ok() { CLUSTER_FRESH } else { CLUSTER_FAILED }).then(|| r.clone())
+}
+
+pub fn cluster_set(key: &str, r: Cluster) {
+    CLUSTERS.lock().unwrap().insert(key.into(), (std::time::Instant::now(), r));
+}
+
+/// Reads the address of a saved Kubernetes session that runs here, when none counts: `config view` reads the
+/// kubeconfig and starts nothing that signs in. (One that runs on a server is read by its own tab, over its
+/// connection, not by the guard: a connection isn't made to decide a rule.) This waits for the program, up to 5
+/// seconds, once in five minutes for each place.
+pub fn prime_here(kind: &Kind) {
+    let (Some(key), Kind::Containers { engine, on, context, program, .. }) = (kind_key(kind), kind) else { return };
+    if !on.is_empty() || cluster_known(&key).is_some() {
+        return;
+    }
+    let place = Place { engine: *engine, program: program_words(*engine, program.here()), context: context.clone(), namespace: String::new() };
+    let r = argv(&place, &Action::Cluster, None).and_then(|words| {
+        let first = words[0].clone();
+        match run_here(words, Duration::from_secs(5), None, &std::sync::atomic::AtomicBool::new(false)) {
+            Ok(d) => server_of(&d.out, &d.err, d.code),
+            Err(f) => Err(format!("couldn't read the cluster's address: {}", fail_text(f, &first, Duration::from_secs(5)))),
+        }
+    });
+    cluster_set(&key, r);
+}
+
 // ---- what a place's tab does
 
 /// What the page's list shows: the items, the context they came from (to hand back with every
@@ -1102,7 +1609,16 @@ pub struct Listed {
     pub items: Vec<Item>,
     pub actionable: Vec<bool>,
     pub context: String,
+    /// Kubernetes: the namespace this list was read in, "" for every one.
+    pub namespace: String,
     pub said: String,
+}
+
+/// What the pickers offer: the kubeconfig's contexts and the one in use.
+#[derive(Serialize, Clone, Debug)]
+pub struct Choices {
+    pub contexts: Vec<String>,
+    pub current: String,
 }
 
 type Answer = Option<Result<Listed, String>>;
@@ -1126,6 +1642,8 @@ pub struct PlaceTab {
     recheck: std::sync::atomic::AtomicBool,
     /// Whether Podman here is a remote client: asked once (what the program is doesn't change while the tab is open).
     remote: Mutex<Option<bool>>,
+    /// Kubernetes: the context and the namespace this tab's pickers chose, for this tab alone (None: the session's own).
+    picked: Mutex<(Option<String>, Option<String>)>,
     /// The saved session this tab was opened for (its id, and the server's id): how a tool finds the
     /// tab that is open for a place rather than starting a second program and connection.
     owner: (String, String),
@@ -1145,7 +1663,7 @@ impl Drop for Slot<'_> {
 
 impl PlaceTab {
     pub fn new(place: Place, runner: Runner) -> Self {
-        Self { place, runner, epoch: 0.into(), seq: 0.into(), listing: Mutex::new(None), resolved: Default::default(), swarm: Default::default(), recheck: false.into(), remote: Default::default(), owner: Default::default() }
+        Self { place, runner, epoch: 0.into(), seq: 0.into(), listing: Mutex::new(None), resolved: Default::default(), swarm: Default::default(), recheck: false.into(), remote: Default::default(), picked: Default::default(), owner: Default::default() }
     }
 
     /// Says which saved session (`id`, its server's id `on`) this tab is the list of.
@@ -1157,7 +1675,9 @@ impl PlaceTab {
     /// Whether this is the open tab of the saved session `id` as it is now: same server, same engine,
     /// program, context and namespace (a session changed since the tab opened has another place).
     pub fn serves(&self, id: &str, on: &str, place: &Place) -> bool {
-        !id.is_empty() && self.owner.0 == id && self.owner.1 == on && self.place == *place
+        // A tab whose pickers moved to another cluster or namespace isn't the session's place: what a tool is allowed
+        // there was said of the place as saved.
+        !id.is_empty() && self.owner.0 == id && self.owner.1 == on && self.place == *place && *self.picked.lock().unwrap() == (None, None)
     }
 
     /// Takes `context` as one this tab's lists would have resolved: for a caller that read it itself
@@ -1212,9 +1732,27 @@ impl PlaceTab {
     /// the current one moved to. With DOCKER_HOST set, `docker context show` says `default`, and
     /// `--context default` is that DOCKER_HOST (checked on Docker 29), so the name stays true to where the list went.
     /// Podman's is its default connection (`system connection list`), or "" when it has none.
-    pub async fn context(&self) -> Result<String, String> {
-        let place = &self.place;
-        if place.engine == Engine::Kubernetes || !place.context.is_empty() {
+    pub async fn context(&self, place: &Place) -> Result<String, String> {
+        if place.engine == Engine::Kubernetes {
+            // Named by the session or a picker, or the one in use now (`config current-context`): read once for the list,
+            // and every click of it carries it, so a click can't go where the current one moved to.
+            let name = if place.context.is_empty() {
+                let done = self.runner.go(argv(place, &Action::Context, None)?).await?;
+                let name = String::from_utf8_lossy(&done.out).lines().next().unwrap_or("").trim().to_string();
+                if done.code != 0 || kube_context(&name).is_err() {
+                    return Err(format!(
+                        "couldn't tell which context kubectl uses: {}",
+                        if done.code != 0 { failure("kubectl", done.code, &done.out, &done.err) } else { format!("it answered \"{}\"", shown(&cut(&name, 64), false)) }
+                    ));
+                }
+                name
+            } else {
+                kube_context(&place.context)?.to_string()
+            };
+            self.resolved.lock().unwrap().insert(name.clone());
+            return Ok(name);
+        }
+        if !place.context.is_empty() {
             return Ok(place.context.clone());
         }
         let program = name_of(place.engine);
@@ -1233,11 +1771,9 @@ impl PlaceTab {
             };
             if remote {
                 let done = self.runner.go(argv(place, &Action::Context, None)?).await?;
-                let name = connection_of(&done.out, &done.err, done.code)?;
-                if name.is_empty() {
-                    return Err("podman is a remote client here and has no default connection: name one in the session's Connection field".into());
-                }
-                name
+                // With none (a Linux Podman that `CONTAINER_HOST` points elsewhere, and no saved connection), plain `podman` goes where
+                // that says, for the list and for every click alike: nothing is named and nothing is passed.
+                connection_of(&done.out, &done.err, done.code)?
             } else {
                 String::new()
             }
@@ -1261,14 +1797,125 @@ impl PlaceTab {
     }
 
     async fn list_now(&self) -> Result<Listed, String> {
-        let mut place = self.place.clone();
-        place.context = self.context().await?;
+        let mut place = self.effective();
+        place.context = self.context(&place).await?;
         let done = self.runner.go(argv(&place, &Action::List, None)?).await?;
+        if place.engine == Engine::Kubernetes {
+            let all = place.namespace.is_empty();
+            let (items, said) = read_pods(&done.out, &done.err, done.code, all).map_err(|e| {
+                // A plain refusal to list across namespaces: the program's words, and the way on.
+                if all && e.to_lowercase().contains("forbidden") { format!("{e}\nPick a namespace above, or type one: this account may not list pods in every namespace.") } else { e }
+            })?;
+            self.learn_cluster().await;
+            return Ok(Listed { actionable: items.iter().map(Item::actionable).collect(), items, context: place.context, namespace: place.namespace, said });
+        }
         let (mut items, mut said) = read(place.engine, &done.out, &done.err, done.code)?;
         if place.engine == Engine::Docker {
             self.swarm_rows(&place, &mut items, &mut said).await;
         }
-        Ok(Listed { actionable: items.iter().map(Item::actionable).collect(), items, context: place.context, said })
+        Ok(Listed { actionable: items.iter().map(Item::actionable).collect(), items, context: place.context, namespace: place.namespace, said })
+    }
+
+    /// This tab's place with what its pickers chose in it (Kubernetes).
+    fn effective(&self) -> Place {
+        let picked = self.picked.lock().unwrap();
+        let mut place = self.place.clone();
+        if let Some(c) = &picked.0 {
+            place.context.clone_from(c);
+        }
+        if let Some(n) = &picked.1 {
+            place.namespace.clone_from(n);
+        }
+        place
+    }
+
+    /// The pickers: this tab lists in `context` and `namespace` from now on ("" is the context in use, every namespace;
+    /// None leaves one as it is). The saved session isn't changed. A list under way isn't joined by the next one, and
+    /// a click on what it listed still goes where it came from.
+    pub fn pick(&self, context: Option<&str>, namespace: Option<&str>) -> Result<(), String> {
+        if self.place.engine != Engine::Kubernetes {
+            return Err("only Kubernetes has contexts and namespaces to pick".into());
+        }
+        let context = context.map(|c| if c.is_empty() { Ok(c) } else { kube_context(c) }).transpose()?;
+        let namespace = namespace.map(|n| if n.is_empty() { Ok(n) } else { kube_name(n) }).transpose()?;
+        let mut picked = self.picked.lock().unwrap();
+        if let Some(c) = context {
+            picked.0 = Some(c.into());
+        }
+        if let Some(n) = namespace {
+            picked.1 = Some(n.into());
+        }
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// The contexts of the kubeconfig and the one in use now (empty when there is none).
+    pub async fn choices(&self) -> Result<Choices, String> {
+        let place = self.effective();
+        let done = self.runner.go(argv(&place, &Action::Contexts, None)?).await?;
+        if done.code != 0 {
+            return Err(failure("kubectl", done.code, &done.out, &done.err));
+        }
+        let contexts = read_names(&done.out, "", |n| kube_context(n).is_ok());
+        let current = match self.runner.go(argv(&place, &Action::Context, None)?).await {
+            Ok(d) if d.code == 0 => String::from_utf8_lossy(&d.out).trim().to_string(),
+            _ => String::new(),
+        };
+        Ok(Choices { contexts, current })
+    }
+
+    /// The namespaces of `context` (a name the page was told: held to the rule); of the one this tab lists in when it has none.
+    pub async fn namespaces(&self, context: &str) -> Result<Vec<String>, String> {
+        let mut place = self.effective();
+        if !context.is_empty() {
+            place.context = kube_context(context)?.to_string();
+        }
+        let done = self.runner.go(argv(&place, &Action::Namespaces, None)?).await?;
+        if done.code != 0 {
+            return Err(failure("kubectl", done.code, &done.out, &done.err));
+        }
+        Ok(read_names(&done.out, "namespace/", |n| kube_name(n).is_ok()))
+    }
+
+    /// Reads the cluster's address for the guard when none counts (the session's own context, not a picked one).
+    async fn learn_cluster(&self) {
+        let key = cluster_key(&self.owner.1, &self.place);
+        if cluster_known(&key).is_some() {
+            return;
+        }
+        let r = match argv(&self.place, &Action::Cluster, None) {
+            Ok(words) => match self.runner.go(words).await {
+                Ok(d) => server_of(&d.out, &d.err, d.code),
+                Err(e) => Err(format!("couldn't read the cluster's address: {e}")),
+            },
+            Err(e) => Err(e),
+        };
+        cluster_set(&key, r);
+    }
+
+    /// Whether the pod `target` is still the one its row was, before something is done to it or a tab opens on it:
+    /// kubectl acts by name, so its uid is read again, in the context of the list it was clicked in. Another uid is a pod
+    /// made again under the name (a StatefulSet's); the gap that is left is the time of one kubectl call.
+    pub async fn check(&self, target: &Target, context: &str) -> Result<(), String> {
+        if self.place.engine != Engine::Kubernetes {
+            return Ok(());
+        }
+        if !self.resolved.lock().unwrap().contains(context) {
+            return Err("this list is out of date or wasn't read yet: refresh it, then try again".into());
+        }
+        let mut place = self.place.clone();
+        place.context = context.into();
+        let done = self.runner.go(argv(&place, &Action::Uid, Some(target))?).await?;
+        let (name, ns) = (shown(&cut(&target.name, 64), false), shown(&cut(&target.namespace, 64), false));
+        if done.code != 0 {
+            let said = failure("kubectl", done.code, &done.out, &done.err);
+            return Err(if said.contains("NotFound") || said.contains("not found") { format!("{name} is gone from {ns}: {said}") } else { said });
+        }
+        match String::from_utf8_lossy(&done.out).trim() {
+            "" => Err(format!("kubectl didn't say which pod {name} is now: look again")),
+            uid if uid == target.id => Ok(()),
+            _ => Err(format!("{name} in {ns} was made again since the list was read, so it is another pod now: refresh the list and look again")),
+        }
     }
 
     /// The manager's own name when this node is a Swarm manager. `info` is asked on the first list, at a refresh, after
@@ -1351,6 +1998,9 @@ impl PlaceTab {
             "details" => Action::Details,
             other => return Err(format!("\"{}\" isn't something to do to a container here", shown(&cut(other, 32), false))),
         };
+        if self.place.engine == Engine::Kubernetes {
+            return self.act_kube(target, a, context).await;
+        }
         let mut place = self.place.clone();
         // The session's own context is used as it is. Otherwise the one sent must be one of this
         // tab's lists: an empty or unknown one would act on whatever is current by now.
@@ -1372,6 +2022,31 @@ impl PlaceTab {
         let text = String::from_utf8_lossy(&done.out);
         Ok(match a {
             Action::Details => details(&text)?,
+            _ => shown(text.trim(), true),
+        })
+    }
+
+    /// `details` or `restart` of the pod `target`, in the context of the list it was clicked in (one of this tab's lists). The
+    /// words are made first (a pod whose owner can't restart is refused before anything runs), then the pod's uid is read
+    /// again (`check`), then the program runs.
+    async fn act_kube(&self, target: &Target, a: Action, context: &str) -> Result<String, String> {
+        let mut place = self.place.clone();
+        if !self.resolved.lock().unwrap().contains(context) {
+            return Err("this list is out of date or wasn't read yet: refresh it, then try again".into());
+        }
+        place.context = context.into();
+        let words = argv(&place, &a, Some(target))?;
+        self.check(target, context).await?;
+        let program = words[0].clone();
+        let done = self.runner.go(words).await;
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let done = done?;
+        if done.code != 0 {
+            return Err(failure(&program, done.code, &done.out, &done.err));
+        }
+        let text = String::from_utf8_lossy(&done.out);
+        Ok(match a {
+            Action::Details => kube_details(&text)?,
             _ => shown(text.trim(), true),
         })
     }
@@ -1428,6 +2103,37 @@ pub fn find<'a>(items: &'a [Item], name: &str) -> Option<&'a Item> {
     }
 }
 
+/// The pod a tool names: by name, and by namespace when it gives one (the same name in two namespaces is two pods, and
+/// a name that fits both is refused with the namespaces, never taken for the first).
+pub fn find_pod<'a>(items: &'a [Item], name: &str, namespace: &str) -> Result<&'a Item, String> {
+    let there = |i: &&Item| i.kind == ItemKind::Pod && i.name == name && (namespace.is_empty() || i.namespace == namespace);
+    let mut all = items.iter().filter(there);
+    match (all.next(), all.next()) {
+        (Some(one), None) => Ok(one),
+        (Some(a), Some(b)) => {
+            let spaces: Vec<&str> = [a, b].into_iter().chain(all).map(|i| i.namespace.as_str()).collect();
+            Err(format!("a pod named {name} is in several namespaces ({}): give one as `namespace`", spaces.join(", ")))
+        }
+        (None, _) => Err(format!(
+            "no pod named \"{}\"{} here: give a name exactly as `containers` lists it (a part of a name isn't one)",
+            shown(&cut(name, 64), false),
+            if namespace.is_empty() { String::new() } else { format!(" in namespace {}", shown(&cut(namespace, 64), false)) }
+        )),
+    }
+}
+
+/// The container of `pod` a shell or logs go to: the one asked for, which has to be one that has them, or the only one.
+pub fn pod_container(pod: &Item, action: &str, wanted: &str) -> Result<String, String> {
+    let here = if action == "shell" { &pod.containers } else { &pod.logged };
+    match (wanted, here.as_slice()) {
+        ("", [one]) => Ok(one.clone()),
+        ("", []) => Err(format!("{} has no container {}", pod.name, if action == "shell" { "that runs, so there is no shell to open" } else { "with logs to read yet" })),
+        ("", many) => Err(format!("{} has containers {}: name one as `container`", pod.name, many.join(", "))),
+        (w, _) if here.iter().any(|n| n == w) => Ok(w.into()),
+        (w, many) => Err(format!("{} has no container named {} that {} (it has {})", pod.name, shown(&cut(w, 64), false), if action == "shell" { "runs" } else { "has logs" }, if many.is_empty() { "none".into() } else { many.join(", ") })),
+    }
+}
+
 /// The name a tool takes `item` by (`find` finds it again).
 pub fn tool_name(i: &Item) -> String {
     if i.kind == ItemKind::Service { format!("service/{}", i.name) } else { i.name.clone() }
@@ -1435,7 +2141,7 @@ pub fn tool_name(i: &Item) -> String {
 
 /// What an action is done to: the row as the list gave it.
 pub fn target_of(i: &Item) -> Target {
-    Target { kind: i.kind, name: i.name.clone(), container: String::new(), namespace: i.namespace.clone(), id: i.id.clone(), elsewhere: if i.here { String::new() } else { i.node.clone() } }
+    Target { kind: i.kind, name: i.name.clone(), container: String::new(), namespace: i.namespace.clone(), id: i.id.clone(), elsewhere: if i.here { String::new() } else { i.node.clone() }, owner: i.owner.clone() }
 }
 
 /// Whether a tool may do `action` (shell, logs, start, stop or restart) to `item`, by the words of the command that
@@ -1467,8 +2173,8 @@ pub fn answer(l: &Listed, grep: Option<&regex::Regex>, limit: usize) -> serde_js
         .iter()
         .take(limit)
         .map(|(i, ok)| {
-            let mut v = json!({ "name": tool_name(i), "image": i.image, "state": i.state, "ports": i.ports, "group": i.group, "node": i.node, "namespace": i.namespace, "restarts": (i.restarts > 0).then_some(i.restarts) });
-            if i.kind != ItemKind::Container {
+            let mut v = json!({ "name": tool_name(i), "image": i.image, "state": i.state, "ports": i.ports, "group": i.group, "node": i.node, "namespace": i.namespace, "restarts": (i.restarts > 0).then_some(i.restarts), "ready": i.ready, "owner": i.owner });
+            if !matches!(i.kind, ItemKind::Container | ItemKind::Pod) {
                 v["kind"] = json!(i.kind);
             }
             // Listed, drawn as text, and not something a tool can act on: its name isn't one the engines take.
@@ -1594,6 +2300,78 @@ pub fn details(text: &str) -> Result<String, String> {
     Ok(shown(&crate::term::redacted(&String::from_utf8_lossy(&out)), true))
 }
 
+/// Whether an image reference carries a login (`user:pass@registry/x`, `https://…`): a digest (`@sha256:…`) isn't one.
+fn plain_image(s: &str) -> bool {
+    let first = s.split('/').next().unwrap_or("");
+    !s.contains("://") && (!first.contains('@') || first.contains("@sha"))
+}
+
+/// A `Key: value` line of `kubectl describe`: its indent, key, where the value starts and the value. The colon has to be
+/// followed by a space or the end (`node.kubernetes.io/not-ready:NoExecute` isn't a key).
+fn described(line: &str) -> Option<(usize, &str, usize, &str)> {
+    let indent = line.len() - line.trim_start().len();
+    let rest = &line[indent..];
+    let at = rest.match_indices(':').find(|(i, _)| rest[i + 1..].is_empty() || rest[i + 1..].starts_with(' '))?.0;
+    let after = &rest[at + 1..];
+    let gap = after.len() - after.trim_start().len();
+    Some((indent, &rest[..at], indent + at + 1 + gap, after.trim_start()))
+}
+
+/// Whether a value of `describe` is the engine's own, by where it stands: `path` are the keys above it, outermost first.
+/// Everything else is a person's (a command, a label, an annotation, an environment value, a probe, a message).
+fn described_ok(path: &[&str], key: &str, value: &str) -> bool {
+    let top = ["Name", "Namespace", "Priority", "Priority Class Name", "Service Account", "Node", "Start Time", "Status", "IP", "Controlled By", "QoS Class", "Reason"];
+    let container = ["Container ID", "Image", "Image ID", "Port", "Ports", "Host Port", "Host Ports", "State", "Ready", "Restart Count", "Last State"];
+    let volume = ["Type", "TokenExpirationSeconds", "ConfigMapName", "ConfigMapOptional", "DownwardAPI", "SecretName", "Optional", "ClaimName", "ReadOnly", "Medium", "SizeLimit"];
+    match path {
+        [] => top.contains(&key),
+        ["Containers" | "Init Containers" | "Ephemeral Containers", _] => container.contains(&key) && (!matches!(key, "Image" | "Image ID") || plain_image(value)),
+        ["Containers" | "Init Containers" | "Ephemeral Containers", _, "State" | "Last State"] => matches!(key, "Started" | "Finished" | "Reason" | "Exit Code" | "Signal"),
+        ["Containers" | "Init Containers" | "Ephemeral Containers", _, "Environment"] => plain_env(key),
+        ["Volumes", _] => volume.contains(&key),
+        _ => false,
+    }
+}
+
+/// `kubectl describe pod`'s text with what a person typed in left out, failing towards hiding: it is read by its
+/// shape (a key at an indent under its parents), and a value is kept only where `described_ok` knows the key at that
+/// place to be the engine's own. Commands, arguments, labels, annotations, environment values (the harmless ones of
+/// `plain_env` stay), probes, messages and mounts are `[left out]`, and so is any line that is no `Key: value` (a list
+/// under a hidden key). Names, the shape, the conditions and the events stay. The logs' filter goes over it too.
+/// Text that isn't a pod's description (no `Name:` first) isn't shown.
+pub fn kube_details(text: &str) -> Result<String, String> {
+    const LEFT: &str = "[left out]";
+    if !text.lines().find(|l| !l.trim().is_empty()).is_some_and(|l| l.starts_with("Name:")) {
+        return Err("kubectl's description couldn't be read as a pod's, so it isn't shown".into());
+    }
+    let mut path: Vec<(usize, &str)> = vec![];
+    let mut out = vec![];
+    for line in text.lines() {
+        let indent = line.len() - line.trim_start().len();
+        if line.trim().is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        while path.last().is_some_and(|(i, _)| *i >= indent) {
+            path.pop();
+        }
+        let keys: Vec<&str> = path.iter().map(|(_, k)| *k).collect();
+        // what describe prints whole: the conditions, the events, the addresses
+        if keys.first().is_some_and(|k| matches!(*k, "Conditions" | "Events" | "IPs")) {
+            out.push(line.to_string());
+            continue;
+        }
+        match described(line) {
+            Some((i, key, at, value)) => {
+                out.push(if value.is_empty() || value == "<none>" || described_ok(&keys, key, value) { line.to_string() } else { format!("{}{LEFT}", &line[..at]) });
+                path.push((i, key));
+            }
+            None => out.push(format!("{}{LEFT}", &line[..indent])),
+        }
+    }
+    Ok(shown(&crate::term::redacted(&out.join("\n")), true))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1612,7 +2390,7 @@ mod tests {
     }
 
     fn target(name: &str) -> Target {
-        Target { kind: ItemKind::Container, name: name.into(), container: String::new(), namespace: String::new(), id: String::new(), elsewhere: String::new() }
+        Target { kind: ItemKind::Container, name: name.into(), container: String::new(), namespace: String::new(), id: String::new(), elsewhere: String::new(), owner: String::new() }
     }
 
     fn v(words: &[&str]) -> Vec<String> {
@@ -1636,7 +2414,7 @@ mod tests {
         let first = items[0].name.clone();
         items.push(Item { name: "web\u{202e}x; rm".into(), ..items[0].clone() });
         let actionable = items.iter().map(Item::actionable).collect();
-        let l = Listed { items, actionable, context: "desktop-linux".into(), said: String::new() };
+        let l = Listed { items, actionable, context: "desktop-linux".into(), namespace: String::new(), said: String::new() };
         let all = answer(&l, None, 1000);
         assert_eq!(all["context"], "desktop-linux");
         let list = all["items"].as_array().unwrap();
@@ -1933,14 +2711,6 @@ mod tests {
         assert!(items(line.as_bytes(), b"")[0].image.chars().count() < 600);
     }
 
-    #[test]
-    fn kubernetes_comes_later() {
-        let mut p = place(&[], "");
-        p.engine = Engine::Kubernetes;
-        assert_eq!(argv(&p, &Action::List, None), Err("not yet".into()));
-        assert_eq!(read(Engine::Kubernetes, b"", b"", 0), Err("not yet".into()));
-    }
-
     // ---- Podman and Swarm (task 7)
 
     const PODMAN_PS: &[u8] = include_bytes!("containers/samples/podman-ps.json");
@@ -2231,7 +3001,7 @@ mod tests {
         assert_eq!(find(&all, &task.name).unwrap().kind, ItemKind::Task);
         assert!(find(&all, "service/nothing").is_none() && find(&all, "web.9").is_none() && find(&all, "service/").is_none());
         // the list a tool reads names a service the way a tool takes it back
-        let l = Listed { actionable: all.iter().map(Item::actionable).collect(), items: all, context: "default".into(), said: String::new() };
+        let l = Listed { actionable: all.iter().map(Item::actionable).collect(), items: all, context: "default".into(), namespace: String::new(), said: String::new() };
         let a = answer(&l, None, 100);
         let names: Vec<&str> = a["items"].as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"service/web") && names.contains(&"web") && names.iter().any(|n| n.starts_with("web.1.")), "{names:?}");
@@ -2422,12 +3192,19 @@ mod tests {
     /// A remote client (Windows, macOS: always a machine) with no default connection and nothing to say where: it says so,
     /// instead of sending a click to whatever a default becomes later.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_remote_podman_with_no_connection_says_so() {
+    async fn a_remote_podman_with_no_connection_goes_where_its_variable_says() {
         let dir = scratch("podman-none");
         let f = podman_fake(&dir, "true", "[]");
         let t = tab(Place { engine: Engine::Podman, ..at(&dir, &f) });
-        let e = t.list().await.unwrap_err();
-        assert!(e.contains("no default connection") && e.contains("Connection"), "{e}");
+        // a client with no default connection (CONTAINER_HOST alone): the list works, and says no connection
+        let l = t.list().await.unwrap();
+        assert_eq!((l.context.as_str(), l.items.len()), ("", 1));
+        assert!(calls(&dir).iter().all(|c| !c.contains("--connection")), "{:?}", calls(&dir));
+        // the click agrees with the list: plain podman again, whatever a default added since would be
+        let item = &l.items[0];
+        t.act(&target_of(item), "stop", &l.context).await.unwrap();
+        assert!(calls(&dir).last().unwrap().starts_with("stop "), "{:?}", calls(&dir).last());
+        assert!(calls(&dir).iter().all(|c| !c.contains("--connection")), "{:?}", calls(&dir));
         // naming one in the session is used as it is, and nothing is asked
         let mut p = Place { engine: Engine::Podman, ..at(&dir, &f) };
         p.context = "lab".into();
@@ -3005,5 +3782,606 @@ mod tests {
             *pin = None;
         }
         assert!(pin_of(&place).is_none(), "a place has no such end");
+    }
+
+    // ---- Kubernetes (task 8)
+
+    const KUBE_PODS: &[u8] = include_bytes!("containers/samples/kubectl-pods.tsv");
+    const KUBE_CONFIG: &[u8] = include_bytes!("containers/samples/kubectl-config-view.json");
+
+    fn kplace(context: &str, namespace: &str) -> Place {
+        Place { engine: Engine::Kubernetes, program: v(&["kubectl"]), context: context.into(), namespace: namespace.into() }
+    }
+
+    fn kpod(name: &str, ns: &str) -> Target {
+        Target { kind: ItemKind::Pod, name: name.into(), container: String::new(), namespace: ns.into(), id: "uid-1".into(), elsewhere: String::new(), owner: String::new() }
+    }
+
+    fn pods() -> Vec<Item> {
+        read_pods(KUBE_PODS, b"", 0, true).unwrap().0
+    }
+
+    fn pod_named<'a>(items: &'a [Item], ns: &str, name: &str) -> &'a Item {
+        items.iter().find(|i| i.namespace == ns && i.name == name).unwrap_or_else(|| panic!("no pod {ns}/{name}"))
+    }
+
+    /// Every Kubernetes line, exactly: the context first on each that goes to a cluster, the names as words of their own.
+    #[test]
+    fn kubernetes_lines() {
+        let all = kplace("xtm8", "");
+        let list = line(&all, &Action::List, None);
+        assert_eq!(&list[..4], &v(&["kubectl", "--context", "xtm8", "get"])[..]);
+        assert_eq!((list[4].as_str(), list[5].as_str()), ("pods", "-o"));
+        assert!(list[6].starts_with("jsonpath={range .items[*]}") && list[6].ends_with("{end}"), "{}", list[6]);
+        assert_eq!(&list[7..], &v(&["-A"])[..], "no namespace named: every one");
+        let one = line(&kplace("xtm8", "shop"), &Action::List, None);
+        assert_eq!(&one[7..], &v(&["-n", "shop"])[..]);
+        let mut t = kpod("web-758f6d5979-5sb9l", "shop");
+        t.container = "web".into();
+        assert_eq!(line(&all, &Action::Shell { shell: String::new() }, Some(&t))[..9], v(&["kubectl", "--context", "xtm8", "exec", "-it", "web-758f6d5979-5sb9l", "-c", "web", "-n"])[..]);
+        let sh = line(&all, &Action::Shell { shell: String::new() }, Some(&t));
+        assert_eq!(&sh[9..13], &v(&["shop", "--", "sh", "-c"])[..]);
+        assert!(sh[13].starts_with("command -v bash"), "{sh:?}");
+        assert_eq!(line(&all, &Action::Shell { shell: "/bin/ash -l".into() }, Some(&t))[9..], v(&["shop", "--", "/bin/ash", "-l"])[..]);
+        assert_eq!(line(&all, &Action::Logs, Some(&t)), v(&["kubectl", "--context", "xtm8", "logs", "-f", "--tail=500", "web-758f6d5979-5sb9l", "-c", "web", "-n", "shop"]));
+        assert_eq!(line(&all, &Action::Details, Some(&t)), v(&["kubectl", "--context", "xtm8", "describe", "pod", "web-758f6d5979-5sb9l", "-n", "shop"]));
+        assert_eq!(line(&all, &Action::Uid, Some(&t)), v(&["kubectl", "--context", "xtm8", "get", "pod", "web-758f6d5979-5sb9l", "-n", "shop", "-o", "jsonpath={.metadata.uid}"]));
+        t.owner = "deployment/web".into();
+        assert_eq!(line(&all, &Action::Restart, Some(&t)), v(&["kubectl", "--context", "xtm8", "rollout", "restart", "deployment/web", "-n", "shop"]));
+        for kind in ["statefulset", "daemonset"] {
+            t.owner = format!("{kind}/x");
+            assert_eq!(line(&all, &Action::Restart, Some(&t))[3..], v(&["rollout", "restart", &format!("{kind}/x"), "-n", "shop"])[..]);
+        }
+        // a pod with one container named none leaves `-c` to kubectl
+        t.container = String::new();
+        assert!(!line(&all, &Action::Logs, Some(&t)).contains(&"-c".to_string()));
+        // the lines that don't go to a cluster, and the ones that go to a named context
+        assert_eq!(line(&all, &Action::Context, None), v(&["kubectl", "config", "current-context"]));
+        assert_eq!(line(&all, &Action::Contexts, None), v(&["kubectl", "config", "get-contexts", "-o", "name"]));
+        assert_eq!(line(&all, &Action::Namespaces, None), v(&["kubectl", "--context", "xtm8", "get", "namespaces", "-o", "name"]));
+        assert_eq!(line(&all, &Action::Cluster, None), v(&["kubectl", "--context", "xtm8", "config", "view", "--minify", "-o", "json"]));
+        assert_eq!(line(&kplace("", ""), &Action::Cluster, None), v(&["kubectl", "config", "view", "--minify", "-o", "json"]), "the current one is named by no word");
+        // no start or stop; a Docker word is no Kubernetes one
+        assert_eq!(argv(&all, &Action::Start, Some(&t)), Err("Kubernetes has no start or stop; use restart".into()));
+        assert_eq!(argv(&all, &Action::Stop, Some(&t)), Err("Kubernetes has no start or stop; use restart".into()));
+        assert!(argv(&all, &Action::Info, None).is_err() && argv(&kplace("", ""), &Action::Services, None).is_err());
+        assert!(argv(&place(&[], "x"), &Action::Uid, Some(&t)).is_err(), "Docker has no uid check");
+    }
+
+    /// A restart goes to the three owners kubectl rolls; the others say why not, in words.
+    #[test]
+    fn only_some_owners_restart() {
+        let p = kplace("xtm8", "");
+        let mut t = kpod("migrate-v8kxq", "shop");
+        for (owner, says) in [("", "no owner"), ("job/migrate", "runs once"), ("replicaset/web-x", "no Deployment owns"), ("cronjob/x", "isn't something kubectl rollout restarts")] {
+            t.owner = owner.into();
+            let e = argv(&p, &Action::Restart, Some(&t)).unwrap_err();
+            assert!(e.contains(says), "{owner:?}: {e}");
+        }
+        t.owner = "deployment/Web;rm".into();
+        assert!(argv(&p, &Action::Restart, Some(&t)).is_err(), "an owner's name is held to the rule too");
+    }
+
+    /// A hostile name, or a word that kubectl would read as another thing, reaches no program.
+    #[test]
+    fn kubernetes_names_are_refused() {
+        let p = kplace("xtm8", "");
+        for bad in ["web; rm -rf /", "$(id)", "a\nb", "-n", "deploy/web", "Web", "web_1", "", "web-", "a b"] {
+            for a in [Action::Logs, Action::Details, Action::Uid, Action::Shell { shell: String::new() }] {
+                assert!(argv(&p, &a, Some(&kpod(bad, "shop"))).is_err(), "pod {bad:?}");
+                assert!(argv(&p, &a, Some(&kpod("web", bad))).is_err(), "namespace {bad:?}");
+            }
+            let mut t = kpod("web", "shop");
+            t.container = bad.into();
+            if !bad.is_empty() {
+                assert!(argv(&p, &Action::Logs, Some(&t)).is_err(), "container {bad:?}");
+            }
+            assert!(argv(&kplace("xtm8", bad), &Action::List, None).is_err() || bad.is_empty(), "list in namespace {bad:?}");
+        }
+        for bad in ["-x", "a b", "x\ny", "", "a;b"] {
+            let e = argv(&kplace(bad, ""), &Action::List, None);
+            assert!(bad.is_empty() && e.is_ok() || e.is_err(), "context {bad:?}");
+        }
+        // what a cloud puts in a context's name is a name
+        for ok in ["arn:aws:eks:eu-west-1:123456789012:cluster/prod", "gke_proj_europe-west1_c1", "admin@prod", "kind-kind", "docker-desktop"] {
+            assert_eq!(kube_context(ok), Ok(ok));
+        }
+        assert!(kube_context("--kubeconfig=/x").is_err());
+        // the pod's own namespace is needed
+        assert!(argv(&p, &Action::Logs, Some(&kpod("web", ""))).is_err());
+    }
+
+    #[test]
+    fn pods_are_grouped_by_owner() {
+        let items = pods();
+        assert_eq!(items.len(), 15);
+        let web = pod_named(&items, "shop", "web-758f6d5979-5sb9l");
+        assert_eq!((web.group.as_str(), web.owner.as_str()), ("Deployment web · shop", "deployment/web"), "a Deployment's ReplicaSet is read as the Deployment");
+        assert_eq!(pod_named(&items, "shop", "web-758f6d5979-mbs8n").group, web.group);
+        let db = pod_named(&items, "shop", "db-0");
+        assert_eq!((db.group.as_str(), db.owner.as_str()), ("StatefulSet db · shop", "statefulset/db"));
+        let agent = pod_named(&items, "shop", "agent-547fw");
+        assert_eq!((agent.group.as_str(), agent.owner.as_str()), ("DaemonSet agent · shop", "daemonset/agent"));
+        let job = pod_named(&items, "shop", "migrate-v8kxq");
+        assert_eq!((job.group.as_str(), job.owner.as_str()), ("Job migrate · shop", "job/migrate"));
+        for bare in ["pair", "crashy", "stuck", "solo"] {
+            let i = pod_named(&items, "shop", bare);
+            assert_eq!((i.group.as_str(), i.owner.as_str()), ("", ""), "{bare} has no owner");
+        }
+        // the same name in two namespaces is two pods, each with its own uid
+        let (a, b) = (pod_named(&items, "shop", "solo"), pod_named(&items, "lab", "solo"));
+        assert!(a.id != b.id && !a.id.is_empty());
+        // a ReplicaSet that no Deployment made is its own owner, and its pods can't be restarted (`no_restart`)
+        assert_eq!(owner_of("ReplicaSet", "web-5d4f8", ""), ("ReplicaSet web-5d4f8".into(), "replicaset/web-5d4f8".into()));
+        assert_eq!(owner_of("ReplicaSet", "web-5d4f8", "9zzzz"), ("ReplicaSet web-5d4f8".into(), "replicaset/web-5d4f8".into()), "the hash must be the pod's");
+        assert_eq!(owner_of("ReplicaSet", "web-5d4f8", "5d4f8"), ("Deployment web".into(), "deployment/web".into()));
+        assert_eq!(owner_of("Foo", "x", ""), ("Foo x".into(), "foo/x".into()));
+    }
+
+    /// What the page shows of each state, and what each offers: from the sample's pods (real) and, said as such, a
+    /// crash loop's, which the cluster wasn't in at that moment.
+    #[test]
+    fn pods_say_their_state() {
+        let items = pods();
+        let at = |ns: &str, n: &str| pod_named(&items, ns, n);
+        let web = at("shop", "web-758f6d5979-5sb9l");
+        assert_eq!((web.state.as_str(), web.ready.as_str(), web.running, web.restarts), ("Running", "1/1", true, 0));
+        assert_eq!((web.containers.clone(), web.logged.clone(), web.image.as_str(), web.node.as_str()), (v(&["web"]), v(&["web"]), "busybox:1.36", "abded850262c"));
+        let pair = at("shop", "pair");
+        assert_eq!((pair.ready.as_str(), pair.containers.clone(), pair.image.as_str()), ("2/2", v(&["app", "sidecar"]), "busybox:1.36 +1"));
+        // Completed: logs, no shell, not ready
+        let done = at("shop", "migrate-v8kxq");
+        assert_eq!((done.state.as_str(), done.ready.as_str(), done.running, done.containers.is_empty(), done.logged.clone()), ("Completed", "0/1", false, true, v(&["migrate"])));
+        // Pending with no node: nothing to open at all
+        let stuck = at("shop", "stuck");
+        assert_eq!((stuck.state.as_str(), stuck.ready.as_str(), stuck.containers.is_empty(), stuck.logged.is_empty()), ("Pending", "0/1", true, true));
+        // an image that can't be pulled
+        let nopull = at("shop", "nopull");
+        assert_eq!((nopull.state.as_str(), nopull.containers.is_empty(), nopull.logged.is_empty()), ("ImagePullBackOff", true, true));
+        // an init container still running: Init:0/1, its logs can be read, the app has none yet
+        let initing = at("shop", "initing");
+        assert_eq!((initing.state.as_str(), initing.containers.is_empty(), initing.logged.clone()), ("Init:0/1", true, v(&["wait-for-db"])));
+        // being deleted: Terminating, logs but no shell
+        let leaving = at("lab", "leaving");
+        assert_eq!((leaving.state.as_str(), leaving.running, leaving.containers.is_empty(), leaving.logged.clone()), ("Terminating", false, true, v(&["leaving"])));
+        // between two runs of a crashing container: its last words are there, a shell isn't; restarts are summed
+        let crashy = at("shop", "crashy");
+        assert!(crashy.restarts > 0 && crashy.containers.is_empty() && crashy.logged == v(&["crashy"]) && !crashy.running, "{crashy:?}");
+        // (written by hand: the name Kubernetes gives a container that waits to be started again)
+        let hand = "shop\tc\tu1\tRunning\t\t\t\t\t\tn\tc img,\t\t\tc=false=7===Error=Error,\t\t";
+        let waiting = hand.replace("c=false=7===Error=Error,", "c=false=7==CrashLoopBackOff==Error,");
+        let i = pod(&waiting).unwrap().unwrap();
+        assert_eq!((i.state.as_str(), i.restarts, i.logged.clone(), i.containers.is_empty()), ("CrashLoopBackOff", 7, v(&["c"]), true));
+        // a container that completed beside one that still runs (kubectl's own special case) is Running
+        let again = "shop\tc\tu2\tRunning\t\t\t\t\t\tn\ta img,b img,\t\t\ta=false=0===Completed=,b=true=0=2026-01-01T00:00:00Z===,\t\t";
+        assert_eq!(pod(again).unwrap().unwrap().state, "Running");
+        // an Evicted pod says why
+        let evicted = "shop\tc\tu3\tFailed\tEvicted\t\t\t\t\tn\tc img,\t\t\t\t\t";
+        assert_eq!(pod(evicted).unwrap().unwrap().state, "Evicted");
+        // sorted: the ready ones first, kubectl's order within
+        assert!(items.iter().take_while(|i| i.running).count() >= 8 && items.iter().skip_while(|i| i.running).all(|i| !i.running));
+    }
+
+    #[test]
+    fn a_pod_list_is_bounded_and_says_what_isnt_one() {
+        let line = |n: usize| format!("big\tbulk-{n:04}\tuid-{n}\tPending\t\t\t\t\t\tghost\tc busybox:1.36,\t\t\t\t\t\n");
+        let long: String = (0..2500).map(line).collect();
+        let (items, said) = read_pods(long.as_bytes(), b"", 0, true).unwrap();
+        assert_eq!(items.len(), MAX_PODS);
+        assert!(said.contains("2500 pods") && said.contains("2000") && said.contains("Pick a namespace"), "{said}");
+        let (items, said) = read_pods(long.as_bytes(), b"", 0, false).unwrap();
+        assert!(items.len() == MAX_PODS && said.contains("2500 pods") && !said.contains("Pick"), "{said}");
+        // 2,000 pods of the size a real running pod comes to, read in well under the bound
+        let real = String::from_utf8_lossy(KUBE_PODS).lines().nth(9).unwrap().to_string();
+        let per = real.len() + 1;
+        assert!(per * MAX_PODS < MAX_OUT / 4, "{per} bytes a pod: {} for 2,000", per * MAX_PODS);
+        // a program that failed says its own words; one that isn't a list isn't taken for an empty one
+        let e = read_pods(b"", b"Error from server (Forbidden): pods is forbidden", 1, true).unwrap_err();
+        assert!(e.contains("Forbidden"), "{e}");
+        assert!(read_pods(b"<html>nope</html>\n", b"", 0, true).unwrap_err().contains("isn't a list of pods"));
+        assert_eq!(read_pods(b"", b"", 0, true).unwrap().0.len(), 0, "no pods is an empty list");
+        let (items, said) = read_pods(format!("{}garbage\n", line(1)).as_bytes(), b"", 0, true).unwrap();
+        assert!(items.len() == 1 && said.contains("1 line of kubectl's list couldn't be read"), "{said}");
+        assert!(read_pods(&vec![b'x'; MAX_OUT + 1], b"", 0, true).unwrap_err().contains("too long"));
+        // a name that shows as something else is written out
+        let i = pod("ns\tweb\u{202e}x\tu\tRunning\t\t\t\t\t\tn\tc img,\t\t\t\t\t").unwrap().unwrap();
+        assert!(!i.name.contains('\u{202e}') && !i.actionable());
+        assert!(pod_named(&pods(), "shop", "web-758f6d5979-5sb9l").actionable());
+    }
+
+    #[test]
+    fn a_cluster_address_is_read_from_the_config_view() {
+        assert_eq!(server_of(KUBE_CONFIG, b"", 0), Ok(("127.0.0.1".into(), 16443)));
+        let one = |s: &str| server_of(format!("{{\"clusters\":[{{\"cluster\":{{\"server\":\"{s}\"}}}}]}}").as_bytes(), b"", 0);
+        assert_eq!(one("https://10.0.0.5:6443"), Ok(("10.0.0.5".into(), 6443)));
+        assert_eq!(one("https://k8s.example.com"), Ok(("k8s.example.com".into(), 443)));
+        assert_eq!(one("https://[fd00::5]:6443"), Ok(("fd00::5".into(), 6443)));
+        assert!(one("not a url").is_err() && one("").is_err());
+        assert!(server_of(b"{}", b"", 0).unwrap_err().contains("no cluster"));
+        assert!(server_of(b"nope", b"", 0).unwrap_err().contains("wasn't JSON"));
+        assert!(server_of(b"", b"error: current-context must exist in order to minify", 1).unwrap_err().contains("current-context"));
+        // nothing but the server is read: the sample is the redacted view, and a secret in a stray field goes nowhere
+        let leaked = br#"{"clusters":[{"cluster":{"server":"https://h:1","token":"hunter2"}}]}"#;
+        assert_eq!(server_of(leaked, b"", 0), Ok(("h".into(), 1)));
+    }
+
+    #[test]
+    fn names_of_a_list_are_read() {
+        assert_eq!(read_names(b"namespace/big\nnamespace/shop\n\nnamespace/shop\n", "namespace/", |n| kube_name(n).is_ok()), v(&["big", "shop"]));
+        assert_eq!(read_names(b"a@b\nxtm8\n-x\nbad name\n", "", |n| kube_context(n).is_ok()), v(&["a@b", "xtm8"]));
+        assert_eq!(read_names(include_bytes!("containers/samples/kubectl-namespaces.txt"), "namespace/", |n| kube_name(n).is_ok()).len(), 7);
+    }
+
+    // ---- Kubernetes: a tab's lists and clicks (task 8). The program is a fake `kubectl` (never the real one): it logs
+    // what it was called with and answers from files the test writes.
+
+    /// The real sample's pod `n` of `ns` with `uid`, as a list line.
+    fn kline(ns: &str, name: &str, uid: &str, owner: &str, ready: bool) -> String {
+        let real = String::from_utf8_lossy(KUBE_PODS).lines().find(|l| l.contains("\tweb-758f6d5979-5sb9l\t")).unwrap().to_string();
+        let f: Vec<&str> = real.split('\t').collect();
+        let (okind, oname, hash) = match owner.split_once('/') {
+            Some(("deployment", n)) => ("ReplicaSet".to_string(), format!("{n}-758f6d5979"), "758f6d5979"),
+            Some((k, n)) => (k.to_string(), n.to_string(), ""),
+            None => (String::new(), String::new(), ""),
+        };
+        let st = if ready { "web=true=0=2026-12-27T04:39:05Z===," } else { "web=false=0==CrashLoopBackOff==Error," };
+        format!("{ns}\t{name}\t{uid}\tRunning\t\t\t{okind}\t{oname}\t{hash}\t{}\t{}\t\t\t{st}\t\t", f[9], f[10])
+    }
+
+    fn kube_fake(dir: &Path) -> PathBuf {
+        for (name, text) in [
+            ("contexts.txt", "a\nb\nc\n"),
+            ("ns.txt", "namespace/shop\nnamespace/lab\n"),
+            ("view.json", "{\"clusters\":[{\"name\":\"a\",\"cluster\":{\"server\":\"https://10.0.0.5:6443\"}}]}"),
+            ("uid.txt", "uid-1"),
+            ("describe.txt", "Name:             web\nNamespace:        shop\nAnnotations:      note: customer token abc123-demo\n"),
+        ] {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        std::fs::write(dir.join("pods-a.tsv"), format!("{}\n{}\n", kline("shop", "web-1", "uid-1", "deployment/web", true), kline("lab", "web-1", "uid-9", "deployment/web", true))).unwrap();
+        std::fs::write(dir.join("pods-b.tsv"), format!("{}\n", kline("other", "api-1", "uid-b", "deployment/api", true))).unwrap();
+        let f = fake(
+            dir,
+            "echo %*>>\"%~dp0log.txt\"\nif \"%1\"==\"--context\" goto withctx\nset \"ctx=\"\nset \"verb=%1\"\nset \"sub=%2\"\ngoto run\n:withctx\nset \"ctx=%2\"\nset \"verb=%3\"\nset \"sub=%4\"\n:run\nif \"%verb%\"==\"config\" if \"%sub%\"==\"current-context\" goto current\nif \"%verb%\"==\"config\" if \"%sub%\"==\"get-contexts\" (type \"%~dp0contexts.txt\"& exit /b 0)\nif \"%verb%\"==\"config\" if \"%sub%\"==\"view\" (type \"%~dp0view.json\"& exit /b 0)\nif \"%verb%\"==\"get\" if \"%sub%\"==\"namespaces\" (type \"%~dp0ns.txt\"& exit /b 0)\nif \"%verb%\"==\"get\" if \"%sub%\"==\"pod\" goto uid\nif \"%verb%\"==\"describe\" (type \"%~dp0describe.txt\"& exit /b 0)\nif \"%verb%\"==\"rollout\" (echo deployment.apps/web restarted& exit /b 0)\nif \"%verb%\"==\"get\" if \"%sub%\"==\"pods\" goto pods\nexit /b 0\n:current\nif exist \"%~dp0n\" (echo b) else (echo a& type nul>\"%~dp0n\")\nexit /b 0\n:pods\nif exist \"%~dp0nap\" ping -n 3 127.0.0.1 >nul\nif exist \"%~dp0forbidden\" goto forbid\ntype \"%~dp0pods-%ctx%.tsv\"\nexit /b 0\n:uid\nif not exist \"%~dp0uid.txt\" goto notfound\ntype \"%~dp0uid.txt\"\nexit /b 0\n:notfound\necho Error from server ^(NotFound^): pods \"web-1\" not found 1>&2\nexit /b 1\n:forbid\necho Error from server ^(Forbidden^): pods is forbidden: User \"u\" cannot list resource \"pods\" in API group \"\" at the cluster scope 1>&2\nexit /b 1",
+            "d=\"$(dirname \"$0\")\"\necho \"$@\" >> \"$d/log.txt\"\nif [ \"$1\" = --context ]; then ctx=$2; shift 2; else ctx=; fi\ncase \"$1 $2\" in\n'config current-context') if [ -e \"$d/n\" ]; then echo b; else echo a; : > \"$d/n\"; fi;;\n'config get-contexts') cat \"$d/contexts.txt\";;\n'config view') cat \"$d/view.json\";;\n'get namespaces') cat \"$d/ns.txt\";;\n'get pod') if [ -e \"$d/uid.txt\" ]; then cat \"$d/uid.txt\"; else echo 'Error from server (NotFound): pods \"web-1\" not found' >&2; exit 1; fi;;\n'describe pod') cat \"$d/describe.txt\";;\n'rollout restart') echo deployment.apps/web restarted;;\n'get pods') [ -e \"$d/nap\" ] && sleep 2; if [ -e \"$d/forbidden\" ]; then echo 'Error from server (Forbidden): pods is forbidden: User \"u\" cannot list resource \"pods\" in API group \"\" at the cluster scope' >&2; exit 1; fi; cat \"$d/pods-$ctx.tsv\";;\nesac",
+        );
+        let g = dir.join(if cfg!(windows) { "kubectl.cmd" } else { "kubectl" });
+        std::fs::rename(&f, &g).unwrap();
+        g
+    }
+
+    fn ktab(f: &Path, context: &str, namespace: &str) -> PlaceTab {
+        PlaceTab::new(Place { engine: Engine::Kubernetes, program: v(&[&f.to_string_lossy()]), context: context.into(), namespace: namespace.into() }, Runner::here())
+    }
+
+    /// The first list reads the context in use (a), and every click of it carries a, though the current one moves to b.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kubernetes_click_goes_where_the_list_came_from() {
+        let dir = scratch("kube-click");
+        let f = kube_fake(&dir);
+        let t = ktab(&f, "", "");
+        let first = t.list().await.unwrap();
+        assert_eq!((first.context.as_str(), first.namespace.as_str(), first.items.len()), ("a", "", 2));
+        let (shop, lab) = (pod_named(&first.items, "shop", "web-1"), pod_named(&first.items, "lab", "web-1"));
+        assert!(shop.id != lab.id, "the same name in two namespaces is two rows");
+        let second = t.list().await.unwrap();
+        assert_eq!((second.context.as_str(), second.items.len()), ("b", 1), "a new list names the new current context");
+        let mut target = target_of(shop);
+        target.name = shop.name.clone();
+        // the click of the first list goes to a, with the namespace of its own row
+        let said = t.act(&target, "details", &first.context).await.unwrap();
+        assert!(said.contains("Name:") && said.contains("[left out]") && !said.contains("abc123"), "{said}");
+        let log = calls(&dir);
+        assert!(log.iter().any(|l| l.ends_with("--context a describe pod web-1 -n shop")), "{log:?}");
+        assert!(log.iter().any(|l| l.contains("--context a get pods -o") && l.ends_with("-A")) && log.iter().any(|l| l.contains("--context b get pods -o")), "{log:?}");
+        // a context no list of this tab resolved is refused before anything runs, and so is a made-up one
+        let n = calls(&dir).len();
+        for ctx in ["", "c", "-x"] {
+            assert!(t.act(&target, "details", ctx).await.unwrap_err().contains("refresh"), "{ctx:?}");
+        }
+        assert!(ktab(&f, "", "").act(&target, "details", "a").await.unwrap_err().contains("refresh"), "before any list");
+        assert_eq!(calls(&dir).len(), n, "nothing ran");
+        // no start or stop
+        assert_eq!(t.act(&target, "stop", "a").await.unwrap_err(), "Kubernetes has no start or stop; use restart");
+        assert_eq!(t.act(&target, "start", "a").await.unwrap_err(), "Kubernetes has no start or stop; use restart");
+        // a session that names its context and namespace lists there, and its lines carry them
+        let named = ktab(&f, "b", "other");
+        let l = named.list().await.unwrap();
+        assert_eq!((l.context.as_str(), l.namespace.as_str()), ("b", "other"));
+        assert!(calls(&dir).iter().any(|l| l.contains("--context b get pods") && l.ends_with("-n other")), "{:?}", calls(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A pod made again under its name (a StatefulSet's) between the list and the yes is another pod: nothing is done.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pod_made_again_is_another_pod() {
+        let dir = scratch("kube-uid");
+        let f = kube_fake(&dir);
+        let t = ktab(&f, "", "");
+        let l = t.list().await.unwrap();
+        let mut target = target_of(pod_named(&l.items, "shop", "web-1"));
+        assert_eq!(target.owner, "deployment/web");
+        // the same pod: the restart goes to its owner, in its namespace, in the list's context
+        assert_eq!(t.act(&target, "restart", &l.context).await.unwrap(), "deployment.apps/web restarted");
+        let log = calls(&dir);
+        assert!(log.iter().any(|x| x.starts_with("--context a get pod web-1 -n shop -o") && x.contains("jsonpath={.metadata.uid}")), "its uid was read first: {log:?}");
+        assert!(log.iter().any(|x| x.ends_with("--context a rollout restart deployment/web -n shop")), "{log:?}");
+        // made again: the program is asked, says another uid, and nothing is restarted
+        std::fs::write(dir.join("uid.txt"), "uid-2").unwrap();
+        let n = calls(&dir).len();
+        let e = t.act(&target, "restart", &l.context).await.unwrap_err();
+        assert!(e.contains("made again") && e.contains("web-1"), "{e}");
+        assert!(calls(&dir)[n..].iter().all(|x| !x.contains("rollout")), "{:?}", &calls(&dir)[n..]);
+        assert!(t.act(&target, "details", &l.context).await.unwrap_err().contains("made again"), "details of the row clicked, not of another");
+        // a pod that is gone says what the program said
+        std::fs::remove_file(dir.join("uid.txt")).unwrap();
+        let e = t.act(&target, "restart", &l.context).await.unwrap_err();
+        assert!(e.contains("is gone") && e.contains("NotFound"), "gone is said when the program said so, in its words: {e}");
+        // a pod with no restartable owner refuses before anything runs
+        std::fs::write(dir.join("uid.txt"), "uid-1").unwrap();
+        target.owner = "job/migrate".into();
+        let n = calls(&dir).len();
+        assert!(t.act(&target, "restart", &l.context).await.unwrap_err().contains("runs once"));
+        assert_eq!(calls(&dir).len(), n);
+        // a click on a row opens a shell or logs only after the same check
+        target.owner = "deployment/web".into();
+        assert!(t.check(&target, &l.context).await.is_ok());
+        std::fs::write(dir.join("uid.txt"), "uid-3").unwrap();
+        assert!(t.check(&target, &l.context).await.unwrap_err().contains("made again"));
+        assert!(t.check(&target, "zz").await.unwrap_err().contains("refresh"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The pickers are for this tab: the saved place isn't changed, a click on the list before still goes where that list
+    /// came from, the tab's own place stays what a tool finds, and a list that was running isn't joined by the next.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pick_is_for_the_tab_alone() {
+        let dir = scratch("kube-pick");
+        let f = kube_fake(&dir);
+        let t = ktab(&f, "", "");
+        let before = t.list().await.unwrap();
+        assert_eq!(before.context, "a");
+        let target = target_of(pod_named(&before.items, "shop", "web-1"));
+        assert!(!t.serves("s1", "", &t.place), "an unowned tab serves nothing");
+        let t = t.owned_by("s1", "");
+        assert!(t.serves("s1", "", &t.place.clone()));
+        t.pick(Some("b"), Some("other")).unwrap();
+        assert!(!t.serves("s1", "", &t.place.clone()), "a tab that was picked elsewhere isn't what a tool means by the saved place");
+        let after = t.list().await.unwrap();
+        assert_eq!((after.context.as_str(), after.namespace.as_str(), after.items.len()), ("b", "other", 1));
+        assert!(calls(&dir).iter().any(|l| l.contains("--context b get pods") && l.ends_with("-n other")), "{:?}", calls(&dir));
+        // the click of the list before goes to the cluster of that list
+        t.act(&target, "details", &before.context).await.unwrap();
+        assert!(calls(&dir).iter().any(|l| l.ends_with("--context a describe pod web-1 -n shop")), "{:?}", calls(&dir));
+        // a context or namespace that isn't a name is refused, and changes nothing
+        assert!(t.pick(Some("-x"), None).is_err() && t.pick(None, Some("Bad Name")).is_err());
+        assert_eq!(t.list().await.unwrap().context, "b");
+        // "" is the current context and every namespace again
+        t.pick(Some(""), Some("")).unwrap();
+        assert_eq!(t.list().await.unwrap().namespace, "");
+        // a list under way when the pick is made is not what the next list returns
+        std::fs::write(dir.join("nap"), "").unwrap();
+        t.pick(Some("a"), Some("")).unwrap();
+        let running = tokio::spawn({
+            let t = Arc::new(t);
+            async move {
+                let slow = t.clone();
+                let first = tokio::spawn(async move { slow.list().await });
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                t.pick(Some("b"), Some("other")).unwrap();
+                (first.await.unwrap().unwrap(), t.list().await.unwrap())
+            }
+        });
+        let (old, new) = running.await.unwrap();
+        assert_eq!(old.context, "a");
+        assert_eq!((new.context.as_str(), new.namespace.as_str()), ("b", "other"), "the list after the pick is its own");
+        // the choices: contexts, the one in use, and namespaces of a context
+        let t = ktab(&f, "", "");
+        let c = t.choices().await.unwrap();
+        assert_eq!(c.contexts, v(&["a", "b", "c"]));
+        assert!(c.current == "a" || c.current == "b");
+        assert_eq!(t.namespaces("a").await.unwrap(), v(&["shop", "lab"]));
+        assert!(calls(&dir).iter().any(|l| l.ends_with("--context a get namespaces -o name")));
+        assert!(t.namespaces("-x").await.is_err());
+        // with none named, the context this tab lists in: the session's own, or the one picked
+        let named = ktab(&f, "b", "");
+        named.namespaces("").await.unwrap();
+        assert!(calls(&dir).last().unwrap().starts_with("--context b get namespaces"), "{:?}", calls(&dir).last());
+        named.pick(Some("c"), None).unwrap();
+        named.namespaces("").await.unwrap();
+        assert!(calls(&dir).last().unwrap().starts_with("--context c get namespaces"), "{:?}", calls(&dir).last());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A person who may not list every namespace is told the program's words and how to go on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_list_says_how_to_go_on() {
+        let dir = scratch("kube-forbidden");
+        let f = kube_fake(&dir);
+        std::fs::write(dir.join("forbidden"), "").unwrap();
+        let e = ktab(&f, "", "").list().await.unwrap_err();
+        assert!(e.contains("Forbidden") && e.contains("cannot list resource \"pods\"") && e.contains("namespace"), "the program's words, then the way on: {e}");
+        assert!(e.contains("Pick a namespace"), "{e}");
+        // in a namespace the program's words are all there is to say
+        let e = ktab(&f, "", "shop").list().await.unwrap_err();
+        assert!(e.contains("Forbidden") && !e.contains("Pick a namespace"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A tab learns its cluster's address while it lists (the guard reads it): once in five minutes, by the saved session's
+    /// own context, not by the one picked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tab_tells_the_guard_its_cluster() {
+        let dir = scratch("kube-cluster");
+        let f = kube_fake(&dir);
+        let t = ktab(&f, "a", "").owned_by("s1", "");
+        let key = cluster_key("", &t.place);
+        assert_eq!(cluster_known(&key), None);
+        t.list().await.unwrap();
+        assert_eq!(cluster_known(&key), Some(Ok(("10.0.0.5".into(), 6443))));
+        let n = calls(&dir).iter().filter(|l| l.contains("config view")).count();
+        assert_eq!(n, 1);
+        t.list().await.unwrap();
+        t.pick(Some("b"), None).unwrap();
+        t.list().await.unwrap();
+        assert_eq!(calls(&dir).iter().filter(|l| l.contains("config view")).count(), 1, "read once, not at every poll");
+        assert!(calls(&dir).iter().any(|l| l.ends_with("--context a config view --minify -o json")), "{:?}", calls(&dir));
+        // what can't be read is kept too, for a short while, and said
+        cluster_set(&key, Err("couldn't read the cluster's address: x".into()));
+        assert!(matches!(cluster_known(&key), Some(Err(_))));
+        // the key tells places apart: another program, server or context is another
+        assert!(cluster_key("", &t.place) != cluster_key("srv", &t.place) && cluster_key("", &t.place) != cluster_key("", &Place { context: "b".into(), ..t.place.clone() }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `kubectl describe` is text, not JSON: it is read by its shape, and what a person typed (a command, a label, an
+    /// annotation, an environment value, a probe, a message) is left out where it stands, in the real samples.
+    #[test]
+    fn a_pods_description_hides_what_a_person_typed() {
+        let web = kube_details(include_str!("containers/samples/kubectl-describe-web.txt")).unwrap();
+        for secret in ["s3cret-demo-value", "abc123-demo", "echo web up", "exec [true]", "app=web", "pod-template-hash"] {
+            assert!(!web.contains(secret), "{secret} is shown:\n{web}");
+        }
+        for kept in ["Name:             web-758f6d5979-5sb9l", "Namespace:        shop", "Image:         busybox:1.36", "API_TOKEN:  [left out]", "LANG:       C", "Restart Count:  0", "Controlled By:  ReplicaSet/web-758f6d5979", "Annotations:      [left out]", "Command:", "Readiness:      [left out]"] {
+            assert!(web.contains(kept), "{kept} is gone:\n{web}");
+        }
+        // the conditions and the events are the engine's own, and stay whole
+        assert!(web.contains("PodReadyToStartContainers   True") && web.contains("Successfully assigned shop/web-758f6d5979-5sb9l"), "{web}");
+        assert!(web.contains("Image ID:      docker.io/library/busybox@sha256:"), "a digest isn't a login");
+        // a key nobody knows is hidden where it stands, with its keys' values below it (names and the shape stay)
+        let crashy = kube_details(include_str!("containers/samples/kubectl-describe-crashy.txt")).unwrap();
+        assert!(!crashy.contains("about to fail") && crashy.contains("Exit Code:    3") && crashy.contains("Reason:       Error") && crashy.contains("Back-off restarting failed container"), "{crashy}");
+        let unknown = kube_details("Name: x\nSomething New:  hunter2\n  - a list: of things\nStatus:  Running\n").unwrap();
+        assert_eq!(unknown, "Name: x\nSomething New:  [left out]\n  - a list: [left out]\nStatus:  Running");
+        let pair = kube_details(include_str!("containers/samples/kubectl-describe-pair.txt")).unwrap();
+        assert!(pair.contains("  app:\n") && pair.contains("  sidecar:\n") && !pair.contains("sidecar up"), "{pair}");
+        assert!(pair.contains("Labels:           <none>") && pair.contains("Environment:    <none>"), "nothing typed, nothing to hide: {pair}");
+        let init = kube_details(include_str!("containers/samples/kubectl-describe-initing.txt")).unwrap();
+        assert!(init.contains("Init Containers:\n  wait-for-db:") && !init.contains("waiting for db"), "{init}");
+        // a registry login in an image is a secret; the rest of a logged-in address is too
+        let login = kube_details("Name: x\nContainers:\n  c:\n    Image:  user:pw@registry.example.com/app:1\n    Image ID:  https://u:p@r/x\n").unwrap();
+        assert!(!login.contains("pw") && !login.contains("u:p"), "{login}");
+        // what isn't a pod's description isn't shown raw
+        for bad in ["Error from server (NotFound): pods \"x\" not found", "", "{\"kind\":\"Pod\"}", "  Name: x"] {
+            let e = kube_details(bad).unwrap_err();
+            assert!(e.contains("isn't shown") && !e.contains("NotFound"), "{e}");
+        }
+        // a secret the logs' filter knows is hidden where a value is kept
+        let key = format!("AKIA{}", "ABCDEFGHIJKLMNOP");
+        assert!(!kube_details(&format!("Name: x\nEvents:\n  Warning  Failed  1m  kubelet  token {key}\n")).unwrap().contains(&key));
+        // control characters are written out
+        assert!(!kube_details("Name: a\u{1b}[31m\n").unwrap().contains('\u{1b}'));
+    }
+
+    // ---- Kubernetes: a pinned owner opens a pod that is ready, now and at every Reconnect (task 8)
+
+    fn kube_pin_kind(f: &Path, context: &str, namespace: &str, pin: &str, container: &str, open: crate::config::PinOpen) -> Kind {
+        Kind::Containers {
+            engine: Engine::Kubernetes,
+            on: String::new(),
+            context: context.into(),
+            namespace: namespace.into(),
+            program: crate::config::Portable::One(f.to_string_lossy().into_owned()),
+            shell: String::new(),
+            pin: Some(crate::config::Pin { name: pin.into(), container: container.into(), open }),
+            via: None,
+        }
+    }
+
+    /// A pod line of the list: `specs` are `name image,…`, `cs` the container statuses.
+    fn raw(ns: &str, name: &str, uid: &str, owner: (&str, &str, &str), specs: &str, cs: &str) -> String {
+        format!("{ns}\t{name}\t{uid}\tRunning\t\t\t{}\t{}\t{}\tn\t{specs}\t\t\t{cs}\t\t", owner.0, owner.1, owner.2)
+    }
+
+    async fn resolved(f: &Path, kind: &Kind) -> Result<Vec<String>, String> {
+        let _ = f;
+        let runner = Runner::here();
+        resolve(kind, |w| runner.go(w)).await
+    }
+
+    const UP: &str = "=true=0=2026-12-27T04:39:05Z===,";
+    const DOWN: &str = "=false=0==CrashLoopBackOff==Error,";
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pinned_deployment_takes_a_ready_pod() {
+        use crate::config::PinOpen;
+        let dir = scratch("kube-pin");
+        let f = kube_fake(&dir);
+        let web = ("ReplicaSet", "web-758f6d5979", "758f6d5979");
+        let pods = |a: &str, b: &str| std::fs::write(dir.join("pods-a.tsv"), format!("{}\n{}\n", raw("shop", "web-758f6d5979-aaaaa", "u1", web, "web busybox:1.36,", &format!("web{a}")), raw("shop", "web-758f6d5979-bbbbb", "u2", web, "web busybox:1.36,", &format!("web{b}")))).unwrap();
+        // the first is down: the one that is ready is taken, in the pin's namespace and context, with its container
+        pods(DOWN, UP);
+        let kind = kube_pin_kind(&f, "a", "shop", "deployment/web", "", PinOpen::Shell);
+        let words = resolved(&f, &kind).await.unwrap();
+        assert_eq!(&words[1..13], &v(&["--context", "a", "exec", "-it", "web-758f6d5979-bbbbb", "-c", "web", "-n", "shop", "--", "sh", "-c"])[..], "{words:?}");
+        // at Reconnect it is looked for again: that pod is gone and the other is ready
+        pods(UP, DOWN);
+        let words = resolved(&f, &kind).await.unwrap();
+        assert!(words.contains(&"web-758f6d5979-aaaaa".to_string()) && !words.contains(&"web-758f6d5979-bbbbb".to_string()), "{words:?}");
+        // both ready: the first
+        pods(UP, UP);
+        assert!(resolved(&f, &kind).await.unwrap().contains(&"web-758f6d5979-aaaaa".to_string()));
+        // logs, with the container the pin keeps
+        let logs = resolved(&f, &kube_pin_kind(&f, "a", "shop", "deployment/web", "web", PinOpen::Logs)).await.unwrap();
+        assert_eq!(&logs[1..], &v(&["--context", "a", "logs", "-f", "--tail=500", "web-758f6d5979-aaaaa", "-c", "web", "-n", "shop"])[..]);
+        // another namespace's pods of the same name are not this pin's
+        std::fs::write(dir.join("pods-a.tsv"), format!("{}\n", raw("lab", "web-758f6d5979-ccccc", "u3", web, "web busybox:1.36,", &format!("web{UP}")))).unwrap();
+        assert!(resolved(&f, &kind).await.is_ok(), "the list is of the pin's namespace only: -n shop");
+        assert!(calls(&dir).last().unwrap().ends_with("-n shop"), "{:?}", calls(&dir).last());
+        // a container the pin doesn't name, in a pod of two: said, with the names; one it names wrongly: said
+        std::fs::write(dir.join("pods-a.tsv"), format!("{}\n", raw("shop", "web-758f6d5979-aaaaa", "u1", web, "web busybox:1.36,side busybox:1.36,", &format!("web{UP}side{UP}")))).unwrap();
+        let e = resolved(&f, &kind).await.unwrap_err();
+        assert!(e.contains("web, side") && e.contains("name one"), "{e}");
+        assert!(resolved(&f, &kube_pin_kind(&f, "a", "shop", "deployment/web", "nope", PinOpen::Shell)).await.unwrap_err().contains("no container named nope"));
+        assert!(resolved(&f, &kube_pin_kind(&f, "a", "shop", "deployment/web", "side", PinOpen::Shell)).await.unwrap().contains(&"side".to_string()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pin_that_leads_nowhere_says_so() {
+        use crate::config::PinOpen;
+        let dir = scratch("kube-pin-none");
+        let f = kube_fake(&dir);
+        let web = ("ReplicaSet", "web-758f6d5979", "758f6d5979");
+        let write = |lines: &[String]| std::fs::write(dir.join("pods-a.tsv"), lines.join("\n") + "\n").unwrap();
+        let kind = kube_pin_kind(&f, "a", "shop", "deployment/web", "", PinOpen::Shell);
+        // none ready: it says how many and what they say, and asks nothing again by itself
+        write(&[raw("shop", "web-758f6d5979-aaaaa", "u1", web, "web busybox:1.36,", &format!("web{DOWN}")), raw("shop", "web-758f6d5979-bbbbb", "u2", web, "web busybox:1.36,", &format!("web{DOWN}"))]);
+        let n = calls(&dir).len();
+        let e = resolved(&f, &kind).await.unwrap_err();
+        assert!(e.contains("None of the 2 pods of deployment/web in shop is ready") && e.contains("web-758f6d5979-aaaaa"), "{e}");
+        assert_eq!(calls(&dir).len() - n, 1, "one list, no retry");
+        // no pod of that owner at all
+        write(&[raw("shop", "db-0", "u9", ("StatefulSet", "db", ""), "db busybox:1.36,", &format!("db{UP}"))]);
+        assert!(resolved(&f, &kind).await.unwrap_err().contains("no pod of deployment/web in shop"));
+        // a job's pod that ended has logs to read, a deployment's that isn't ready has none to open
+        let job = kube_pin_kind(&f, "a", "shop", "job/migrate", "", PinOpen::Logs);
+        write(&["shop\tmigrate-v8kxq\tuj\tSucceeded\t\t\tJob\tmigrate\t\tn\tmigrate busybox:1.36,\t\t\tmigrate=false=0===Completed=,\t\t".to_string()]);
+        assert!(resolved(&f, &job).await.unwrap().contains(&"migrate-v8kxq".to_string()));
+        assert!(resolved(&f, &kube_pin_kind(&f, "a", "shop", "job/migrate", "", PinOpen::Shell)).await.unwrap_err().contains("None of the 1 pod"), "a shell needs a ready pod");
+        // a pod pinned by its uid is that pod: made again under the name, it is another
+        write(&[raw("shop", "db-0", "u9", ("StatefulSet", "db", ""), "db busybox:1.36,", &format!("db{UP}"))]);
+        let exact = kube_pin_kind(&f, "a", "shop", "pod/db-0@u9", "", PinOpen::Shell);
+        assert!(resolved(&f, &exact).await.unwrap().contains(&"db-0".to_string()));
+        let made_again = kube_pin_kind(&f, "a", "shop", "pod/db-0@u8", "", PinOpen::Shell);
+        assert!(resolved(&f, &made_again).await.unwrap_err().contains("made again"));
+        assert!(resolved(&f, &kube_pin_kind(&f, "a", "shop", "pod/db-9@u9", "", PinOpen::Shell)).await.unwrap_err().contains("There is no pod named db-9 in shop"));
+        assert!(resolved(&f, &kube_pin_kind(&f, "a", "shop", "pod/db-0", "", PinOpen::Shell)).await.is_ok(), "by name alone");
+        // no namespace in the pin: every namespace is looked at, and two of them having the owner is said
+        let web2 = [raw("shop", "web-758f6d5979-a", "u1", web, "web busybox:1.36,", &format!("web{UP}")), raw("lab", "web-758f6d5979-b", "u2", web, "web busybox:1.36,", &format!("web{UP}"))];
+        write(&web2);
+        let any = kube_pin_kind(&f, "a", "", "deployment/web", "", PinOpen::Shell);
+        let e = resolved(&f, &any).await.unwrap_err();
+        assert!(e.contains("several namespaces") && e.contains("shop") && e.contains("lab"), "{e}");
+        write(&web2[..1]);
+        assert!(resolved(&f, &any).await.unwrap().contains(&"shop".to_string()));
+        // a pin's name that isn't one, and a program that fails, are said
+        assert!(resolved(&f, &kube_pin_kind(&f, "a", "shop", "deployment/web;rm", "", PinOpen::Shell)).await.is_err());
+        assert!(resolved(&f, &kube_pin_kind(&f, "a", "shop", "web", "", PinOpen::Shell)).await.is_err());
+        std::fs::write(dir.join("forbidden"), "").unwrap();
+        assert!(resolved(&f, &kind).await.unwrap_err().contains("Forbidden"));
+        assert!(kube_pin(&kind) && !kube_pin(&pin_kind("api", PinOpen::Shell)));
+        assert_eq!(pin_of(&exact).unwrap().name, "pod/db-0", "the uid isn't part of what is said of it");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

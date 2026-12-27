@@ -321,7 +321,7 @@ pub fn tools() -> Value {
         tool(
             "container",
             "Act on a place's container: shell and logs open a terminal tab, start, stop and restart run now. The person is always asked first for stop and restart.",
-            json!({ "session": s(""), "name": s("As `containers` lists it"), "action": { "type": "string", "enum": ["shell", "logs", "start", "stop", "restart"] } }),
+            json!({ "session": s(""), "name": s("As `containers` lists it"), "action": { "type": "string", "enum": ["shell", "logs", "start", "stop", "restart"] }, "container": s(""), "namespace": s("") }),
             &["session", "name", "action"],
         ),
     ];
@@ -886,9 +886,6 @@ fn named_place(app: &App, args: &Value) -> Result<(Session, crate::containers::P
     };
     app.store.lock().unwrap().resolve(&mut session.kind);
     let (place, shell) = crate::containers::place_of(&session.kind)?;
-    if place.engine == crate::config::Engine::Kubernetes {
-        return Err("Kubernetes places don't work through tools yet".into());
-    }
     Ok((session, place, shell))
 }
 
@@ -915,9 +912,15 @@ async fn settle(handle: &AppHandle, args: &Value) -> Result<Value, String> {
     let (name, action) = crate::containers::asked(args)?;
     let tab = place_tab(&app, &session, &place);
     let listed = tab.0.list().await?;
-    let item = crate::containers::find(&listed.items, &name).ok_or_else(|| {
-        format!("no container named \"{name}\" in {}: give a name exactly as `containers` lists it (an id, the start of one or a part of a name isn't one)", crate::agent_guard::visible(&session.name, false))
-    })?;
+    let kube = place.engine == crate::config::Engine::Kubernetes;
+    let namespace = args.get("namespace").and_then(Value::as_str).unwrap_or_default();
+    let item = if kube {
+        crate::containers::find_pod(&listed.items, &name, namespace)?
+    } else {
+        crate::containers::find(&listed.items, &name).ok_or_else(|| {
+            format!("no container named \"{name}\" in {}: give a name exactly as `containers` lists it (an id, the start of one or a part of a name isn't one)", crate::agent_guard::visible(&session.name, false))
+        })?
+    };
     let mut with_context = place.clone();
     if with_context.context.is_empty() {
         with_context.context = listed.context.clone();
@@ -928,6 +931,10 @@ async fn settle(handle: &AppHandle, args: &Value) -> Result<Value, String> {
     }
     let mut settled = args.clone();
     (settled["context"], settled["image"], settled["state"], settled["id"], settled["looked_up"]) = (json!(listed.context), json!(item.image), json!(item.state), json!(item.id), json!(true));
+    if kube {
+        let container = if matches!(action, "shell" | "logs") { crate::containers::pod_container(item, action, args.get("container").and_then(Value::as_str).unwrap_or_default())? } else { String::new() };
+        (settled["namespace"], settled["owner"], settled["container"]) = (json!(item.namespace), json!(item.owner), json!(container));
+    }
     Ok(settled)
 }
 
@@ -960,19 +967,29 @@ async fn containers_tool(handle: &AppHandle, tool: &str, args: &Value) -> Result
         (Some(c), Some(i)) if looked_up && !i.is_empty() => (c.to_string(), i.to_string()),
         _ => return Err("the container wasn't looked up first".into()),
     };
+    let kube = place.engine == crate::config::Engine::Kubernetes;
+    let text = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    let (namespace, owner, container) = (text("namespace"), text("owner"), text("container"));
     if matches!(action, "shell" | "logs") {
         let mut pin = session.clone();
         (pin.id, pin.folder, pin.notes, pin.modified) = (String::new(), String::new(), String::new(), 0);
         pin.name = format!("{name} · {}", session.name);
-        if let Kind::Containers { context: own, pin: p, .. } = &mut pin.kind {
-            if own.is_empty() {
+        if let Kind::Containers { context: own, namespace: ns, pin: p, .. } = &mut pin.kind {
+            // A Kubernetes pod goes where the list that was shown was read; Docker's place keeps a context of its own.
+            if own.is_empty() || kube {
                 own.clone_from(&context);
             }
-            *p = Some(crate::config::Pin { name: name.clone(), container: String::new(), open: if action == "logs" { crate::config::PinOpen::Logs } else { crate::config::PinOpen::Shell } });
+            let open = if action == "logs" { crate::config::PinOpen::Logs } else { crate::config::PinOpen::Shell };
+            // A pod is held by its uid as well: the tab opens on this pod, or says it was made again.
+            *p = Some(if kube { crate::config::Pin { name: format!("pod/{name}@{id}"), container: container.clone(), open } } else { crate::config::Pin { name: name.clone(), container: String::new(), open } });
+            if kube {
+                ns.clone_from(&namespace);
+            }
         }
         // The tab runs by the name: it has to be, still, the container (or service) that was asked about.
         let now = tab.0.list().await?;
-        if !c::find(&now.items, &name).is_some_and(|i| i.id == id) {
+        let same = if kube { c::find_pod(&now.items, &name, &namespace).is_ok_and(|i| i.id == id) } else { c::find(&now.items, &name).is_some_and(|i| i.id == id) };
+        if !same {
             return Err(gone(&name, &id));
         }
         let window = crate::wins::named(handle, "").await?;
@@ -982,15 +999,16 @@ async fn containers_tool(handle: &AppHandle, tool: &str, args: &Value) -> Result
         };
     }
     tab.0.knows(&context);
-    let target = c::Target { kind: c::ItemKind::Container, name: name.clone(), container: String::new(), namespace: String::new(), id: id.clone(), elsewhere: String::new() };
-    let said = tab.0.act(&target, action, &context).await.map_err(|e| if e.to_lowercase().contains("no such container") { gone(&name, &id) } else { e })?;
+    let target = c::Target { kind: if kube { c::ItemKind::Pod } else { c::ItemKind::Container }, name: name.clone(), container: String::new(), namespace, id: id.clone(), elsewhere: String::new(), owner: owner.clone() };
+    let said = tab.0.act(&target, action, &context).await.map_err(|e| if !kube && e.to_lowercase().contains("no such container") { gone(&name, &id) } else { e })?;
     // `told` is what the person sees in a toast (`Shown`); the program's own words are kept when they say more than the name.
     let done = match action {
         "start" => "started",
         "stop" => "stopped",
         _ => "restarted",
     };
-    Ok(lean(json!({ "told": format!("{done} {name}"), "context": context, "said": (said != name && said != id).then_some(said) })))
+    let what = if kube { owner } else { name.clone() };
+    Ok(lean(json!({ "told": format!("{done} {what}"), "context": context, "said": (said != name && said != id).then_some(said) })))
 }
 
 /// What a caller is doing, for the person at the screen: the windows mark the tab it works in, and
@@ -1417,9 +1435,6 @@ async fn one(handle: &AppHandle, tool: &str, args: &Value) -> Result<Value, Stri
             let session = asked_session(&app.store.lock().unwrap(), args)?.0;
             // A place opens its list, for the person; a pinned container opens its terminal.
             let place = matches!(&session.kind, Kind::Containers { pin: None, .. });
-            if let Kind::Containers { engine: crate::config::Engine::Kubernetes, pin: None, .. } = &session.kind {
-                return Err("Kubernetes places can't be opened yet.".into());
-            }
             let window = crate::wins::named(handle, args.get("window").and_then(Value::as_str).unwrap_or_default()).await?;
             match asked(&app, handle, Some(&window), "automation-open", json!({ "session": session })).await? {
                 0 => Err("that session opens outside xtermium (Settings > Websites)".into()),
@@ -2904,6 +2919,79 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// `containers` and `container` on a Kubernetes place: pods named with their namespace (the same name in two is
+    /// two), the container of a pod that has several asked for, no start or stop, a restart that goes to the pod's owner
+    /// after the person was asked with the owner, namespace and context in the question, and what a pod's owner can't do
+    /// refused before anyone is asked.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)] // the lock is the point: no other test may lock the app meanwhile
+    async fn container_tools_know_kubernetes_pods() {
+        use crate::agent_guard::{Answer, agent_answer, agent_questions};
+        use crate::config::{AgentRule, Engine, Portable};
+        let _one = crate::lock::TESTING.lock().unwrap();
+        let handle = crate::tests::app();
+        let dir = std::env::temp_dir().join(format!("xtm-ct8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pods.tsv"), include_bytes!("containers/samples/kubectl-pods.tsv")).unwrap();
+        let script = "@echo off\r\necho %*>> \"%~dp0calls.log\"\r\nif \"%1\"==\"config\" if \"%2\"==\"current-context\" (echo ctx-k& exit /b 0)\r\nif \"%1\"==\"config\" if \"%2\"==\"view\" (echo {\"clusters\":[{\"cluster\":{\"server\":\"https://10.0.0.5:6443\"}}]}& exit /b 0)\r\n\
+            if \"%3\"==\"get\" if \"%4\"==\"pods\" (type \"%~dp0pods.tsv\"& exit /b 0)\r\nif \"%3\"==\"get\" if \"%4\"==\"pod\" (echo b2b007c6-8b19-4168-970a-17a60d006d65& exit /b 0)\r\n\
+            if \"%3\"==\"rollout\" (echo deployment.apps/web restarted& exit /b 0)\r\nexit /b 1\r\n";
+        std::fs::write(dir.join("kubectl.cmd"), script).unwrap();
+        let program = Portable::One(dir.join("kubectl.cmd").to_string_lossy().into_owned());
+        let kind = Kind::Containers { engine: Engine::Kubernetes, on: String::new(), context: String::new(), namespace: String::new(), program, shell: String::new(), pin: None, via: None };
+        handle.state::<App>().store.lock().unwrap().sessions.push(Session { id: "id-xtm-ct8-kube".into(), agent_rule: AgentRule::Allow, ..Session::new("xtm-ct8-kube", "", kind) });
+        let caller = Caller { who: "test".into(), hung_up: tokio::sync::watch::channel(false).1 };
+        let log = || std::fs::read_to_string(dir.join("calls.log")).unwrap_or_default();
+        let listed = call(&handle, &caller, "containers", &json!({ "session": "xtm-ct8-kube" })).await.unwrap();
+        let items = listed["items"].as_array().unwrap();
+        let web = items.iter().find(|i| i["name"] == "web-758f6d5979-5sb9l").unwrap();
+        assert_eq!((web["namespace"].as_str(), web["owner"].as_str(), web["ready"].as_str()), (Some("shop"), Some("deployment/web"), Some("1/1")), "{web}");
+        assert_eq!(listed["context"], "ctx-k");
+        assert_eq!(items.iter().filter(|i| i["name"] == "solo").map(|i| i["namespace"].as_str().unwrap()).collect::<Vec<_>>().len(), 2, "the same name in two namespaces is two rows: {listed}");
+        let act = |name: &str, action: &str| json!({ "session": "xtm-ct8-kube", "name": name, "action": action });
+        // no start or stop, and nobody is asked
+        for action in ["start", "stop"] {
+            assert_eq!(call(&handle, &caller, "container", &act("web-758f6d5979-5sb9l", action)).await.unwrap_err(), "Kubernetes has no start or stop; use restart");
+        }
+        // two namespaces: say which; a pod of two containers: say which; an owner that can't restart: say why
+        let said = call(&handle, &caller, "container", &act("solo", "restart")).await.unwrap_err();
+        assert!(said.contains("several namespaces") && said.contains("lab") && said.contains("shop"), "{said}");
+        let said = call(&handle, &caller, "container", &json!({ "session": "xtm-ct8-kube", "name": "pair", "namespace": "shop", "action": "shell" })).await.unwrap_err();
+        assert!(said.contains("app, sidecar") && said.contains("container"), "{said}");
+        let said = call(&handle, &caller, "container", &json!({ "session": "xtm-ct8-kube", "name": "pair", "namespace": "shop", "container": "nope", "action": "logs" })).await.unwrap_err();
+        assert!(said.contains("no container named nope"), "{said}");
+        assert!(call(&handle, &caller, "container", &json!({ "session": "xtm-ct8-kube", "name": "migrate-v8kxq", "namespace": "shop", "action": "restart" })).await.unwrap_err().contains("runs once"));
+        assert!(call(&handle, &caller, "container", &json!({ "session": "xtm-ct8-kube", "name": "pair", "namespace": "shop", "action": "restart" })).await.unwrap_err().contains("no owner"));
+        assert!(call(&handle, &caller, "container", &json!({ "session": "xtm-ct8-kube", "name": "web-758f6d5979-5sb9l", "namespace": "nope", "action": "restart" })).await.unwrap_err().contains("no pod named"));
+        assert!(call(&handle, &caller, "container", &json!({ "session": "xtm-ct8-kube", "name": "web-758f6d5979-5sb9l", "namespace": "Shop;x", "action": "restart" })).await.is_err());
+        assert!(!log().contains("rollout"), "nothing ran: {}", log());
+        // a restart asks, with the owner, namespace and context, and then goes to the owner of that pod
+        let restart = json!({ "session": "xtm-ct8-kube", "name": "web-758f6d5979-5sb9l", "namespace": "shop", "action": "restart" });
+        let (result, q) = tokio::join!(call(&handle, &caller, "container", &restart), async {
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                assert!(Instant::now() < until, "the person was never asked");
+                if let Some(q) = agent_questions().iter().map(|q| serde_json::to_value(q).unwrap()).find(|q| q["tool"] == "container") {
+                    agent_answer(q["id"].as_u64().unwrap() as u32, Answer::Once);
+                    break q;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let what = q["what"].as_str().unwrap();
+        for part in ["restart web-758f6d5979-5sb9l", "namespace: shop", "owner: deployment/web", "context: ctx-k"] {
+            assert!(what.contains(part), "{part} in {what}");
+        }
+        assert_eq!(q["once"], true);
+        let told = result.unwrap();
+        assert_eq!(told["told"], "restarted deployment/web", "{told}");
+        assert!(log().lines().any(|l| l.ends_with("--context ctx-k rollout restart deployment/web -n shop")), "{}", log());
+        handle.state::<App>().store.lock().unwrap().sessions.retain(|s| !s.name.starts_with("xtm-ct8-"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// By hand, against a real Podman (a throwaway container, by `XTM_REAL_PODMAN`, the place's program: the words that run Podman there):
     /// `cargo test real_podman -- --ignored`. A local Podman has no connection to name, and the tools still list, start and stop (asking).
     #[cfg(windows)]
@@ -2944,8 +3032,7 @@ mod tests {
     }
 
     /// The list a place opens in is for the person: its number answers "no tab" to every tool, through
-    /// the rules or without them, and `tabs` doesn't list it. `open` says so, and turns away the engine
-    /// that has no list yet.
+    /// the rules or without them, and `tabs` doesn't list it. `open` no longer turns Kubernetes away.
     #[cfg(any(windows, target_os = "linux"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_places_list_is_no_tab_to_drive() {
@@ -2966,10 +3053,11 @@ mod tests {
         state.places.lock().unwrap().remove(&id);
         let kube = Session {
             id: "id-xtm-ct6-kube".into(),
-            ..Session::new("xtm-ct6-kube", "", Kind::Containers { engine: Engine::Kubernetes, on: String::new(), context: String::new(), namespace: String::new(), program: Default::default(), shell: String::new(), pin: None, via: None })
+            ..Session::new("xtm-ct6-kube", "", Kind::Containers { engine: Engine::Kubernetes, on: String::new(), context: String::new(), namespace: String::new(), program: crate::config::Portable::One("xtm-ct8-no-such-kubectl".into()), shell: String::new(), pin: None, via: None })
         };
         state.store.lock().unwrap().sessions.push(kube);
-        assert_eq!(one(&handle, "open", &json!({ "session": "xtm-ct6-kube" })).await.unwrap_err(), "Kubernetes places can't be opened yet.");
+        // (the place opens in a window's page: with none here it fails there, no longer for being Kubernetes')
+        assert!(!one(&handle, "open", &json!({ "session": "xtm-ct6-kube" })).await.unwrap_err().contains("can't be opened yet"));
         state.store.lock().unwrap().sessions.retain(|s| s.name != "xtm-ct6-kube");
     }
 

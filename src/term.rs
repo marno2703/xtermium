@@ -674,7 +674,7 @@ fn target(k: &Kind) -> String {
         Kind::Browser { url, .. } => url.clone(),
         Kind::File { path, .. } => path.clone(),
         Kind::Files { target, .. } => format!("files {}", target.label()),
-        Kind::Containers { engine, pin, .. } => format!("{engine:?} {}", pin.as_ref().map_or("", |p| &p.name)).trim().to_lowercase(),
+        Kind::Containers { engine, pin, .. } => format!("{engine:?} {}", pin.as_ref().map_or("", |p| p.name.split('@').next().unwrap_or_default())).trim().to_lowercase(),
         Kind::Telnet { host, port } => format!("telnet {host}:{port}"),
         Kind::Winrm { host, port, .. } => format!("winrm {host}:{port}"),
         Kind::Vnc { host, port, .. } => format!("vnc {host}:{port}"),
@@ -1221,6 +1221,14 @@ impl Inner {
     }
 }
 
+/// The server a pinned container's session runs on, if it names one.
+fn kind_server(kind: &Kind) -> Option<crate::config::Ssh> {
+    match kind {
+        Kind::Containers { via, .. } => via.as_deref().cloned(),
+        _ => None,
+    }
+}
+
 impl Tab {
     pub fn open(session: Session, look: Look, prompt: Prompter, out: Channel) -> Self {
         let (tx, rx) = unbounded_channel();
@@ -1343,6 +1351,39 @@ impl Tab {
             // A pinned container: its shell or its logs, run as the argv of `containers::argv`, here or on the server `via` names.
             // A place has no terminal: the page opens it with `containers_tab`.
             Kind::Containers { pin: None, .. } => unreachable!("a place is the page's own list (containers_tab), not a terminal"),
+            // A pinned pod or owner: which pod is ready now is asked first, at every start and every Reconnect, on the same
+            // connection that then runs its shell.
+            kind @ Kind::Containers { .. } if crate::containers::kube_pin(&kind) => {
+                let program = crate::containers::place_of(&kind).map(|(p, _)| p.program[0].clone()).unwrap_or_default();
+                match kind_server(&kind) {
+                    Some(ssh) => {
+                        let (prompt, link) = (self.prompt.clone(), self.link.clone());
+                        tauri::async_runtime::spawn(async move {
+                            let host = ssh.target.host.clone();
+                            let late: ssh::Late = Box::new(move |conn| {
+                                Box::pin(async move { crate::containers::resolve(&kind, |w| crate::containers::on_conn(&conn, w, &host)).await.map_err(|e| anyhow::anyhow!(e)) })
+                            });
+                            let r = ssh::exec_pty_late(&ssh, late, &style_term, size, &prompt, link, rx, feed).await;
+                            done(r.map_err(|e| crate::containers::there_ended(e, &program, &ssh.target.host)))
+                        });
+                    }
+                    None => {
+                        std::thread::spawn(move || {
+                            let runner = crate::containers::Runner::here();
+                            let argv = match tauri::async_runtime::block_on(crate::containers::resolve(&kind, |w| runner.go(w))) {
+                                Ok(a) => a,
+                                Err(e) => return done(Err(anyhow::anyhow!(e))),
+                            };
+                            let path = std::env::var_os("PATH").unwrap_or_default();
+                            if let Err(e) = through_cmd_whole(argv.clone(), &path) {
+                                return done(Err(anyhow::anyhow!(e)));
+                            }
+                            let r = run_argv(argv, vec![], "", &style_term, size, rx, feed);
+                            done(r.map_err(|e| crate::containers::here_ended(e, &program)))
+                        });
+                    }
+                }
+            }
             kind @ Kind::Containers { .. } => {
                 let ran = crate::containers::pinned(&kind);
                 let (argv, server, program) = match ran {
@@ -3465,7 +3506,7 @@ mod tests {
         })
         .unwrap();
         let tab = PlaceTab::new(place, Runner::here());
-        let t = |n: &str| Target { kind: ItemKind::Container, name: n.into(), container: String::new(), namespace: String::new(), id: String::new(), elsewhere: String::new() };
+        let t = |n: &str| Target { kind: ItemKind::Container, name: n.into(), container: String::new(), namespace: String::new(), id: String::new(), elsewhere: String::new(), owner: String::new() };
         let listed = rt.block_on(tab.list()).unwrap();
         println!("context {:?}, {} containers, said {:?}", listed.context, listed.items.len(), listed.said);
         let web = listed.items.iter().find(|i| i.name == "xtm-ct3-web").unwrap();
@@ -3560,7 +3601,7 @@ mod tests {
             context: String::new(),
             namespace: String::new(),
         };
-        let t = |n: &str| Target { kind: ItemKind::Container, name: n.into(), container: String::new(), namespace: String::new(), id: String::new(), elsewhere: String::new() };
+        let t = |n: &str| Target { kind: ItemKind::Container, name: n.into(), container: String::new(), namespace: String::new(), id: String::new(), elsewhere: String::new(), owner: String::new() };
         let tab = PlaceTab::new(place(&[]), Runner::on(login.clone(), ssh::tests::yes_prompter()));
         let listed = rt.block_on(tab.list()).unwrap();
         println!("over ssh: context {:?}, {} containers", listed.context, listed.items.len());
@@ -3625,6 +3666,53 @@ mod tests {
         let (r, text) = run(pin("xtm-ct3-env", crate::config::PinOpen::Shell), "echo shell-says-$((6*7)) && exit\r");
         // Said, not asserted: Docker wants a real terminal, and the stand-in server (Windows, pipes) has none to give it ("stdin is not a tty").
         println!("shell: {r:?} {text:?}");
+    }
+
+    /// Kubernetes over SSH: the same throwaway server (its environment names a kubeconfig of a throwaway cluster) in front of
+    /// this computer's `kubectl`. The list (its jsonpath reaches the server's shell quoted), the pickers, Details, and a pinned owner's
+    /// logs, whose pod is chosen on the connection that then runs them (`ssh::exec_pty_late`).
+    #[test]
+    #[ignore = "needs the throwaway server of the containers live test and a cluster its KUBECONFIG names"]
+    fn live_kubernetes_over_ssh() {
+        use crate::containers::{PlaceTab, Runner, target_of};
+        let port: u16 = std::env::var("XTERMIUM_TEST_SSHD_PORT").unwrap().parse().unwrap();
+        let _home = ssh::tests::test_home();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let endpoint = crate::config::Endpoint { host: "127.0.0.1".into(), port, user: "sotiris".into(), ..Default::default() };
+        let login = crate::config::Ssh { target: endpoint, ..Default::default() };
+        let place = crate::containers::Place { engine: crate::config::Engine::Kubernetes, program: vec!["kubectl".into()], context: String::new(), namespace: String::new() };
+        let tab = PlaceTab::new(place, Runner::on(login.clone(), ssh::tests::yes_prompter()));
+        let started = std::time::Instant::now();
+        let listed = rt.block_on(tab.list()).unwrap();
+        println!("over ssh: context {:?}, {} pods in {:?}, said {:?}", listed.context, listed.items.len(), started.elapsed(), listed.said);
+        let pair = listed.items.iter().find(|i| i.name == "pair" && i.namespace == "shop").expect("the demo cluster's pod");
+        assert_eq!((pair.ready.as_str(), pair.containers.len()), ("2/2", 2));
+        tab.pick(None, Some("shop")).unwrap();
+        let shop = rt.block_on(tab.list()).unwrap();
+        assert!(shop.items.iter().all(|i| i.namespace == "shop") && shop.namespace == "shop");
+        println!("namespaces: {:?}", rt.block_on(tab.namespaces("")).unwrap());
+        let d = rt.block_on(tab.act(&target_of(pair), "details", &listed.context)).unwrap();
+        assert!(d.contains("Name:") && d.contains("Command:") && !d.contains("sleep 30"), "{d}");
+        // a pinned owner's logs: a Job's pod that ended
+        let kind = Kind::Containers {
+            engine: crate::config::Engine::Kubernetes,
+            on: "x".into(),
+            context: listed.context.clone(),
+            namespace: "shop".into(),
+            program: Default::default(),
+            shell: String::new(),
+            pin: Some(crate::config::Pin { name: "job/migrate".into(), container: String::new(), open: crate::config::PinOpen::Logs }),
+            via: Some(Box::new(login.clone())),
+        };
+        let late: ssh::Late = Box::new(move |conn| Box::pin(async move { crate::containers::resolve(&kind, |w| crate::containers::on_conn(&conn, w, "127.0.0.1")).await.map_err(|e| anyhow::anyhow!(e)) }));
+        let (_tx, rx) = unbounded_channel();
+        let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let o = out.clone();
+        let r = rt.block_on(ssh::exec_pty_late(&login, late, "xterm-256color", (200, 24), &ssh::tests::yes_prompter(), Default::default(), rx, move |b: &[u8]| o.lock().unwrap().extend_from_slice(b)));
+        let text = String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
+        println!("logs of job/migrate: {r:?} {text:?}");
+        r.unwrap();
+        assert!(text.contains("migrated 12 tables"), "{text:?}");
     }
 
     /// A program that isn't there, or a folder that isn't, says so plainly.

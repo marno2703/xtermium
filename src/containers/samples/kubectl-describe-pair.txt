@@ -1,0 +1,76 @@
+Name:             pair
+Namespace:        shop
+Priority:         0
+Service Account:  default
+Node:             abded850262c/172.17.0.2
+Start Time:       Sun, 27 Dec 2026 06:39:02 +0200
+Labels:           <none>
+Annotations:      <none>
+Status:           Running
+IP:               10.42.0.9
+IPs:
+  IP:  10.42.0.9
+Containers:
+  app:
+    Container ID:  containerd://6d5f1455aac11b37bd0f54a6f02e5b5506fc9750a75016f82050228fde12a12a
+    Image:         busybox:1.36
+    Image ID:      docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
+    Port:          <none>
+    Host Port:     <none>
+    Command:
+      sh
+      -c
+      echo app up; while true; do sleep 30; done
+    State:          Running
+      Started:      Sun, 27 Dec 2026 06:39:05 +0200
+    Ready:          True
+    Restart Count:  0
+    Environment:    <none>
+    Mounts:
+      /var/run/secrets/kubernetes.io/serviceaccount from kube-api-access-zqlp4 (ro)
+  sidecar:
+    Container ID:  containerd://be6b3b8052563e9974f8dbe5ffcb9dcae5c5318e7be2c6a1009936710a394cdb
+    Image:         busybox:1.36
+    Image ID:      docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
+    Port:          <none>
+    Host Port:     <none>
+    Command:
+      sh
+      -c
+      echo sidecar up; while true; do sleep 30; done
+    State:          Running
+      Started:      Sun, 27 Dec 2026 06:39:05 +0200
+    Ready:          True
+    Restart Count:  0
+    Environment:    <none>
+    Mounts:
+      /var/run/secrets/kubernetes.io/serviceaccount from kube-api-access-zqlp4 (ro)
+Conditions:
+  Type                        Status
+  PodReadyToStartContainers   True 
+  Initialized                 True 
+  Ready                       True 
+  ContainersReady             True 
+  PodScheduled                True 
+Volumes:
+  kube-api-access-zqlp4:
+    Type:                    Projected (a volume that contains injected data from multiple sources)
+    TokenExpirationSeconds:  3607
+    ConfigMapName:           kube-root-ca.crt
+    Optional:                false
+    DownwardAPI:             true
+QoS Class:                   BestEffort
+Node-Selectors:              <none>
+Tolerations:                 node.kubernetes.io/not-ready:NoExecute op=Exists for 300s
+                             node.kubernetes.io/unreachable:NoExecute op=Exists for 300s
+Events:
+  Type    Reason     Age    From               Message
+  ----    ------     ----   ----               -------
+  Normal  Scheduled  2m49s  default-scheduler  Successfully assigned shop/pair to abded850262c
+  Normal  Pulling    2m50s  kubelet            spec.containers{app}: Pulling image "busybox:1.36"
+  Normal  Pulled     2m47s  kubelet            spec.containers{app}: Successfully pulled image "busybox:1.36" in 2.852s (2.852s including waiting). Image size: 2217006 bytes.
+  Normal  Created    2m47s  kubelet            spec.containers{app}: Container created
+  Normal  Started    2m47s  kubelet            spec.containers{app}: Container started
+  Normal  Pulled     2m47s  kubelet            spec.containers{sidecar}: Container image "busybox:1.36" already present on machine and can be accessed by the pod
+  Normal  Created    2m47s  kubelet            spec.containers{sidecar}: Container created
+  Normal  Started    2m47s  kubelet            spec.containers{sidecar}: Container started

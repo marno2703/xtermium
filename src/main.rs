@@ -2153,9 +2153,6 @@ fn containers_tab(app: State<App>, mut session: Session) -> Res<u32> {
         return Err("a pinned container opens as a terminal".into());
     }
     let (place, _) = containers::place_of(&session.kind)?;
-    if place.engine == config::Engine::Kubernetes {
-        return Err("only Docker and Podman can be opened yet".into());
-    }
     let runner = match &session.kind {
         Kind::Containers { via: Some(ssh), .. } => containers::Runner::on((**ssh).clone(), app.prompter.clone()),
         _ => containers::Runner::here(),
@@ -2191,6 +2188,35 @@ async fn containers_list(app: State<'_, App>, id: u32, fresh: Option<bool>) -> R
 async fn containers_do(app: State<'_, App>, id: u32, target: containers::Target, action: String, context: String) -> Res<String> {
     let place = app.places.lock().unwrap().get(&id).cloned().ok_or("this tab is closed")?;
     place.act(&target, &action, &context).await
+}
+
+/// Kubernetes: this tab lists in `context` and `namespace` from now on ("" is the context in use, every namespace; none
+/// leaves one as it is). For this tab alone: the saved session isn't changed.
+#[tauri::command]
+fn containers_pick(app: State<App>, id: u32, context: Option<String>, namespace: Option<String>) -> Res<()> {
+    let place = app.places.lock().unwrap().get(&id).cloned().ok_or("this tab is closed")?;
+    place.pick(context.as_deref(), namespace.as_deref())
+}
+
+/// The kubeconfig's contexts and the one in use, for the context picker.
+#[tauri::command]
+async fn containers_choices(app: State<'_, App>, id: u32) -> Res<containers::Choices> {
+    let place = app.places.lock().unwrap().get(&id).cloned().ok_or("this tab is closed")?;
+    place.choices().await
+}
+
+/// The namespaces of `context`, for the namespace picker.
+#[tauri::command]
+async fn containers_namespaces(app: State<'_, App>, id: u32, context: String) -> Res<Vec<String>> {
+    let place = app.places.lock().unwrap().get(&id).cloned().ok_or("this tab is closed")?;
+    place.namespaces(&context).await
+}
+
+/// Whether the pod a row names is still the one it was (its uid, read again), before a shell or logs open on it.
+#[tauri::command]
+async fn containers_check(app: State<'_, App>, id: u32, target: containers::Target, context: String) -> Res<()> {
+    let place = app.places.lock().unwrap().get(&id).cloned().ok_or("this tab is closed")?;
+    place.check(&target, &context).await
 }
 
 /// Saves a terminal's scrollback and screen as text; the path, or None if cancelled.
@@ -3081,7 +3107,7 @@ fn main() {
             containers_tab,
             containers_tab_close,
             containers_list,
-            containers_do,
+            containers_do, containers_pick, containers_choices, containers_namespaces, containers_check,
             files_working,
             files_local,
             tunnel_start,

@@ -10,7 +10,7 @@
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { copyName, ENGINES, sshSessions, type Session } from "./api";
-  import { listTakes, offers, pinned, pinSession, polls, rowKey, rows, targetOf, tone, type Item, type Listed } from "./containers";
+  import { listTakes, offers, pinned, pinSession, polls, restartable, rowKey, rows, targetOf, tone, type Choices, type Item, type Listed } from "./containers";
   import Icon from "./Icon.svelte";
   import { menu as menuAt } from "./menu";
   import Modal from "./Modal.svelte";
@@ -72,6 +72,11 @@
   type Of = { item: Item; ok: boolean; context: string };
   let menu = $state<(Of & { x: number; y: number }) | null>(null);
   let asking = $state<(Of & { action: "stop" | "restart" }) | null>(null);
+  /** A pod with several containers asks which one, for a shell, its logs or a pin: what was clicked, and the names to pick from. */
+  let which = $state<(Of & { how: "shell" | "logs" | "pin"; names: string[] }) | null>(null);
+  /** Kubernetes: the context menu (the kubeconfig's contexts, read when it opens) and the namespace question. */
+  let contexts = $state<(Choices & { x: number; y: number }) | null>(null);
+  let spaces = $state<{ list: string[]; error: string; typed: string; loading: boolean } | null>(null);
   let list = $state<HTMLElement>();
   let search = $state<HTMLInputElement>();
   let width = $state(0);
@@ -171,12 +176,38 @@
   const place = $derived(session.name);
   const ofRow = (r: { item: Item; at: number }): Of => ({ item: r.item, ok: !!listed?.actionable[r.at], context: listed?.context ?? "" });
 
-  function openIn(o: Of, how: "shell" | "logs") {
-    onopen(pinned($state.snapshot(session), o.item, how, o.context));
+  /** The containers of a pod a shell (the running ones) or logs (those that have any) can open; none for what isn't a pod. */
+  const podNames = (i: Item, how: "shell" | "logs" | "pin") => (i.kind !== "pod" ? [] : how === "logs" ? i.logged : i.containers);
+  /** Opens a shell or the logs. A pod with several containers asks which first, once; its uid is read again right before, so a pod
+   *  made again under its name isn't opened by mistake. */
+  function openIn(o: Of, how: "shell" | "logs", container = "") {
+    const names = podNames(o.item, how);
+    if (names.length > 1 && !container) return void ((menu = null), (which = { ...o, how, names }));
+    void launch(o, how, container || names[0] || "");
+  }
+  async function launch(o: Of, how: "shell" | "logs", container: string) {
+    if (o.item.kind === "pod") {
+      const key = rowKey(o.item);
+      try {
+        await invoke("containers_check", { id, target: targetOf(o.item), context: o.context });
+      } catch (e) {
+        return note(o.item.name, `${key}/${how}`, String(e));
+      }
+    }
+    onopen(pinned($state.snapshot(session), o.item, how, o.context, container));
   }
   /** "Pin as a session": what a click on Shell opens, saved beside this place's session under the container's name. */
-  function pin(o: Of) {
-    onpin(pinSession($state.snapshot(session), o.item, o.context, $state.snapshot(app.store.session), copyName));
+  function pin(o: Of, container = "") {
+    const names = podNames(o.item, "pin");
+    if (names.length > 1 && !container) return void ((menu = null), (which = { ...o, how: "pin", names }));
+    onpin(pinSession($state.snapshot(session), o.item, o.context, $state.snapshot(app.store.session), copyName, container || names[0] || ""));
+  }
+  function chosen(name: string) {
+    const w = which;
+    which = null;
+    if (!w) return;
+    if (w.how === "pin") pin(w, name);
+    else openIn(w, w.how, name);
   }
   /** Where a menu for a button opens: at the pointer, and for a key press, which has none, at the button. */
   function openMenu(e: MouseEvent, o: Of) {
@@ -272,6 +303,13 @@
   /** Why a row has no shell or no logs, where that isn't plain from its state: a service has no shell, a task
    *  runs on the node it is on (it is told where) and has a container only there. */
   function without(i: Item, what: "shell" | "logs"): string {
+    if (i.kind === "pod") {
+      if (what === "logs") return _("None of its containers has started yet, so there are no logs.");
+      if (/^Terminating/.test(i.state)) return _("It is being deleted, so it takes no new shell.");
+      if (/^(Completed|Succeeded)$/.test(i.state)) return _("It has finished, so it has no shell.");
+      if (/^(Pending|ContainerCreating|PodInitializing|Init:)/.test(i.state)) return _("It hasn't started yet, so it has no shell.");
+      return _("None of its containers is running, so it has no shell.");
+    }
     if (i.kind === "service") return what === "shell" ? _("A service has no shell. Open one in one of its tasks.") : "";
     if (i.kind === "task") {
       if (!i.here) {
@@ -282,10 +320,63 @@
     }
     return what === "shell" ? stopped(i) : "";
   }
-  /** The sentence for a task that runs on another node, shown under the row the keyboard is on. */
-  const elsewhere = (i: Item) => (i.kind === "task" && !i.here && i.node ? without(i, "shell") : "");
+  /** Why a pod's owner can't be restarted: no owner, a Job that runs once, or what kubectl doesn't roll. */
+  function restartWhy(i: Item): string {
+    const [kind, ...name] = i.owner.split("/");
+    if (!i.owner) return _("It has no owner, so there is nothing to restart. Delete it and make it again with kubectl.");
+    if (kind === "job") return _("A Job runs once, so there is nothing to restart.");
+    if (kind === "replicaset") return _("A ReplicaSet that no Deployment owns can't be restarted from here.");
+    return _("{owner} isn't something kubectl rolls, so there is nothing to restart here.", { owner: `${kind}/${name.join("/")}` });
+  }
+  /** The sentence for a row the keyboard is on: a task that runs on another node, a pod that has no restart. */
+  const elsewhere = (i: Item) => (i.kind === "task" && !i.here && i.node ? without(i, "shell") : i.kind === "pod" && !restartable(i.owner) ? restartWhy(i) : "");
+  /** What the third column says of a pod: how many of its containers are ready, and how often they restarted. */
+  const podMeta = (i: Item) => [_("{ready} ready", { ready: i.ready }), ...(i.restarts ? [_("{n} restarts", { n: i.restarts })] : [])].join(" · ");
   /** What names the place the list was read in: a Docker context, or a Podman connection. */
-  const where = $derived(listed?.context ? (kind?.engine === "podman" ? _("connection: {context}", { context: listed.context }) : _("context: {context}", { context: listed.context })) : "");
+  const kube = $derived(kind?.engine === "kubernetes");
+
+  // ---- Kubernetes: the pickers are for this tab alone (the saved session isn't changed), kept by the backend with the tab
+  /** Picks the context and/or namespace this tab lists in ("" is the one in use, every namespace) and reads the list again. */
+  async function choose(p: { context?: string; namespace?: string }) {
+    try {
+      await invoke("containers_pick", { id, ...p });
+    } catch (e) {
+      return note(engine, "pick", String(e));
+    }
+    notes = notes.filter((n) => n.key !== "pick");
+    // The list on screen is another context's or namespace's: it goes, so no row of it is taken for one of the new list.
+    [picked, listed, failure] = [{ ...picked, ...p }, null, ""];
+    refresh();
+  }
+  /** What the pickers chose since this view opened, shown until the list read in it says it. */
+  let picked = $state<{ context?: string; namespace?: string }>({});
+  /** What the head says: the list's own words; before one is read, what was picked, else what the session names. */
+  const ctxLabel = $derived((listed ? listed.context : (picked.context ?? kind?.context)) || "…");
+  const spaceLabel = $derived((listed ? listed.namespace : (picked.namespace ?? kind?.namespace)) || _("all"));
+  async function openContexts(e: MouseEvent) {
+    e.stopPropagation();
+    const b = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    try {
+      contexts = { ...(await invoke<Choices>("containers_choices", { id })), x: Math.round(b.left), y: Math.round(b.bottom) };
+    } catch (err) {
+      note(engine, "pick", String(err));
+    }
+  }
+  async function openSpaces() {
+    spaces = { list: [], error: "", typed: "", loading: true };
+    try {
+      const list = await invoke<string[]>("containers_namespaces", { id, context: (listed ? listed.context : picked.context) ?? "" });
+      if (spaces) spaces = { ...spaces, list, loading: false };
+    } catch (e) {
+      if (spaces) spaces = { ...spaces, error: String(e), loading: false };
+    }
+  }
+  function pickSpace(name: string) {
+    spaces = null;
+    void choose({ namespace: name });
+  }
+  const spaceHits = $derived(spaces ? spaces.list.filter((n) => n.includes(spaces!.typed.trim().toLowerCase())) : []);
+  const where = $derived(kind?.engine === "kubernetes" ? "" : listed?.context ? (kind?.engine === "podman" ? _("connection: {context}", { context: listed.context }) : _("context: {context}", { context: listed.context })) : "");
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -306,6 +397,10 @@
     <div class="row head">
       <SessionIcon icon={lookOf(session).icon} color={lookOf(session).color} size={13} />
       <h3 title={place}>{place}</h3>
+      {#if kube}
+        <button class="flat pick" aria-haspopup="menu" title={_("The context this list was read in. Pick another for this tab only.")} onclick={openContexts}><span class="weak">{_("context")}</span> <span class="val">{ctxLabel}</span> <Icon name="chevron-down" size={13} /></button>
+        <button class="flat pick" aria-haspopup="dialog" title={_("The namespace this list was read in. Pick another for this tab only.")} onclick={openSpaces}><span class="weak">{_("namespace")}</span> <span class="val">{spaceLabel}</span> <Icon name="chevron-down" size={13} /></button>
+      {/if}
       {#if where}<span class="weak ctx" title={kind?.engine === "podman" ? _("The connection this list was read in") : _("The context this list was read in")}>{where}</span>{/if}
       <span class="grow"></span>
       <input bind:this={search} type="search" bind:value={query} class="find" placeholder={_("Search")} aria-label={_("Search the list")} spellcheck="false" onkeydown={searchKey} />
@@ -339,7 +434,7 @@
         class:stale={!!failure}
         role="listbox"
         tabindex="0"
-        aria-label={_("Containers on {place}", { place })}
+        aria-label={kube ? _("Pods on {place}", { place }) : _("Containers on {place}", { place })}
         aria-activedescendant={cursor !== null ? `ct-${id}-${names.indexOf(cursor)}` : undefined}
         bind:this={list}
         onscroll={(e) => visible && (scrolled = e.currentTarget.scrollTop)}
@@ -368,7 +463,7 @@
             oncontextmenu={(e) => (e.preventDefault(), (cursor = key), hasMenu(r) && (menu = { ...o, x: e.clientX, y: e.clientY }))}
           >
             <span class="dot {tone(r.item)}" aria-hidden="true"></span>
-            <span class="name" title={r.item.name}>{r.item.name}</span>
+            <span class="name" title={r.item.namespace ? `${r.item.namespace}/${r.item.name}` : r.item.name}>{r.item.name}{#if r.item.namespace}<span class="weak ns"> {r.item.namespace}</span>{/if}</span>
             <span class="meta">
               <span class="image" title={r.item.image}>{r.item.image}</span>
               <span class="state" title={r.item.state}>
@@ -376,6 +471,8 @@
               </span>
               {#if r.item.kind === "task"}
                 <span class="ports weak" title={_("The node it runs on")}>{r.item.node}</span>
+              {:else if r.item.kind === "pod"}
+                <span class="ports weak words" title={podMeta(r.item)}>{podMeta(r.item)}</span>
               {:else}
                 <span class="ports weak" title={r.item.ports}>{r.item.ports}</span>
               {/if}
@@ -392,7 +489,7 @@
             {/if}
           </div>
         {:else}
-          <div class="empty weak">{query.trim() ? _("Nothing matches “{query}”.", { query: query.trim() }) : _("Nothing runs here, and nothing is stopped.")}</div>
+          <div class="empty weak">{query.trim() ? _("Nothing matches “{query}”.", { query: query.trim() }) : (kube ? _("No pod here.") : _("Nothing runs here, and nothing is stopped."))}</div>
         {/each}
       </div>
     {/if}
@@ -410,17 +507,74 @@
     {#if can.start}<button onclick={() => (void run(m, "start"), (menu = null))}><Icon name="play" />{_("Start")}</button>{/if}
     {#if can.details}<button onclick={() => (void details(m), (menu = null))}><Icon name="info-circle" />{_("Details")}</button>{/if}
     {#if can.pin}<button onclick={() => (pin(m), (menu = null))}><Icon name="plus" />{_("Pin as a session")}</button>{/if}
-    {#if can.restart}<button class="sep" onclick={() => ask(m, "restart")}><Icon name="refresh" />{_("Restart…")}</button>{/if}
+    {#if can.restart}<button class="sep" onclick={() => ask(m, "restart")}><Icon name="refresh" />{_("Restart…")}</button>
+    {:else if m.item.kind === "pod"}<button class="sep" disabled title={restartWhy(m.item)}><Icon name="refresh" />{_("Restart…")}</button>{/if}
     {#if can.stop}<button class="danger" onclick={() => ask(m, "stop")}><Icon name="stop" />{_("Stop…")}</button>{/if}
   </div>
 {/if}
 
+{#if contexts}
+  {@const cs = contexts}
+  <div class="menu" {@attach menuAt(() => (contexts = null), cs.x, cs.y)}>
+    <button onclick={() => ((contexts = null), void choose({ context: "", namespace: "" }))}><Icon name="refresh" />{cs.current ? _("The one in use now ({name})", { name: cs.current }) : _("The one in use now")}</button>
+    {#each cs.contexts as name (name)}
+      <button class:sep={name === cs.contexts[0]} onclick={() => ((contexts = null), void choose({ context: name, namespace: "" }))}>{#if name === listed?.context}<Icon name="check" />{/if}{name}</button>
+    {:else}
+      <button disabled>{_("The kubeconfig has no contexts.")}</button>
+    {/each}
+  </div>
+{/if}
+
+{#if spaces}
+  <Modal title={_("Namespace")} width={377} onclose={() => (spaces = null)}>
+    <p class="weak said">{_("This tab lists the pods of one namespace, or of all of them. The saved session stays as it is.")}</p>
+    {#if spaces.error}
+      <p class="said error-text" role="alert">{spaces.error}</p>
+      <p class="weak said">{_("Type the namespace instead.")}</p>
+    {/if}
+    <input
+      type="text"
+      class="spaces-find"
+      bind:value={spaces.typed}
+      placeholder={_("Search or type a namespace")}
+      aria-label={_("Search or type a namespace")}
+      spellcheck="false"
+      onkeydown={(e) => e.key === "Enter" && (e.preventDefault(), spaces && pickSpace(spaceHits[0] ?? spaces.typed.trim()))}
+      {@attach (el) => el.focus()}
+    />
+    <div class="choices" role="group" aria-label={_("Namespaces")}>
+      <button onclick={() => pickSpace("")}>{_("All namespaces")}</button>
+      {#if spaces.loading}<div class="weak row"><Icon name="loader-alt" spin /> {_("reading the namespaces…")}</div>{/if}
+      {#each spaceHits as n (n)}<button class:current={n === listed?.namespace} onclick={() => pickSpace(n)}>{n}</button>{/each}
+      {#if spaces.typed.trim() && !spaces.list.includes(spaces.typed.trim())}<button onclick={() => spaces && pickSpace(spaces.typed.trim())}>{_("Use “{name}”", { name: spaces.typed.trim() })}</button>{/if}
+    </div>
+  </Modal>
+{/if}
+
+{#if which}
+  {@const w = which}
+  <Modal title={_("Which container of {name}?", { name: w.item.name })} width={377} onclose={() => (which = null)}>
+    <p class="weak said">{w.how === "logs" ? _("Its logs are read one container at a time.") : w.how === "pin" ? _("The session opens in this container.") : _("The shell opens in one container.")}</p>
+    <div class="choices" role="group" aria-label={_("Containers")}>
+      {#each w.names as n, i (n)}
+        <button {@attach (el) => void (i === 0 && el.focus())} onclick={() => chosen(n)}>{n}{#if w.how === "logs" && w.item.logged.indexOf(n) < w.item.logged.length - w.item.containers.length && !w.item.containers.includes(n)}<span class="weak"> {_("init")}</span>{/if}</button>
+      {/each}
+    </div>
+  </Modal>
+{/if}
+
 {#if asking}
   {@const a = asking}
-  <Modal title={a.action === "stop" ? _("Stop {name}?", { name: a.item.name }) : _("Restart {name}?", { name: a.item.name })} width={377} onclose={() => answered(false)}>
+  {@const rolls = a.item.kind === "pod"}
+  <Modal title={rolls ? _("Restart {owner}?", { owner: a.item.owner }) : a.action === "stop" ? _("Stop {name}?", { name: a.item.name }) : _("Restart {name}?", { name: a.item.name })} width={377} onclose={() => answered(false)}>
     <p class="said">
-      {a.action === "stop" ? _("{name} stops on {place}. Start it again from this list.", { name: a.item.name, place }) : _("{name} restarts on {place}. What is open in it is cut off.", { name: a.item.name, place })}
+      {#if rolls}
+        {_("{owner} restarts in the namespace {namespace} on {place}: its pods are replaced one after another, and what is open in them is cut off.", { owner: a.item.owner, namespace: a.item.namespace, place })}
+      {:else}
+        {a.action === "stop" ? _("{name} stops on {place}. Start it again from this list.", { name: a.item.name, place }) : _("{name} restarts on {place}. What is open in it is cut off.", { name: a.item.name, place })}
+      {/if}
     </p>
+    {#if rolls}<p class="weak said">{_("Asked from the pod {name}.", { name: a.item.name })}</p>{/if}
     {#if a.context}<p class="weak said">{kind?.engine === "podman" ? _("connection: {context}", { context: a.context }) : _("context: {context}", { context: a.context })}</p>{/if}
     <div class="row">
       <button class="primary danger" onclick={() => answered(true)}>{a.action === "stop" ? _("Stop") : _("Restart")}</button>
@@ -444,8 +598,11 @@
   p {
     margin: 0;
   }
+  /* wraps when a narrow pane can't hold the pickers and the search beside the name: no control is squeezed to nothing */
   .head {
     flex: none;
+    flex-wrap: wrap;
+    row-gap: 3px;
     min-width: 0;
   }
   .head h3 {
@@ -453,6 +610,44 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .pick {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+  .pick .val {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 144px;
+  }
+  .error-text {
+    color: var(--error);
+  }
+  .spaces-find {
+    width: 100%;
+  }
+  .choices {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-height: 233px;
+    overflow-y: auto;
+  }
+  .choices button {
+    justify-content: flex-start;
+    text-align: start;
+  }
+  .choices button.current {
+    color: var(--gold);
+  }
+  .ns {
+    margin-inline-start: 5px;
+    font-weight: 400;
+    font-size: var(--t-s);
   }
   .ctx {
     min-width: 0;
@@ -561,6 +756,11 @@
   }
   [dir="rtl"] :is(.name, .image, .state, .ports) {
     text-align: right;
+  }
+  /* what the interface says (a pod's ready count) follows the interface's direction, unlike what a program printed */
+  .ports.words {
+    direction: inherit;
+    unicode-bidi: plaintext;
   }
   .name {
     font-weight: 500;
