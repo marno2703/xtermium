@@ -1199,7 +1199,7 @@ pub(crate) mod tests {
     }
 
     /// An [`Echo`] server on a free port, offering `preferred`.
-    async fn echo_server(preferred: russh::Preferred) -> u16 {
+    pub(crate) async fn echo_server(preferred: russh::Preferred) -> u16 {
         serve_echo(russh::server::Config { keys: vec![certs::tests::key()], preferred, ..Default::default() }).await
     }
 
@@ -1217,7 +1217,7 @@ pub(crate) mod tests {
     }
 
     /// Trusts the host and logs in with "pw".
-    fn yes_prompter() -> Prompter {
+    pub(crate) fn yes_prompter() -> Prompter {
         let (p, rx) = Prompter::new();
         std::thread::spawn(move || {
             for req in rx {

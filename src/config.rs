@@ -630,6 +630,68 @@ pub enum Kind {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         credential: String,
     },
+    /// A two-column file manager: this computer beside a server, reached over SFTP, S3 or FTP
+    /// (files.rs). `target` is the server as an SSH session's is, for SFTP and FTP; for S3 its
+    /// `user` is the access key id. A shared login is `target.credential`; the password or secret
+    /// key is never kept here: it comes from that login, a remembered one or a prompt.
+    Files {
+        how: FilesHow,
+        #[serde(flatten)]
+        target: Endpoint,
+        /// SFTP only: a host to hop through.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        jump: Option<Endpoint>,
+        /// S3: the server's address (`https://…`); "" is AWS.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        endpoint: String,
+        /// S3: "" is us-east-1.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        region: String,
+        /// S3: "" lists the buckets the key may see.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        bucket: String,
+        /// S3: the bucket is in the path, not in the host name (MinIO, Garage).
+        #[serde(default, skip_serializing_if = "is_false")]
+        path_style: bool,
+        /// FTP only.
+        #[serde(default, skip_serializing_if = "FtpTls::is_default")]
+        tls: FtpTls,
+        /// The folder the right column opens in.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        start: String,
+        /// The folder the left column opens in, on this computer.
+        #[serde(default, skip_serializing_if = "portable_unset")]
+        local: Portable,
+    },
+}
+
+/// What a Files session reaches its server by.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FilesHow {
+    #[default]
+    Sftp,
+    S3,
+    Ftp,
+}
+
+/// How an FTP connection is encrypted.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FtpTls {
+    /// Plain FTP that upgrades to TLS on the same port (AUTH TLS).
+    #[default]
+    Explicit,
+    /// TLS from the first byte, usually port 990.
+    Implicit,
+    /// Nothing is encrypted.
+    None,
+}
+
+impl FtpTls {
+    fn is_default(&self) -> bool {
+        *self == Self::Explicit
+    }
 }
 
 fn https_port() -> u16 {
@@ -659,6 +721,21 @@ fn flag(v: &mut Vec<String>, f: &str, value: &str) {
 }
 
 impl Kind {
+    /// Where a Files session reaches, as an assistant's rule is kept for it (agent_guard): the
+    /// server's host and port for SFTP and FTP; for S3 `bucket@host`, one place for a bucket
+    /// whatever the style of its address or the region written (`s3::place`), so a rule on one
+    /// bucket holds for it however it is reached and doesn't close another bucket of the same
+    /// provider. Nothing for any other kind, nor for an S3 address that doesn't parse.
+    pub fn files_place(&self) -> Option<(String, u16)> {
+        let Kind::Files { how, target, endpoint, region, bucket, .. } = self else {
+            return None;
+        };
+        match how {
+            FilesHow::S3 => crate::s3::place(endpoint, region, bucket),
+            _ => Some((target.host.clone(), target.port)),
+        }
+    }
+
     /// What an agent session runs, word by word: the program, the tool's own spelling of the mode,
     /// effort and model (left out where it has none), then the user's arguments, last so they win.
     /// Every flag holds for that run only. "custom" runs `args` as it is.
@@ -944,7 +1021,7 @@ fn sweep(base: &Path) {
 static KEY: Mutex<Option<Key>> = Mutex::new(None);
 
 /// Encrypted files: `<name>.xtm` in the config dir.
-const FILES: [&str; 12] = ["sessions", "settings", "known", "tabs", "sync", "logins", "background", "automation-cert", "lock", "reach", "agent-log", "handoffs"];
+const FILES: [&str; 13] = ["sessions", "settings", "known", "tabs", "sync", "logins", "background", "automation-cert", "lock", "reach", "agent-log", "handoffs", "ftp-plain"];
 
 /// Every encrypted file there can be: `FILES`, and the workspaces' own backgrounds
 /// (`background-<workspace id>`, `Settings::background_of`).
@@ -1357,6 +1434,18 @@ impl Store {
                 }
                 None
             }
+            // The login fills in the server's user (S3: the access key id), key and password; for
+            // SFTP, an SSH connection, its gateway is the jump host as an SSH session's is.
+            Kind::Files { how, target, jump, .. } => {
+                if *how == FilesHow::Sftp && jump.is_none() {
+                    *jump = self.credential(&target.credential).and_then(|c| c.gateway.as_ref()).map(Gateway::endpoint);
+                }
+                self.resolve_endpoint(target);
+                if let Some(j) = jump {
+                    self.resolve_endpoint(j);
+                }
+                None
+            }
             Kind::Rdp { user, credential, .. } => {
                 let c = self.credential(credential)?;
                 *user = c.user.clone();
@@ -1628,6 +1717,9 @@ pub struct Known {
     /// `host:port` → SHA-256 of a BMC's (self-signed) HTTPS certificate (kvm.rs)
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub https: BTreeMap<String, String>,
+    /// `host:port` → SHA-256 of the certificate of an FTP server the system's roots don't vouch for (ftp.rs)
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ftp: BTreeMap<String, String>,
     /// Certificate authorities the person added for SSH servers: `algorithm base64` → the hosts
     /// each may vouch for, `*.example.com,!old.example.com` (certs.rs)
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1656,6 +1748,57 @@ impl Known {
         }
         Ok(r)
     }
+}
+
+// ---- FTP servers the person agreed to send a password to unencrypted ----
+
+static PLAIN: Mutex<()> = Mutex::new(());
+
+/// The `host:port` of every FTP server this computer's person said yes to. A file of its own
+/// (`ftp-plain.xtm`), not part of `Known`: an agreement given on one computer is not given on the
+/// others, so it is never synced, exported or counted as data, and a sync that brings another
+/// computer's keys leaves it alone.
+pub fn plain_list() -> Vec<String> {
+    let _one = PLAIN.lock().unwrap();
+    plain_read()
+}
+
+fn plain_read() -> Vec<String> {
+    #[derive(Deserialize, Default)]
+    struct Kept {
+        #[serde(default)]
+        ids: Vec<String>,
+    }
+    read("ftp-plain").ok().and_then(|t| toml::from_str::<Kept>(&t).ok()).unwrap_or_default().ids
+}
+
+fn plain_write(ids: &[String]) -> Result<()> {
+    #[derive(Serialize)]
+    struct Kept<'a> {
+        ids: &'a [String],
+    }
+    write("ftp-plain", &toml::to_string(&Kept { ids })?)
+}
+
+pub fn plain_known(id: &str) -> bool {
+    plain_list().iter().any(|i| i == id)
+}
+
+pub fn plain_allow(id: &str) -> Result<()> {
+    let _one = PLAIN.lock().unwrap();
+    let mut ids = plain_read();
+    if !ids.iter().any(|i| i == id) {
+        ids.push(id.into());
+        plain_write(&ids)?;
+    }
+    Ok(())
+}
+
+pub fn plain_forget(id: &str) -> Result<()> {
+    let _one = PLAIN.lock().unwrap();
+    let mut ids = plain_read();
+    ids.retain(|i| i != id);
+    plain_write(&ids)
 }
 
 // ---- the workspace in use, and passwords remembered when asked for (Settings > Saved logins) ----
@@ -1930,6 +2073,126 @@ mod tests {
         let mut kind = Kind::Ssh(ssh);
         store.resolve(&mut kind);
         assert!(matches!(&kind, Kind::Ssh(s) if s.jump.as_ref().unwrap().host == "own"), "the session's own jump host wins");
+    }
+
+    /// A Files session goes through TOML as it was, and what is left at its default isn't written.
+    #[test]
+    fn files_sessions_round_trip() {
+        let sftp = Kind::Files {
+            how: FilesHow::Sftp,
+            target: Endpoint { host: "db1".into(), credential: "c1".into(), ..Default::default() },
+            jump: None,
+            endpoint: String::new(),
+            region: String::new(),
+            bucket: String::new(),
+            path_style: false,
+            tls: FtpTls::Explicit,
+            start: String::new(),
+            local: Portable::default(),
+        };
+        let text = toml::to_string(&Session::new("x", "", sftp.clone())).unwrap();
+        for left_out in ["endpoint", "region", "bucket", "path_style", "tls", "start", "local", "jump"] {
+            assert!(!text.contains(left_out), "{left_out} is a default: {text}");
+        }
+        assert!(text.contains("type = \"files\"") && text.contains("how = \"sftp\""), "{text}");
+        assert_eq!(text.matches("credential").count(), 1, "a shared login is named once: {text}");
+        let back: Session = toml::from_str(&text).unwrap();
+        assert!(back.kind == sftp);
+
+        let full = Kind::Files {
+            how: FilesHow::Ftp,
+            target: Endpoint { host: "ftp.example".into(), port: 990, user: "me".into(), ..Default::default() },
+            jump: None,
+            endpoint: "https://s3.example".into(),
+            region: "eu-west-1".into(),
+            bucket: "logs".into(),
+            path_style: true,
+            tls: FtpTls::Implicit,
+            start: "/srv".into(),
+            local: Portable::Each { windows: "C:/Work".into(), macos: String::new(), linux: "/work".into() },
+        };
+        let text = toml::to_string(&Session::new("y", "", full.clone())).unwrap();
+        assert!(text.contains("how = \"ftp\"") && text.contains("tls = \"implicit\""), "{text}");
+        assert!(toml::from_str::<Session>(&text).unwrap().kind == full);
+        let s3: Session = toml::from_str("name = \"z\"\n[kind]\ntype = \"files\"\nhow = \"s3\"\nhost = \"\"\nuser = \"AKIA\"\nbucket = \"b\"\n").unwrap();
+        assert!(matches!(&s3.kind, Kind::Files { how: FilesHow::S3, target, bucket, tls: FtpTls::Explicit, .. } if target.user == "AKIA" && bucket == "b" && target.port == 22));
+    }
+
+    #[test]
+    fn known_keeps_ftp_trust_and_old_stores_still_load() {
+        // A store from before FTP has no such fields, and writes none back while it has nothing in them.
+        let old: Known = toml::from_str("[ssh]\n\"h:22\" = \"ssh-ed25519 AAAA\"\n[rdp]\n").unwrap();
+        assert!(old.ftp.is_empty());
+        let text = toml::to_string(&old).unwrap();
+        assert!(!text.contains("ftp"), "{text}");
+        let mut k = Known::default();
+        k.ftp.insert("h:21".into(), "ab".repeat(32));
+        let back: Known = toml::from_str(&toml::to_string(&k).unwrap()).unwrap();
+        assert!(back.ftp == k.ftp, "fingerprints go on syncing like rdp's");
+    }
+
+    #[test]
+    fn the_unencrypted_agreement_stays_on_this_computer() {
+        set_key([7; 32]);
+        plain_allow("plain-test.example:21").unwrap();
+        // Not in Known, so not in what sync sends, an export, a backup, or `has_data`.
+        let sent = Known::with(|k| toml::to_string(k).unwrap()).unwrap();
+        assert!(!sent.contains("plain-test"), "{sent}");
+        // A sync that brings another computer's Known replaces ours; the agreement stays.
+        Known::with(|k| *k = Known::default()).unwrap();
+        assert!(plain_known("plain-test.example:21"));
+        assert!(files().contains(&"ftp-plain".to_string()), "it is sealed and re-sealed with the other files");
+        plain_forget("plain-test.example:21").unwrap();
+        assert!(!plain_known("plain-test.example:21"));
+    }
+
+    #[test]
+    fn an_ftp_place_is_its_host_and_port_whatever_the_encryption() {
+        let ftp = |host: &str, port, tls| Kind::Files {
+            how: FilesHow::Ftp,
+            target: Endpoint { host: host.into(), port, ..Default::default() },
+            jump: None,
+            endpoint: String::new(),
+            region: String::new(),
+            bucket: String::new(),
+            path_style: false,
+            tls,
+            start: String::new(),
+            local: Portable::default(),
+        };
+        for tls in [FtpTls::Explicit, FtpTls::Implicit, FtpTls::None] {
+            assert_eq!(ftp("ftp.example", 21, tls).files_place(), Some(("ftp.example".to_string(), 21)));
+        }
+        assert_eq!(ftp("ftp.example", 990, FtpTls::Implicit).files_place(), Some(("ftp.example".to_string(), 990)));
+    }
+
+    #[test]
+    fn files_places() {
+        let s3 = |endpoint: &str, region: &str, bucket: &str, path_style| Kind::Files {
+            how: FilesHow::S3,
+            target: Endpoint::default(),
+            jump: None,
+            endpoint: endpoint.into(),
+            region: region.into(),
+            bucket: bucket.into(),
+            path_style,
+            tls: FtpTls::Explicit,
+            start: String::new(),
+            local: Portable::default(),
+        };
+        // One bucket is one place, in either style, with the region as written or none.
+        let aws = Some(("b@s3.amazonaws.com".to_string(), 443));
+        assert_eq!(s3("", "eu-west-1", "b", false).files_place(), aws);
+        assert_eq!(s3("", "", "b", true).files_place(), aws);
+        assert_eq!(s3("https://s3.amazonaws.com", "", "b", true).files_place(), aws);
+        assert_eq!(s3("", "", "", false).files_place(), Some(("s3.amazonaws.com".into(), 443)));
+        assert_eq!(s3("http://minio:9000", "", "b", true).files_place(), Some(("b@minio".into(), 9000)));
+        assert_eq!(s3("http://minio:9000", "", "b", false).files_place(), Some(("b@minio".into(), 9000)));
+        assert_eq!(s3("minio.lan", "", "b", false).files_place(), Some(("b@minio.lan".into(), 443)));
+        assert_eq!(s3("http://[::1]:3900", "", "b", true).files_place(), Some(("b@[::1]".into(), 3900)));
+        assert_eq!(s3("", "", "my.bucket", false).files_place(), Some(("my.bucket@s3.amazonaws.com".into(), 443)));
+        assert_eq!(s3("https://not a host", "", "b", true).files_place(), None);
+        assert_eq!(Kind::Telnet { host: "h".into(), port: 23 }.files_place(), None);
     }
 
     #[test]

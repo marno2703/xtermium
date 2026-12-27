@@ -80,6 +80,15 @@ wezterm-blob-leases = { git = "https://github.com/wezterm/wezterm", rev = "e2a98
 russh-sftp = "4"
 smb2 = "0.44"
 tauri-plugin-updater = "2"
+# FTP for a Files session (ftp.rs): the tokio client over rustls with ring, the stack the app has.
+# `deprecated` is only the switch for implicit TLS (TLS from the first byte, port 990); it pulls nothing in.
+suppaftp = { version = "11", default-features = false, features = ["tokio-rustls-ring", "deprecated"] }
+# The system's trusted roots for an FTP server's certificate (ftp.rs), the verifier reqwest already uses
+# for every other HTTPS request of the app: in the build already.
+rustls-platform-verifier = "0.7"
+# Deletes on this computer go to the system's bin (files.rs `Fs::delete`). No `jiff`: only the
+# time an item was deleted needs it, and nothing here reads that.
+trash = { version = "5.4.2", default-features = false, features = ["coinit_apartmentthreaded", "freedesktop"] }
 
 # A website tab's WebView2 says when it gets the keyboard and which keys it got (web.rs), both
 # already in the build via wry; the lock asks Windows Hello and the time since the last input.

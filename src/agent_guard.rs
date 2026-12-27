@@ -12,7 +12,7 @@
 //! names up (with a cache and a short timeout) if that proves too blunt.
 
 use crate::automation::{asked_session, find_session, session_patched, tunnel_patched};
-use crate::config::{AgentRule, Endpoint, Kind, Session, Store, Tunnel, TunnelKind};
+use crate::config::{AgentRule, Endpoint, FilesHow, Kind, Session, Store, Tunnel, TunnelKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -81,6 +81,18 @@ pub struct Target {
 /// A host and port as compared: `norm`alised.
 type Place = (String, u16);
 
+/// Whether two places are one, or one is a bucket (`bucket@host`) of the server the other names
+/// (`host`, a session with no bucket, which reaches every bucket its key sees): a rule on either holds for both.
+/// Two buckets of one server don't overlap.
+fn overlap(a: &Place, b: &Place) -> bool {
+    if a == b {
+        return true;
+    }
+    let server = |p: &Place| p.0.split_once('@').map_or_else(|| (p.0.clone(), p.1, false), |(_, h)| (h.to_string(), p.1, true));
+    let (x, y) = (server(a), server(b));
+    x.0 == y.0 && x.1 == y.1 && x.2 != y.2
+}
+
 /// A host as two spellings of it are told to be one: lower case, an IP address in its usual form
 /// (the resolver takes "0x7f.1" and "2130706433" too), this computer always "localhost".
 fn norm(host: &str) -> String {
@@ -112,6 +124,8 @@ fn address(kind: &Kind) -> String {
         Kind::Serial { port, .. } => port.clone(),
         Kind::Shell { program, .. } => program.here().to_string(),
         Kind::File { path, .. } => path.clone(),
+        Kind::Files { how: FilesHow::Sftp | FilesHow::Ftp, target, .. } => target.label(),
+        Kind::Files { .. } => kind.files_place().map_or_else(String::new, |(h, p)| format!("{h}:{p}")),
         Kind::Agent { .. } => String::new(),
     }
 }
@@ -168,6 +182,16 @@ impl World<'_> {
             Kind::Browser { url, .. } => site(url).map_or_else(Vec::new, |(h, p)| direct(&h, p, self.store.gateway(kind))),
             // A serial port is a place of its own.
             Kind::Serial { port, .. } => vec![(format!("serial {}", port.to_lowercase()), 0)],
+            Kind::Files { how: FilesHow::S3, .. } => kind
+                .files_place()
+                .map(|(h, p)| match h.split_once('@') {
+                    // `bucket@host`: the host alone is told apart from another spelling of it.
+                    Some((bucket, host)) => (format!("{bucket}@{}", norm(host)), p),
+                    None => (norm(&h), p),
+                })
+                .into_iter()
+                .collect(),
+            Kind::Files { target, jump, .. } => direct(&target.host, target.port, jump.clone().or_else(|| self.store.endpoint_gateway(target))),
             Kind::Shell { .. } | Kind::Agent { .. } | Kind::File { .. } => vec![],
         };
         let mut i = 0;
@@ -190,7 +214,7 @@ impl World<'_> {
         let own = if own == AgentRule::Default { default } else { own };
         self.saved()
             .filter(|s| s.agent_rule > own && s.agent_rule != AgentRule::Default)
-            .filter(|s| self.places(&s.kind).iter().any(|p| places.contains(p)))
+            .filter(|s| self.places(&s.kind).iter().any(|p| places.iter().any(|q| overlap(p, q))))
             .map(|s| s.agent_rule)
             .fold(own, AgentRule::max)
     }
@@ -595,6 +619,10 @@ fn look(handle: &AppHandle, tool: &str, args: &Value) -> Result<(Vec<Target>, Ve
             Some(crate::Tab::Term(t)) => Some(t.session.clone()),
             Some(crate::Tab::Rdp(t)) => Some(t.session.clone()),
             Some(crate::Tab::Vnc(t)) => Some(t.session.clone()),
+            // A Files tab is its session, the server it reaches (`Kind::files_place`).
+            Some(crate::Tab::Files(t)) => Some(t.session.clone()),
+            // Its column of this computer is no tab for tools: the call ends with "no tab".
+            Some(crate::Tab::Local(_)) => None,
             None => None,
         };
         // A website's address is asked of its view: no lock is held meanwhile.
@@ -730,6 +758,132 @@ mod tests {
         assert!(!save("C:/nowhere/new.png") && save("C:/nowhere/.bashrc") && save(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/logo.png")));
         assert!(acts("screenshot", &json!({ "save": 5 })));
         assert!(save(r"\\\\host\\share\\new.png") && save("//host/share/new.png"));
+    }
+
+    fn s3(endpoint: &str, region: &str, bucket: &str, path_style: bool) -> Kind {
+        Kind::Files { how: FilesHow::S3, target: Endpoint { port: 443, ..Default::default() }, jump: None, endpoint: endpoint.into(), region: region.into(), bucket: bucket.into(), path_style, tls: Default::default(), start: String::new(), local: Default::default() }
+    }
+
+    fn sftp(host: &str, port: u16) -> Kind {
+        Kind::Files { how: FilesHow::Sftp, target: Endpoint { host: host.into(), port, ..Default::default() }, jump: None, endpoint: String::new(), region: String::new(), bucket: String::new(), path_style: false, tls: Default::default(), start: String::new(), local: Default::default() }
+    }
+
+    /// An FTP server is its host and port, whichever encryption the session asks for or an address
+    /// is typed with: a rule on the saved session holds for all of them.
+    #[test]
+    fn an_ftp_server_is_one_place_whatever_the_encryption() {
+        use crate::config::FtpTls;
+        let ftp = |host: &str, port: u16, tls: FtpTls| match sftp(host, port) {
+            Kind::Files { how: _, target, jump, endpoint, region, bucket, path_style, start, local, .. } => {
+                Kind::Files { how: crate::config::FilesHow::Ftp, target, jump, endpoint, region, bucket, path_style, tls, start, local }
+            }
+            _ => unreachable!(),
+        };
+        let (rest, none) = (Store::default(), Tabs::new());
+        let saved = named("files", ftp("Ftp.example", 21, FtpTls::Explicit), Read);
+        let store = Store { sessions: vec![saved], ..Default::default() };
+        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        let rule = |k: Kind| w.rule(None, &w.places(&k));
+        for tls in [FtpTls::Explicit, FtpTls::None] {
+            assert_eq!(rule(ftp("ftp.example", 21, tls)), Read, "{tls:?}");
+        }
+        assert_eq!(rule(ftp("FTP.EXAMPLE", 21, FtpTls::None)), Read, "typed in capitals");
+        assert_eq!(rule(ftp("ftp.example", 990, FtpTls::Implicit)), Allow, "another port is another place");
+        assert_eq!(rule(ftp("other.example", 21, FtpTls::Explicit)), Allow);
+    }
+
+    /// A rule for one bucket doesn't close the provider's other buckets; an SFTP Files session is
+    /// the same place as an SSH session to that host and port.
+    #[test]
+    fn a_bucket_is_a_place_of_its_own() {
+        let (store, rest, none) = (Store::default(), Store::default(), Tabs::new());
+        let w = World { store: &store, workspace: "", rest: &rest, default: Ask, tabs: &none };
+        let one = |k: Kind| w.places(&k);
+        assert_eq!(one(s3("", "eu-west-1", "logs", false)), [("logs@s3.amazonaws.com".to_string(), 443)]);
+        assert_ne!(one(s3("", "eu-west-1", "logs", false)), one(s3("", "eu-west-1", "backups", false)));
+        assert_eq!(one(s3("", "", "logs", false)), one(s3("https://s3.amazonaws.com", "eu-west-1", "logs", true)), "one bucket, in either style");
+        assert_eq!(one(s3("http://MinIO.lan:9000", "", "logs", true)), [("logs@minio.lan".to_string(), 9000)]);
+        assert_ne!(one(s3("http://minio.lan:9000", "", "logs", true)), one(s3("http://minio.lan:9000", "", "other", true)));
+        assert_eq!(one(s3("http://minio.lan", "", "", true)), [("minio.lan".to_string(), 80)], "no bucket: the endpoint");
+        assert_eq!(one(s3("https://minio.lan", "", "", true))[0].1, 443);
+        assert_eq!(one(sftp("Db1.example", 22)), one(ssh("db1.example", 22)));
+        assert_ne!(one(sftp("db1.example", 2222)), one(ssh("db1.example", 22)));
+        // So a stricter rule on the SSH session holds for the Files session to the same host, and a
+        // rule on one bucket for no other.
+        let guarded = named("db1", ssh("db1.example", 22), Read);
+        let bucket = named("logs", s3("", "eu-west-1", "logs", false), Read);
+        let store = Store { sessions: vec![guarded, bucket], ..Default::default() };
+        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        let rule = |k: Kind| w.rule(None, &w.places(&k));
+        assert_eq!(rule(sftp("db1.example", 22)), Read);
+        assert_eq!(rule(s3("", "eu-west-1", "logs", false)), Read);
+        assert_eq!(rule(s3("", "eu-west-1", "backups", false)), Allow);
+        assert_eq!(rule(s3("https://s3.amazonaws.com", "", "logs", true)), Read, "the other spelling of the same bucket");
+        // A session with no bucket reaches every bucket its key sees, the guarded one too, and a
+        // bucket typed at its server that no saved session names is covered by it as well.
+        assert_eq!(rule(s3("", "eu-west-1", "", false)), Read);
+        assert_eq!(rule(s3("http://minio:9000", "", "", true)), Allow, "another server");
+        let wide = named("all", s3("http://minio:9000", "", "", true), Read);
+        let store = Store { sessions: vec![wide, named("one", s3("http://minio:9000", "", "one", true), Allow)], ..Default::default() };
+        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        let rule = |k: Kind| w.rule(None, &w.places(&k));
+        assert_eq!(rule(s3("http://minio:9000", "", "typed-by-hand", true)), Read, "a bucket no session names");
+        assert_eq!(rule(s3("http://minio:9000", "", "one", true)), Read, "the key-wide Read covers it, whatever its own rule");
+        assert_eq!(rule(s3("http://other:9000", "", "typed-by-hand", true)), Allow, "another server");
+    }
+
+    /// `open` with `sftp://`, `ftp://` or `s3://` is held to the rule of the place before anything connects:
+    /// whatever the case or the port written, and a stricter rule on a saved session that reaches it
+    /// (an SSH one, an FTP one, an S3 key with a login of its own) holds; else the default, and "ask
+    /// first" is asked before the tab exists, so nothing is asked of the server, nor of the person
+    /// for a password, until they said yes.
+    #[test]
+    fn a_typed_file_address_is_held_to_its_place() {
+        use crate::config::FtpTls;
+        let (rest, none) = (Store::default(), Tabs::new());
+        let key = |endpoint: &str, bucket: &str, rule| {
+            let target = Endpoint { port: 443, user: "AKIA".into(), credential: "login1".into(), ..Default::default() };
+            named("key", Kind::Files { how: FilesHow::S3, target, jump: None, endpoint: endpoint.into(), region: String::new(), bucket: bucket.into(), path_style: false, tls: Default::default(), start: String::new(), local: Default::default() }, rule)
+        };
+        let ftp = match sftp("Ftp.example", 21) {
+            Kind::Files { target, jump, endpoint, region, bucket, path_style, start, local, .. } => {
+                Kind::Files { how: FilesHow::Ftp, target, jump, endpoint, region, bucket, path_style, tls: FtpTls::Explicit, start, local }
+            }
+            _ => unreachable!(),
+        };
+        let store = Store { sessions: vec![named("db1", ssh("db1.example", 22), Read), named("old", ftp, Read), key("", "", Read), named("logs", s3("https://minio.lan:9000", "", "logs", true), Ask)], ..Default::default() };
+        let on = |default, address: &str| met(&store, &rest, default, &none, "open", json!({ "address": address }));
+        // The SSH session's host and port, however it is spelled, and not another port.
+        for same in ["sftp://root@db1.example", "SFTP://ROOT@DB1.Example:22", "sftp db1.example", "sftp://db1.example/var/www"] {
+            assert_eq!(on(Allow, same), Read, "{same}");
+        }
+        assert_eq!(on(Allow, "sftp://db1.example:2222"), Allow, "another port is another server");
+        // The FTP session's: plain or not is no other place, nor is the case or the written port.
+        for same in ["ftp://ftp.example", "FTP://FTP.EXAMPLE:21", "ftp://me@ftp.example/in"] {
+            assert_eq!(on(Allow, same), Read, "{same}");
+        }
+        assert_eq!((on(Allow, "ftp://ftp.example:990"), on(Allow, "ftp://other.example")), (Allow, Allow));
+        // An S3 key's rule holds for every bucket it reaches at that server, one typed after its name.
+        for same in ["s3://other", "S3://OTHER", "s3://logs-2026"] {
+            assert_eq!(on(Allow, same), Read, "{same}");
+        }
+        let store = Store { sessions: vec![named("logs", s3("https://s3.amazonaws.com", "eu-west-1", "logs", false), Ask)], ..Default::default() };
+        let on = |default, address: &str| met(&store, &rest, default, &none, "open", json!({ "address": address }));
+        assert_eq!((on(Allow, "s3://logs"), on(Allow, "s3://LOGS"), on(Allow, "s3://other")), (Ask, Ask, Allow), "a rule on one bucket closes no other");
+        // The default says what an address without a saved session does: ask first.
+        for address in ["sftp://new.example", "ftp://new.example", "s3://new"] {
+            assert_eq!((on(Ask, address), on(Read, address), on(Allow, address)), (Ask, Read, Allow), "{address}");
+        }
+    }
+
+    /// An assistant has no tool to answer what a connection asks the person: a password, a secret
+    /// key, a key or certificate to trust, plain FTP. Those questions go to the window alone.
+    #[test]
+    fn no_tool_answers_a_connection_question() {
+        for t in crate::automation::tools().as_array().unwrap() {
+            let name = t["name"].as_str().unwrap();
+            assert!(!["answer", "prompt", "approve", "trust", "accept", "confirm", "agree", "remember"].iter().any(|w| name.contains(w)), "{name}");
+        }
     }
 
     /// "Always" holds for that tool, there, and for exactly that when that was the answer; never over

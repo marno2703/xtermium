@@ -1,7 +1,7 @@
 // Run with `npm test`: node runs TypeScript directly.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ACTIONS, bindings, follow, cell, chord, defaultKeys, even, fill, find, type Filter, keysOf, neighbour, nudge, type Os, ownWindow, placeholders, quickConnect, resize, score, shown, stays, TERMINAL_KEYS, tile, wheelAction, wheelChord, altGr } from "./actions.ts";
+import { ACTIONS, addressLabel, bindings, follow, cell, chord, defaultKeys, even, fill, find, type Filter, keysOf, neighbour, nudge, type Os, ownWindow, passwordIn, placeholders, quickConnect, resize, score, shown, stays, TERMINAL_KEYS, tile, wheelAction, wheelChord, altGr } from "./actions.ts";
 
 const key = (code: string, key: string, mods: Partial<KeyboardEvent> = {}) =>
   chord({ code, key, ctrlKey: false, altKey: false, shiftKey: false, metaKey: false, ...mods } as KeyboardEvent);
@@ -118,6 +118,43 @@ test("quick connect", () => {
   assert.equal(quickConnect("prod"), null, "a word is a search");
   assert.equal(quickConnect("open settings"), null);
   assert.equal(quickConnect("host:99999"), null);
+});
+
+test("quick connect: File transfer addresses", () => {
+  assert.deepEqual(quickConnect("sftp://sotiris@web1:2222"), { type: "sftp", host: "web1", port: 2222, user: "sotiris", start: "" });
+  assert.deepEqual(quickConnect("sftp web1"), { type: "sftp", host: "web1", port: 22, user: "", start: "" });
+  assert.deepEqual(quickConnect("FTP://Files.Example"), { type: "ftp", host: "Files.Example", port: 21, user: "", start: "" });
+  assert.deepEqual(quickConnect("ftp://me@192.0.2.9:2121"), { type: "ftp", host: "192.0.2.9", port: 2121, user: "me", start: "" });
+  assert.deepEqual(quickConnect("sftp://[::1]"), { type: "sftp", host: "::1", port: 22, user: "", start: "" });
+  assert.deepEqual(quickConnect("s3://backups"), { type: "s3", host: "", port: 443, user: "", bucket: "backups", start: "" });
+  assert.deepEqual(quickConnect("S3://Backups"), { type: "s3", host: "", port: 443, user: "", bucket: "backups", start: "" }, "a bucket's name is lower case");
+  // A path is the folder the server's column opens in.
+  assert.equal(quickConnect("sftp://web1/var/www")?.start, "/var/www");
+  assert.equal(quickConnect("s3://backups/2026/logs/")?.start, "/2026/logs/");
+  assert.equal(quickConnect("ftp://files.example/")?.start, "", "a bare slash is the top");
+  // No password in an address, and nothing but a bucket's name in an S3 one.
+  for (const q of ["ftp://me:pw@files.example", "sftp://me:@web1", "s3://key:secret@backups", "sftp web1:22 me:pw@x"]) assert.equal(quickConnect(q), null, q);
+  for (const q of ["s3://AKIA@backups", "s3://backups:9000", "s3://", "sftp://", "sftp", "ftp:files.example", "sftp://web1:99999", "sftp://web1:0"]) assert.equal(quickConnect(q), null, q);
+  // A ':' before the last '@' is a password whatever it holds, so nothing of one is read as a host or a folder.
+  for (const pw of ["pw", "p/w", "p@w", "p:w", "p%40w", "p#w", "p?w", "p w", "@pw"]) {
+    for (const q of [`ftp://me:${pw}@files.example`, `sftp://me:${pw}@[::1]:2222/x`, `s3://k:${pw}@b`, `sftp me:${pw}@web1`]) {
+      assert.ok(passwordIn(q), q);
+      assert.equal(quickConnect(q), null, q);
+    }
+  }
+  for (const q of ["sftp://host:2222/a@b", "s3://bucket/a:b@c"]) assert.ok(passwordIn(q) && quickConnect(q) === null, "refused as the Rust side does: " + q);
+  for (const q of ["sftp://me@web1:22/a:b", "sftp://host/a@b", "ssh://me:pw@web1", "sftp://[::1]:22", "me:pw@web1", "s3://bucket/a:b"]) assert.ok(!passwordIn(q), q);
+  // What was an address before still is, exactly: other schemes, and the ports that name a protocol.
+  assert.deepEqual(quickConnect("host:21"), { type: "ssh", host: "host", port: 21, user: "" }, "21 doesn't pick FTP");
+  assert.deepEqual(quickConnect("192.0.2.5:22"), { type: "ssh", host: "192.0.2.5", port: 22, user: "" });
+  assert.equal(quickConnect("sftp"), null);
+  assert.equal(quickConnect("ssh://web1/var")?.host, undefined, "a path was never part of the older ones");
+  assert.equal(addressLabel(quickConnect("sftp://sotiris@web1:2222/x")!), "sftp://sotiris@web1:2222");
+  assert.equal(addressLabel(quickConnect("sftp web1")!), "sftp://web1");
+  assert.equal(addressLabel(quickConnect("ftp://files.example:21")!), "ftp://files.example");
+  assert.equal(addressLabel(quickConnect("s3://backups/x")!), "s3://backups");
+  assert.equal(addressLabel(quickConnect("me@192.0.2.15:2222")!), "me@192.0.2.15:2222");
+  assert.equal(addressLabel(quickConnect("rdp://host")!), "host:3389");
 });
 
 test("snippet placeholders", () => {

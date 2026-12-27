@@ -18,6 +18,7 @@ colors:
   k-agent: "#ec6a6a"
   k-coop: "#c9b48a"
   k-file: "#d8d2bc"
+  k-files: "#78c26e"
   ok: "#4fc08d"
   warn: "#e0b04a"
   error: "#ec6a6a"
@@ -348,6 +349,7 @@ The connection hues, one per kind of session (`--k-*`), keyed like cable colours
   by the hue alone.
 - **Champagne** (`k-coop`): tabs shared with you in a Terminal Co-op ring.
 - **Paper** (`k-file`): local and server files in an editor tab.
+- **Fern** (`k-files`): Files sessions, the two-column file manager (`#3f7f2f` on light).
 
 They colour a session's icon (always), its tab's icon (unless the tab carries a mark), and the
 tile behind a kind glyph (15% of the hue). Components read them through
