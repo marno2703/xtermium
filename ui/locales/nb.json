@@ -1848,5 +1848,9 @@
   "Enter the container's name.": "Skriv inn navnet på konteineren.",
   "A container's name starts with a letter or digit and may hold letters, digits and _ . : / @ -": "Navnet på en konteiner begynner med en bokstav eller et siffer og kan inneholde bokstaver, sifre og _ . : / @ -",
   "Opens": "Åpner",
-  "Logs": "Logger"
+  "Logs": "Logger",
+  "Start a container, or open its shell or logs": "Start en container, eller åpne skallet eller loggene",
+  "Stop or restart a container": "Stopp eller start en container på nytt",
+  "xtermium always asks you before it stops or restarts a container, whatever Settings › Permissions says.": "xtermium spør deg alltid før den stopper eller starter en container på nytt, uansett hva Innstillinger › Tillatelser sier.",
+  "Containers of a Containers session: containers (what runs there), container (shell, logs, start, stop, restart). Stop and restart always ask you.": "Containere i en containerøkt: containers (hva som kjører der), container (shell, logs, start, stop, restart). Stopp og omstart spør deg alltid."
 }

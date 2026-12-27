@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Place {
     pub engine: Engine,
     pub program: Vec<String>,
@@ -818,6 +818,9 @@ pub struct PlaceTab {
     listing: Mutex<Option<(u64, u64, tokio::sync::watch::Receiver<Answer>)>>,
     /// The contexts this tab's own lists resolved: an action in a context of none of them is refused.
     resolved: Mutex<std::collections::HashSet<String>>,
+    /// The saved session this tab was opened for (its id, and the server's id): how a tool finds the
+    /// tab that is open for a place rather than starting a second program and connection.
+    owner: (String, String),
 }
 
 /// Takes the running list out of its slot when the one running it ends, however it ends.
@@ -834,7 +837,25 @@ impl Drop for Slot<'_> {
 
 impl PlaceTab {
     pub fn new(place: Place, runner: Runner) -> Self {
-        Self { place, runner, epoch: 0.into(), seq: 0.into(), listing: Mutex::new(None), resolved: Default::default() }
+        Self { place, runner, epoch: 0.into(), seq: 0.into(), listing: Mutex::new(None), resolved: Default::default(), owner: Default::default() }
+    }
+
+    /// Says which saved session (`id`, its server's id `on`) this tab is the list of.
+    pub fn owned_by(mut self, id: &str, on: &str) -> Self {
+        self.owner = (id.into(), on.into());
+        self
+    }
+
+    /// Whether this is the open tab of the saved session `id` as it is now: same server, same engine,
+    /// program, context and namespace (a session changed since the tab opened has another place).
+    pub fn serves(&self, id: &str, on: &str, place: &Place) -> bool {
+        !id.is_empty() && self.owner.0 == id && self.owner.1 == on && self.place == *place
+    }
+
+    /// Takes `context` as one this tab's lists would have resolved: for a caller that read it itself
+    /// (a tool, which shows it to the person before it acts) and acts in exactly that one.
+    pub fn knows(&self, context: &str) {
+        self.resolved.lock().unwrap().insert(context.into());
     }
 
     /// Ends the running program and the connection; the tab's asks end with an error.
@@ -872,29 +893,35 @@ impl PlaceTab {
         r
     }
 
+    /// The context a list or an action goes to. An empty one is the engine's current one: its name is
+    /// looked up once here and every action and tab from this list carries it, so a click can't go where
+    /// the current one moved to. With DOCKER_HOST set, `docker context show` says `default`, and
+    /// `--context default` is that DOCKER_HOST (checked on Docker 29), so the name stays true to where the list went.
+    pub async fn context(&self) -> Result<String, String> {
+        let place = &self.place;
+        if place.engine != Engine::Docker || !place.context.is_empty() {
+            return Ok(place.context.clone());
+        }
+        let done = self.runner.go(argv(place, &Action::Context, None)?).await?;
+        let name = String::from_utf8_lossy(&done.out).lines().next().unwrap_or("").trim().to_string();
+        if done.code != 0 || context(&name).is_err() {
+            let program = name_of(place.engine);
+            return Err(format!(
+                "couldn't tell which context {program} uses: {}",
+                if done.code != 0 {
+                    failure(program, done.code, &done.out, &done.err)
+                } else {
+                    format!("it answered \"{}\"", shown(&cut(&name, 64), false))
+                }
+            ));
+        }
+        self.resolved.lock().unwrap().insert(name.clone());
+        Ok(name)
+    }
+
     async fn list_now(&self) -> Result<Listed, String> {
         let mut place = self.place.clone();
-        // An empty context is the engine's current one: its name is looked up once here and every
-        // action and tab from this list carries it, so a click can't go where the current one moved to.
-        // With DOCKER_HOST set, `docker context show` says `default`, and `--context default` is
-        // that DOCKER_HOST (checked on Docker 29), so the name stays true to where the list went.
-        if place.engine == Engine::Docker && place.context.is_empty() {
-            let done = self.runner.go(argv(&place, &Action::Context, None)?).await?;
-            let name = String::from_utf8_lossy(&done.out).lines().next().unwrap_or("").trim().to_string();
-            if done.code != 0 || context(&name).is_err() {
-                let program = name_of(place.engine);
-                return Err(format!(
-                    "couldn't tell which context {program} uses: {}",
-                    if done.code != 0 {
-                        failure(program, done.code, &done.out, &done.err)
-                    } else {
-                        format!("it answered \"{}\"", shown(&cut(&name, 64), false))
-                    }
-                ));
-            }
-            self.resolved.lock().unwrap().insert(name.clone());
-            place.context = name;
-        }
+        place.context = self.context().await?;
         let done = self.runner.go(argv(&place, &Action::List, None)?).await?;
         let (items, said) = read(place.engine, &done.out, &done.err, done.code)?;
         Ok(Listed { actionable: items.iter().map(Item::actionable).collect(), items, context: place.context, said })
@@ -935,6 +962,78 @@ impl PlaceTab {
             _ => shown(text.trim(), true),
         })
     }
+}
+
+// ---- the tools (`containers`, `container`)
+
+/// The place a tool names, among the saved sessions of the workspace in use: by "folder/name", by
+/// name or by id, the first of those that is a Containers place. A pinned container isn't one: it is
+/// opened as a session. The guard and the tools both find it here, so what is checked is what runs.
+pub fn place_session(store: &crate::config::Store, want: &str) -> Result<usize, String> {
+    let is_place = |s: &crate::config::Session| matches!(s.kind, Kind::Containers { pin: None, .. });
+    let full = |s: &crate::config::Session| if s.folder.is_empty() { s.name.clone() } else { format!("{}/{}", s.folder, s.name) };
+    let by: [&dyn Fn(&crate::config::Session) -> bool; 3] = [&|s| full(s) == want, &|s| s.name == want, &|s| !s.id.is_empty() && s.id == want];
+    if let Some(i) = by.iter().find_map(|f| store.sessions.iter().position(|s| is_place(s) && f(s))) {
+        return Ok(i);
+    }
+    let shown_want = shown(&cut(want, 64), false);
+    match by.iter().find_map(|f| store.sessions.iter().find(|s| f(s) && !matches!(s.kind, Kind::Agent { .. }))) {
+        Some(s) if matches!(s.kind, Kind::Containers { .. }) => Err(format!("\"{shown_want}\" is a pinned container: open it with open, and name its place here")),
+        Some(_) => Err(format!("\"{shown_want}\" isn't a Containers session")),
+        None => Err(format!("no session named {shown_want}")),
+    }
+}
+
+/// What `container` is asked to do: the container's name (refused unless `named` takes it) and the
+/// action, one of those a tool has. `details` is not one: it is a page's.
+pub fn asked(args: &serde_json::Value) -> Result<(String, &'static str), String> {
+    let text = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or_default();
+    let name = named(text("name"))?.to_string();
+    let action = match text("action") {
+        "shell" => "shell",
+        "logs" => "logs",
+        "start" => "start",
+        "stop" => "stop",
+        "restart" => "restart",
+        other => return Err(format!("\"{}\" isn't something a tool does to a container (shell, logs, start, stop or restart)", shown(&cut(other, 32), false))),
+    };
+    Ok((name, action))
+}
+
+/// Whether an action is one the person is asked about whatever the rule says.
+pub fn always_asked(action: &str) -> bool {
+    matches!(action, "stop" | "restart")
+}
+
+/// The answer of `containers`: the list's items without their empty fields, those matching `grep`
+/// (against name, image, state, group and node), the first `limit`; what was left out is counted.
+pub fn answer(l: &Listed, grep: Option<&regex::Regex>, limit: usize) -> serde_json::Value {
+    use serde_json::{Value, json};
+    let kept: Vec<(&Item, bool)> = l
+        .items
+        .iter()
+        .zip(&l.actionable)
+        .filter(|(i, _)| grep.is_none_or(|re| [&i.name, &i.image, &i.state, &i.group, &i.node].iter().any(|f| re.is_match(f))))
+        .map(|(i, a)| (i, *a))
+        .collect();
+    let items: Vec<Value> = kept
+        .iter()
+        .take(limit)
+        .map(|(i, ok)| {
+            let mut v = json!({ "name": i.name, "image": i.image, "state": i.state, "ports": i.ports, "group": i.group, "node": i.node, "namespace": i.namespace, "restarts": (i.restarts > 0).then_some(i.restarts) });
+            if i.kind != ItemKind::Container {
+                v["kind"] = json!(i.kind);
+            }
+            // Listed, drawn as text, and not something a tool can act on: its name isn't one the engines take.
+            v["refused"] = json!(!ok);
+            crate::automation::lean(v)
+        })
+        .collect();
+    let mut out = json!({ "context": l.context, "items": items, "said": l.said });
+    if kept.len() > items.len() {
+        out["more"] = json!(kept.len() - items.len());
+    }
+    crate::automation::lean(out)
 }
 
 /// Environment variables whose values aren't secret and are worth seeing; every other value in an
@@ -1053,6 +1152,49 @@ mod tests {
     /// What `read` makes of a list that ended well.
     fn items(out: &[u8], err: &[u8]) -> Vec<Item> {
         read(Engine::Docker, out, err, 0).unwrap().0
+    }
+
+    /// What `containers` answers: lean, narrowed by a pattern, bounded with the rest counted, and a name the
+    /// engines wouldn't take marked, written out.
+    #[test]
+    fn the_list_a_tool_gets_is_lean_and_bounded() {
+        let mut items = items(PS, b"");
+        let first = items[0].name.clone();
+        items.push(Item { name: "web\u{202e}x; rm".into(), ..items[0].clone() });
+        let actionable = items.iter().map(Item::actionable).collect();
+        let l = Listed { items, actionable, context: "desktop-linux".into(), said: String::new() };
+        let all = answer(&l, None, 1000);
+        assert_eq!(all["context"], "desktop-linux");
+        let list = all["items"].as_array().unwrap();
+        assert_eq!(list.len(), l.items.len());
+        for i in list {
+            assert!(i["name"].is_string() && i.get("kind").is_none() && i.get("running").is_none() && i.get("said").is_none(), "empty and known fields left out: {i}");
+            assert!(i.as_object().unwrap().values().all(|v| v != "" && v != &serde_json::json!(false)), "{i}");
+        }
+        assert_eq!(list.last().unwrap()["refused"], true, "{}", list.last().unwrap());
+        assert!(list[0].get("refused").is_none());
+        assert!(all.get("more").is_none() && all.get("said").is_none());
+        // a bound, and what it left out
+        let few = answer(&l, None, 2);
+        assert_eq!((few["items"].as_array().unwrap().len(), few["more"].as_u64()), (2, Some(l.items.len() as u64 - 2)));
+        // a pattern narrows first, on name, image and state
+        let re = regex::Regex::new(&regex::escape(&first)).unwrap();
+        let some = answer(&l, Some(&re), 1000);
+        assert!(some["items"].as_array().unwrap().iter().all(|i| i["name"] == first.as_str()) && !some["items"].as_array().unwrap().is_empty());
+        let none = answer(&l, Some(&regex::Regex::new("^no such thing$").unwrap()), 10);
+        assert!(none.get("items").is_none() && none["context"] == "desktop-linux", "nothing matched: no items, like every empty field");
+    }
+
+    /// A tool finds the open tab of a saved place only while it is that place as it is now.
+    #[test]
+    fn an_open_tab_serves_its_session_as_it_is() {
+        let tab = PlaceTab::new(place(&[], "prod"), Runner::here()).owned_by("id1", "");
+        assert!(tab.serves("id1", "", &place(&[], "prod")));
+        assert!(!tab.serves("id2", "", &place(&[], "prod")), "another session");
+        assert!(!tab.serves("id1", "srv", &place(&[], "prod")), "moved to a server");
+        assert!(!tab.serves("id1", "", &place(&[], "other")), "another context");
+        assert!(!tab.serves("id1", "", &place(&["podman"], "prod")), "another program");
+        assert!(!PlaceTab::new(place(&[], ""), Runner::here()).serves("", "", &place(&[], "")), "a place that isn't saved is nobody's");
     }
 
     #[test]

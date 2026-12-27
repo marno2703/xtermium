@@ -1848,5 +1848,9 @@
   "Enter the container's name.": "Εισαγάγετε το όνομα του κοντέινερ.",
   "A container's name starts with a letter or digit and may hold letters, digits and _ . : / @ -": "Το όνομα ενός κοντέινερ αρχίζει με γράμμα ή ψηφίο και μπορεί να έχει γράμματα, ψηφία και _ . : / @ -",
   "Opens": "Ανοίγει",
-  "Logs": "Logs"
+  "Logs": "Logs",
+  "Start a container, or open its shell or logs": "Εκκίνηση ενός κοντέινερ ή άνοιγμα του κελύφους ή των αρχείων καταγραφής του",
+  "Stop or restart a container": "Διακοπή ή επανεκκίνηση ενός κοντέινερ",
+  "xtermium always asks you before it stops or restarts a container, whatever Settings › Permissions says.": "Το xtermium σας ρωτά πάντα πριν διακόψει ή επανεκκινήσει ένα κοντέινερ, ό,τι κι αν λένε οι Ρυθμίσεις › Άδειες.",
+  "Containers of a Containers session: containers (what runs there), container (shell, logs, start, stop, restart). Stop and restart always ask you.": "Κοντέινερ μιας συνεδρίας κοντέινερ: containers (τι τρέχει εκεί), container (shell, logs, start, stop, restart). Η διακοπή και η επανεκκίνηση σας ρωτούν πάντα."
 }

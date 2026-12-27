@@ -129,7 +129,7 @@ export type AgentRule = "" | "read" | "ask" | "allow";
 export const AGENT_RULES: [AgentRule, string][] = [["allow", N_("Allow")], ["ask", N_("Ask first")], ["read", N_("Read only")]];
 /** An assistant waiting for a yes (src/agent_guard.rs `Question`). `what`: all it would do, with what doesn't show
  *  written out; `tab`: it can be allowed for the tab; `until`: when it counts as denied, in ms since 1970. */
-export type AgentQuestion = { id: number; who: string; tool: string; targets: { name: string; host: string }[]; what: string; tab: boolean; until: number };
+export type AgentQuestion = { id: number; who: string; tool: string; targets: { name: string; host: string }[]; what: string; tab: boolean; /** The yes holds for this once and nothing longer is offered (stopping or restarting a container). */ once: boolean; until: number };
 /** `same` and `always` hold from now on: for exactly that call, or anything that tool does there. */
 export type AgentAnswer = "once" | "tab" | "same" | "always" | "deny";
 /** A call that was always allowed (src/agent_guard.rs `Grant`). `exactly`: the fingerprint of the one call, "" for any. */
@@ -177,6 +177,7 @@ export const AGENT_DOES: Record<string, string> = {
   tunnel_stop: N_("Stop a tunnel"),
   tunnel_delete: N_("Delete a tunnel"),
   handoff_save: N_("Save a handoff note"),
+  container: N_("Start a container, or open its shell or logs"),
 };
 /** A row of the activity log (src/agent_log.rs): `count` calls alike from `at` to `last`; `chars`: how long the text was that isn't kept. */
 export type AgentRow = { at: number; last: number; who: string; tool: string; place: string; what: string; chars?: number; outcome: string; count: number };

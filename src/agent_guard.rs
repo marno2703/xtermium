@@ -44,6 +44,8 @@ pub const ACTING: &[&str] = &[
     "tab_edit", "panes",
     "snippet_save", "snippet_delete", "tunnel_save", "tunnel_start", "tunnel_stop", "tunnel_delete",
     "handoff_save",
+    // Shell and logs open a terminal, start, stop and restart act on a container (`containers::always_asked`).
+    "container",
 ];
 
 /// Tools whose `tab` is what they work on.
@@ -76,6 +78,10 @@ pub struct Target {
     /// The tab, and for a website the site it shows: what "Allow for this tab" holds for.
     #[serde(skip)]
     tab: Option<(u32, String)>,
+    /// The person is asked whatever the rule says, and no answer is kept (Allow, "always", a tab's yes):
+    /// stopping or restarting a container.
+    #[serde(skip)]
+    floor: bool,
 }
 
 /// A host and port as compared: `norm`alised.
@@ -244,7 +250,7 @@ impl World<'_> {
     /// A session, or what would be one (a typed address, a new session): then `own` is None, and
     /// it starts from the default.
     fn session(&self, own: Option<&Session>, s: &Session) -> Target {
-        Target { name: full_name(s), host: self.address(&s.kind), rule: self.rule(own, &self.places(&s.kind)), tab: None }
+        Target { name: full_name(s), host: self.address(&s.kind), rule: self.rule(own, &self.places(&s.kind)), tab: None, floor: false }
     }
 
     fn tab(&self, tool: &str, id: Option<&Value>) -> Result<Target, String> {
@@ -260,7 +266,7 @@ impl World<'_> {
         }
         let host = shown.map_or_else(|| self.address(&s.kind), |(a, _)| a);
         let page = if now.is_some() { host.clone() } else { String::new() };
-        Ok(Target { name: full_name(s), host, rule: self.rule(Some(s), &places), tab: Some((id, page)) })
+        Ok(Target { name: full_name(s), host, rule: self.rule(Some(s), &places), tab: Some((id, page)), floor: false })
     }
 
     /// A tunnel acts on the SSH server it goes through, and leads to its other end.
@@ -268,7 +274,7 @@ impl World<'_> {
         let mut places = self.places(&Kind::Ssh(crate::config::Ssh { target: t.ssh.clone(), ..Default::default() }));
         places.extend(far_end(t));
         let to = if t.kind == TunnelKind::Dynamic { String::new() } else { format!(" → {}:{}", t.dest_host, t.dest_port) };
-        Target { name: t.name.clone(), host: format!("{}{to}", t.ssh.label()), rule: self.rule(None, &places), tab: None }
+        Target { name: t.name.clone(), host: format!("{}{to}", t.ssh.label()), rule: self.rule(None, &places), tab: None, floor: false }
     }
 
     /// Everything a call works on. The same functions the tools use find it (`find_session`,
@@ -294,6 +300,16 @@ impl World<'_> {
             "open" => {
                 let (s, saved) = asked_session(self.store, args)?;
                 vec![self.session(saved.then_some(&s), &s)]
+            }
+            // A place is read or acted on under its own rule and its server's (`places`); stopping or
+            // restarting is never let through unasked, and a read only place refuses every action.
+            "containers" | "container" => {
+                let s = &self.store.sessions[crate::containers::place_session(self.store, text("session"))?];
+                let mut t = self.session(Some(s), s);
+                if tool == "container" && crate::containers::always_asked(crate::containers::asked(args)?.1) {
+                    (t.rule, t.floor) = (t.rule.max(AgentRule::Ask), true);
+                }
+                vec![t]
             }
             "session_save" => {
                 let (at, new) = session_patched(self.store, args)?;
@@ -389,6 +405,12 @@ pub fn visible(s: &str, typed: bool) -> String {
 /// What a call would do, in full, for the question: the command, text, keys or script as they are,
 /// any other tool's arguments as JSON (the tab aside: the question names it).
 fn detail(tool: &str, args: &Value) -> String {
+    // The container, what is done to it and the context it is done in, which the call settled before asking.
+    if tool == "container" {
+        let text = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or_default();
+        let context = if text("context").is_empty() { String::new() } else { format!("\ncontext: {}", text("context")) };
+        return visible(&format!("{} {}{context}", text("action"), text("name")), false);
+    }
     let only = match tool {
         "run" => "command",
         "type" => "text",
@@ -418,6 +440,8 @@ pub struct Question {
     what: String,
     /// "Allow for this tab" can be offered: all it asks about is tabs, or it opens one.
     tab: bool,
+    /// The yes holds for this once, and the question offers nothing longer (`Target::floor`).
+    once: bool,
     /// When it counts as denied, in milliseconds since 1970.
     until: u64,
 }
@@ -618,7 +642,7 @@ fn verdict(acts: bool, on: &[Target]) -> Verdict {
 
 /// What was always allowed no longer asks.
 fn let_through(mut on: Vec<Target>, grants: &[Grant], tool: &str, args: &Value) -> Vec<Target> {
-    for t in on.iter_mut().filter(|t| t.rule == AgentRule::Ask) {
+    for t in on.iter_mut().filter(|t| t.rule == AgentRule::Ask && !t.floor) {
         if granted(grants, tool, args, t) {
             t.rule = AgentRule::Allow;
         }
@@ -661,6 +685,12 @@ fn look(handle: &AppHandle, tool: &str, args: &Value) -> Result<(Vec<Target>, Ve
     Ok((on, v))
 }
 
+/// Whether a call has good arguments and no rule refuses it outright: what is worked out before the
+/// person is asked (`container`'s context) isn't, for a place that is read only.
+pub fn runnable(handle: &AppHandle, tool: &str, args: &Value) -> bool {
+    look(handle, tool, args).is_ok_and(|(_, v)| !matches!(v, Verdict::Refuse(_)))
+}
+
 /// Lets a call through, refuses it, or asks the person first and waits for the answer; `on` gets
 /// what it works on, for the log. True: the person allowed it for the tab, not just this once.
 pub async fn check(handle: &AppHandle, caller: &Caller, tool: &str, args: &Value, on: &mut Vec<Target>) -> Result<bool, Stopped> {
@@ -679,7 +709,7 @@ pub async fn check(handle: &AppHandle, caller: &Caller, tool: &str, args: &Value
     }
     let opens = matches!(tool, "open" | "reconnect");
     let asked: Vec<Target> = targets.iter().filter(|t| t.rule == AgentRule::Ask && !allowed(t)).cloned().collect();
-    let q = Question { id: 0, who: caller.who.clone(), tool: tool.into(), tab: opens || asked.iter().all(|t| t.tab.is_some()), targets: targets.clone(), what: detail(tool, args), until: 0 };
+    let q = Question { id: 0, who: caller.who.clone(), tool: tool.into(), tab: opens || asked.iter().all(|t| t.tab.is_some()), targets: targets.clone(), what: detail(tool, args), once: asked.iter().any(|t| t.floor), until: 0 };
     let show = |q: &Question| {
         let _ = handle.emit("agent-ask", q);
         // Somewhere else on this computer: the window asks to be looked at. The notification is the
@@ -707,6 +737,8 @@ pub async fn check(handle: &AppHandle, caller: &Caller, tool: &str, args: &Value
         (now, _) if now.len() != targets.len() || !now.iter().zip(&targets).all(|(a, b)| same(a, b)) => return Err(("cancelled", "What this would work on changed while the person was asked. Look again before you try again.".into())),
         _ => {}
     }
+    // What can't be kept isn't, whatever a window sent.
+    let answer = if targets.iter().any(|t| t.floor) { Answer::Once } else { answer };
     if matches!(answer, Answer::Same | Answer::Always) {
         grant(handle, &caller.who, tool, args, &asked, answer == Answer::Always).map_err(failed)?;
     }
@@ -932,6 +964,190 @@ mod tests {
         assert_eq!(w.session(Some(&s), &s).host, "docker");
     }
 
+    fn pinned(on: &str) -> Kind {
+        Kind::Containers { engine: crate::config::Engine::Docker, on: on.into(), context: String::new(), namespace: String::new(), program: Default::default(), shell: String::new(), pin: Some(crate::config::Pin { name: "api".into(), container: String::new(), open: crate::config::PinOpen::Shell }), via: None }
+    }
+
+    fn act(session: &str, name: &str, action: &str) -> Value {
+        json!({ "session": session, "name": name, "action": action })
+    }
+
+    /// Stopping and restarting are asked about whatever the rule is and whatever was allowed before:
+    /// Allow, the default, an "always" for the tool, a tab's yes. Start, a shell and logs follow the
+    /// rule. A read only place refuses all of them.
+    #[test]
+    fn stop_and_restart_always_ask() {
+        let (rest, none) = (Store::default(), Tabs::new());
+        let store = Store { sessions: vec![named("web", place(""), Allow), named("plain", place(""), Same), named("ro", place(""), Read)], ..Default::default() };
+        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        let given = |tool: &str| vec![Grant { tool: tool.into(), name: "web".into(), host: "docker".into(), exactly: String::new(), ..Default::default() }];
+        for session in ["web", "plain"] {
+            for action in ["stop", "restart"] {
+                let args = act(session, "api", action);
+                let on = w.targets("container", &args).unwrap();
+                assert!(on.iter().all(|t| t.rule == Ask && t.floor), "{session} {action}");
+                assert_eq!(verdict(true, &let_through(on.clone(), &given("container"), "container", &args)), Verdict::Ask, "{action}: a kept answer for the tool doesn't cover it");
+                let exact = vec![Grant { exactly: print("container", &args), ..given("container").remove(0) }];
+                assert_eq!(verdict(true, &let_through(on, &exact, "container", &args)), Verdict::Ask, "{action}: nor one for exactly this");
+            }
+            for action in ["start", "shell", "logs"] {
+                let on = w.targets("container", &act(session, "api", action)).unwrap();
+                assert!(on.iter().all(|t| t.rule == Allow && !t.floor), "{session} {action}");
+                assert_eq!(verdict(true, &on), Verdict::Go);
+            }
+        }
+        // The default is Ask: those that follow the rule ask too, and "always" for the tool lets them by.
+        let w = World { default: Ask, ..w };
+        let args = act("plain", "api", "start");
+        let on = w.targets("container", &args).unwrap();
+        assert_eq!(verdict(true, &on), Verdict::Ask);
+        let grants = vec![Grant { tool: "container".into(), name: "plain".into(), host: "docker".into(), ..Default::default() }];
+        assert_eq!(verdict(true, &let_through(on, &grants, "container", &args)), Verdict::Go);
+        let on = w.targets("container", &act("plain", "api", "stop")).unwrap();
+        assert_eq!(verdict(true, &let_through(on, &grants, "container", &act("plain", "api", "stop"))), Verdict::Ask);
+        // Read only: every action is refused, shell and logs too, and reading the list is not.
+        for action in ["shell", "logs", "start", "stop", "restart"] {
+            let on = w.targets("container", &act("ro", "api", action)).unwrap();
+            assert_eq!(verdict(true, &on), Verdict::Refuse("ro".into()), "{action}");
+        }
+        let on = w.targets("containers", &json!({ "session": "ro" })).unwrap();
+        assert_eq!((on[0].rule, verdict(acts("containers", &json!({})), &on)), (Read, Verdict::Go));
+        assert!(!acts("containers", &json!({})) && acts("container", &json!({})));
+    }
+
+    /// The question says what is done, to what and in which context.
+    #[test]
+    fn the_question_names_the_container_and_its_context() {
+        let args = json!({ "session": "web", "name": "api", "action": "stop", "context": "desktop-linux" });
+        assert_eq!(detail("container", &args), "stop api\ncontext: desktop-linux");
+        assert!(print("container", &args) != print("container", &json!({ "session": "web", "name": "api", "action": "stop", "context": "prod" })), "another context is another call");
+    }
+
+    /// A name that isn't a container's, an action a tool doesn't have, a session that isn't a place: the
+    /// call ends before anyone is asked, and says the name written out.
+    #[test]
+    fn tools_refuse_what_is_not_a_container_before_anyone_is_asked() {
+        let (rest, none) = (Store::default(), Tabs::new());
+        let store = Store { sessions: vec![named("web", place(""), Allow), named("pinned", pinned(""), Allow), named("db1", ssh("db1.example", 22), Allow)], ..Default::default() };
+        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        for bad in ["web; rm -rf /", "$(id)", "a\nb", "-rf", "x\u{202e}y", "", "a b"] {
+            let e = w.targets("container", &act("web", bad, "stop")).unwrap_err();
+            assert!(e.contains("can't be used here") && !e.contains('\n') && !e.contains('\u{202e}'), "{e:?}");
+        }
+        let e = w.targets("container", &act("web", "x\ny", "start")).unwrap_err();
+        assert!(e.contains("x\\ny"), "the name is written out: {e}");
+        for action in ["details", "rm", "", "STOP", "stop "] {
+            let e = w.targets("container", &act("web", "api", action)).unwrap_err();
+            assert!(e.contains("isn't something a tool does"), "{action}: {e}");
+        }
+        for (want, said) in [("pinned", "pinned container"), ("db1", "isn't a Containers session"), ("nothing", "no session named"), ("", "no session named")] {
+            for tool in ["containers", "container"] {
+                let e = w.targets(tool, &act(want, "api", "start")).unwrap_err();
+                assert!(e.contains(said), "{tool} {want}: {e}");
+            }
+        }
+        assert!(w.targets("container", &json!({ "session": "web", "action": "start" })).is_err(), "no name");
+    }
+
+    /// A place on a server takes the strictest rule of any saved session that reaches that host: through
+    /// both tools, by the place's name, folder/name or id, a copy of the server, and a jump host.
+    #[test]
+    fn a_place_on_a_server_takes_the_strictest_rule() {
+        let (rest, none) = (Store::default(), Tabs::new());
+        let hop = Kind::Ssh(Ssh {
+            target: Endpoint { host: "localhost".into(), port: 2222, ..Default::default() },
+            jump: Some(Endpoint { host: "gate.example".into(), port: 22, ..Default::default() }),
+            ..Default::default()
+        });
+        let mut in_folder = named("far", place("idcopy"), Same);
+        in_folder.folder = "Prod".into();
+        let store = Store {
+            sessions: vec![
+                named("db1", ssh("db1.example", 22), Read),
+                named("copy", ssh("DB1.example.", 22), Allow),
+                named("hop", hop, Allow),
+                named("gate", ssh("gate.example", 2222), Read),
+                named("near", place("idcopy"), Allow),
+                in_folder,
+                named("mid", place("idhop"), Allow),
+                named("lax", place("idother"), Allow),
+                named("other", ssh("other.example", 22), Allow),
+                named("here", place(""), Allow),
+            ],
+            ..Default::default()
+        };
+        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        for tool in ["containers", "container"] {
+            let met = |session: &str| {
+                let args = if tool == "container" { act(session, "api", "start") } else { json!({ "session": session }) };
+                w.targets(tool, &args).unwrap().iter().map(|t| t.rule).max().unwrap()
+            };
+            // the server's own copy is Allow, the session saved for the same host and port is Read
+            for by in ["near", "Prod/far", "far", "idnear", "idfar"] {
+                assert_eq!(met(by), Read, "{tool} {by}");
+            }
+            assert_eq!(met("mid"), Read, "{tool}: through a jump host to a host that a read only session reaches");
+            assert_eq!(met("lax"), Allow, "{tool}");
+            assert_eq!(met("here"), Allow, "{tool}: this computer has its own");
+        }
+        // The question shows the server, and the log has it as the place.
+        let on = w.targets("container", &act("near", "api", "stop")).unwrap();
+        assert_eq!((on[0].name.as_str(), on[0].host.as_str()), ("near", "DB1.example.:22"));
+    }
+
+    /// A shell or logs tab of a place is a terminal under that place's rule: tools that run, type or press
+    /// keys in it are held to it, on this computer too, and a read only place stays read only for them.
+    #[test]
+    fn a_pin_is_held_to_its_place() {
+        let rest = Store::default();
+        let pin = |on: &str, rule| Session { agent_rule: rule, ..Session::new("api · web", "", pinned(on)) };
+        let store = Store { sessions: vec![named("db1", ssh("db1.example", 22), Read)], ..Default::default() };
+        let tabs = Tabs::from([(1, (pin("", Read), None)), (2, (pin("", Allow), None)), (3, (pin("", Same), None)), (4, (pin("iddb1", Allow), None)), (5, (Session::new("sh", "", Kind::Shell { program: Default::default(), dir: Default::default() }), None))]);
+        for tool in ["run", "type", "key"] {
+            let args = |tab: u32| json!({ "tab": tab, "command": "x", "text": "x", "keys": "x" });
+            let rule = |tab: u32, default| met(&store, &rest, default, &tabs, tool, args(tab));
+            assert_eq!(rule(1, Allow), Read, "{tool}: its place says Read, a local shell would follow the default");
+            assert_eq!(rule(5, Allow), Allow, "{tool}: the local shell");
+            assert_eq!(rule(2, Ask), Allow, "{tool}: its place says Allow");
+            assert_eq!(rule(3, Ask), Ask, "{tool}: its place follows the default");
+            assert_eq!(rule(4, Allow), Read, "{tool}: on a server, the strictest rule of the host");
+        }
+    }
+
+    /// An assistant can't remake a place around its rule: a changed program, another server or a pin is a
+    /// new session, asked about as a typed address is, and read only where its server is.
+    #[test]
+    fn a_place_cannot_be_remade_around_its_rule() {
+        let (rest, none) = (Store::default(), Tabs::new());
+        let store = Store { sessions: vec![named("web", place(""), Allow), named("db1", ssh("db1.example", 22), Read), named("sh", Kind::Shell { program: crate::config::Portable::One("bash".into()), dir: Default::default() }, Allow)], ..Default::default() };
+        let patch = |f: &dyn Fn(&mut Value)| {
+            let mut v = serde_json::to_value(&store.sessions[0]).unwrap();
+            v.as_object_mut().unwrap().remove("agent_rule");
+            f(&mut v);
+            json!({ "session": v })
+        };
+        let rule = |default, args: Value| met(&store, &rest, default, &none, "session_save", args);
+        // the same place, saved again: its own rule
+        assert_eq!(rule(Ask, patch(&|v| v["notes"] = json!("x"))), Allow);
+        // another program is a command line run on this computer: asked about, as a shell's is
+        assert_eq!(rule(Ask, patch(&|v| v["kind"]["program"] = json!("calc.exe"))), Ask);
+        let shell = json!({ "session": { "name": "sh", "kind": { "program": "calc.exe" } } });
+        assert_eq!(rule(Ask, shell), Ask, "a shell session's command is asked about the same way");
+        // another server: that server's rule
+        assert_eq!(rule(Allow, patch(&|v| v["kind"]["on"] = json!("iddb1"))), Read);
+        // a pin
+        assert_eq!(rule(Ask, patch(&|v| v["kind"]["pin"] = json!({ "name": "api", "open": "shell" }))), Ask);
+        // a place made new, with nothing of an old one's rule
+        let fresh = json!({ "session": { "name": "new", "kind": serde_json::to_value(place("iddb1")).unwrap() } });
+        assert_eq!(rule(Allow, fresh), Read);
+        // the rule is the person's
+        assert!(w_targets(&store, &rest, &none, "session_save", json!({ "session": { "name": "web", "agent_rule": "allow" } })).is_err());
+    }
+
+    fn w_targets(store: &Store, rest: &Store, tabs: &Tabs, tool: &str, args: Value) -> Result<Vec<Target>, String> {
+        World { store, workspace: "", rest, default: Ask, tabs }.targets(tool, &args)
+    }
+
     /// "Always" holds for that tool, there, and for exactly that when that was the answer; never over
     /// "Read only".
     #[test]
@@ -1138,7 +1354,7 @@ mod tests {
     fn questions_end() {
         use crate::lock::{Change, Proof};
         let _one = crate::lock::TESTING.lock().unwrap();
-        let q = || Question { id: 0, who: "codex".into(), tool: "run".into(), targets: vec![], what: "ls".into(), tab: true, until: 0 };
+        let q = || Question { id: 0, who: "codex".into(), tool: "run".into(), targets: vec![], what: "ls".into(), tab: true, once: false, until: 0 };
         let soon = Duration::from_millis(100);
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let (_here, hung_up) = watch::channel(false);

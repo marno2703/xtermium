@@ -1848,5 +1848,9 @@
   "Enter the container's name.": "コンテナーの名前を入力してください。",
   "A container's name starts with a letter or digit and may hold letters, digits and _ . : / @ -": "コンテナーの名前は英字か数字で始まり、英数字と _ . : / @ - を含められます",
   "Opens": "開くもの",
-  "Logs": "ログ"
+  "Logs": "ログ",
+  "Start a container, or open its shell or logs": "コンテナーを起動する、またはそのシェルやログを開く",
+  "Stop or restart a container": "コンテナーを停止または再起動する",
+  "xtermium always asks you before it stops or restarts a container, whatever Settings › Permissions says.": "設定 › 権限の内容にかかわらず、xtermium はコンテナーを停止または再起動する前に必ず確認します。",
+  "Containers of a Containers session: containers (what runs there), container (shell, logs, start, stop, restart). Stop and restart always ask you.": "コンテナーセッションのコンテナー: containers（そこで動いているもの）、container（shell、logs、start、stop、restart）。停止と再起動は必ず確認されます。"
 }

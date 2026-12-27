@@ -82,6 +82,15 @@ Files of an SSH tab's host (SFTP), or a file transfer tab's server (SFTP, S3, FT
   xtermium rename <tab> <remote> <to>    move or rename something there
   xtermium delete <tab> <remote>         delete a file or an empty folder there
 
+Containers of a Containers session (Docker; a session by name, folder/name or id)
+  xtermium containers <session> [--grep <regex>] [--limit <n>]
+                                         what runs in its place: the context and the containers
+  xtermium container <session> <name> shell|logs
+                                         open a terminal in a container, or its logs; prints the tab id
+                                         (run, read, type and key work in it as in any terminal)
+  xtermium container <session> <name> start|stop|restart
+                                         stop and restart always ask the person at the screen first
+
 For the person at the screen
   xtermium edit-tab <tab> [--name <name>] [--color <#rrggbb>] [--window <name|new>]
                                          name, colour or move a tab
@@ -169,7 +178,7 @@ type Call = (&'static str, Value);
 
 const COMMANDS: &[&str] = &[
     "handoffs", "handoff", "handoff-save",
-    "sessions", "tabs", "tunnels", "open", "close", "run", "read", "wait", "type", "key", "screenshot", "click", "move",
+    "containers", "container", "sessions", "tabs", "tunnels", "open", "close", "run", "read", "wait", "type", "key", "screenshot", "click", "move",
     "drag", "scroll", "tunnel", "workspaces", "workspace", "clone-workspace", "sync-workspace", "layouts", "layout", "logins", "detach", "attach", "move-to", "restore-points", "restore-point", "web-read", "web-click", "web-fill", "web-go", "web-eval", "focus", "reconnect", "files", "upload", "download", "file-read", "file-write", "mkdir", "rename", "delete", "edit-tab", "panes", "note", "snippets", "help", "--help", "-h",
 ];
 /// The options each command has; any other is refused, never dropped: it may be meant for the host.
@@ -179,6 +188,7 @@ fn options(cmd: &str) -> &'static [&'static str] {
         "handoffs" => &["--dir", "--for"],
         "handoff-save" => &["--dir", "--for", "--text"],
         "files" => &["--limit"],
+        "containers" => &["--grep", "--limit"],
         "open" => &["--shell", "--dir", "--address", "--url", "--window"],
         "run" => &["--until", "--wait", "--lines", "--grep"],
         "read" => &["--lines", "--from", "--grep"],
@@ -261,6 +271,21 @@ fn parse(args: &[String]) -> Option<Result<Call, String>> {
                 ("sessions", a)
             }
             "snippets" => ("snippets", json!({})),
+            "containers" => {
+                let mut a = json!({ "session": words(0, "a Containers session's name")? });
+                if let Some(g) = value("--grep")? {
+                    a["grep"] = json!(g);
+                }
+                if let Some(n) = number("--limit")? {
+                    a["limit"] = json!(n);
+                }
+                ("containers", a)
+            }
+            // The session and the name are one word each: quote one that has spaces.
+            "container" => {
+                let [session, name, action] = plain.as_slice() else { return Err("give a session, a container's name and shell, logs, start, stop or restart (quote a name that has spaces)".into()) };
+                ("container", json!({ "session": session, "name": name, "action": action }))
+            }
             "handoff" => ("handoffs", json!({ "id": words(0, "a handoff's id (see `xtermium handoffs`)")? })),
             "handoffs" | "handoff-save" => {
                 let dir = value("--dir")?.unwrap_or(".");
@@ -588,6 +613,12 @@ mod tests {
         assert!(p("handoff").unwrap().is_err() && p("handoff-save --text x").unwrap().is_err());
         assert_eq!(p("handoff-save Site review --for claude --text x").unwrap().unwrap(), ("handoff_save", json!({ "title": "Site review", "dir": here, "to": "claude", "text": "x" })));
         assert_eq!(p("handoff-save Review").unwrap().unwrap().1.get("text"), None, "`run` reads it from standard input");
+        assert_eq!(p("containers Prod/web --grep ^api --limit 5").unwrap().unwrap(), ("containers", json!({ "session": "Prod/web", "grep": "^api", "limit": 5 })));
+        assert_eq!(p("containers Lab web").unwrap().unwrap(), ("containers", json!({ "session": "Lab web" })));
+        assert!(p("containers").unwrap().is_err());
+        assert_eq!(p("container web api stop").unwrap().unwrap(), ("container", json!({ "session": "web", "name": "api", "action": "stop" })));
+        assert!(p("container web api").unwrap().is_err() && p("container web").unwrap().is_err() && p("container web api stop now").unwrap().is_err());
+        assert!(USAGE.contains("xtermium containers <session>") && USAGE.contains("xtermium container <session> <name> start|stop|restart"));
         assert_eq!(p("tunnel stop db").unwrap().unwrap(), ("tunnel_stop", json!({ "name": "db" })));
         assert!(p("run x ls").unwrap().is_err());
         assert!(p("run 3 --wait nope").unwrap().is_err());

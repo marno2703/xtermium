@@ -2161,7 +2161,11 @@ fn containers_tab(app: State<App>, mut session: Session) -> Res<u32> {
         _ => containers::Runner::here(),
     };
     let id = app.next_id.fetch_add(1, Relaxed);
-    app.places.lock().unwrap().insert(id, Arc::new(containers::PlaceTab::new(place, runner)));
+    let on = match &session.kind {
+        Kind::Containers { on, .. } => on.as_str(),
+        _ => "",
+    };
+    app.places.lock().unwrap().insert(id, Arc::new(containers::PlaceTab::new(place, runner).owned_by(&session.id, on)));
     Ok(id)
 }
 

@@ -1848,5 +1848,9 @@
   "Enter the container's name.": "Wpisz nazwę kontenera.",
   "A container's name starts with a letter or digit and may hold letters, digits and _ . : / @ -": "Nazwa kontenera zaczyna się od litery lub cyfry i może zawierać litery, cyfry oraz _ . : / @ -",
   "Opens": "Otwiera",
-  "Logs": "Logi"
+  "Logs": "Logi",
+  "Start a container, or open its shell or logs": "Uruchom kontener albo otwórz jego powłokę lub logi",
+  "Stop or restart a container": "Zatrzymaj lub uruchom ponownie kontener",
+  "xtermium always asks you before it stops or restarts a container, whatever Settings › Permissions says.": "xtermium zawsze pyta, zanim zatrzyma lub uruchomi ponownie kontener, niezależnie od tego, co mówią Ustawienia › Uprawnienia.",
+  "Containers of a Containers session: containers (what runs there), container (shell, logs, start, stop, restart). Stop and restart always ask you.": "Kontenery sesji kontenerów: containers (co tam działa), container (shell, logs, start, stop, restart). Zatrzymanie i ponowne uruchomienie zawsze pytają."
 }

@@ -42,12 +42,12 @@
 
   /** How long the yes holds. The one that gives least is picked, and it's the person's to widen. */
   let scope = $state<Exclude<AgentAnswer, "deny">>("once");
-  const does = $derived(AGENT_DOES[q.tool] ? _(AGENT_DOES[q.tool]) : q.tool);
+  const does = $derived(q.once ? _("Stop or restart a container") : AGENT_DOES[q.tool] ? _(AGENT_DOES[q.tool]) : q.tool);
   const scopes = $derived<[typeof scope, string][]>([
     ["once", _("This time")],
-    ...(q.tab ? [["tab", q.targets.length > 1 ? _("Until these tabs close") : _("Until this tab closes")] as [typeof scope, string]] : []),
-    ...(q.what ? [["same", _("Always, for exactly this")] as [typeof scope, string]] : []),
-    ["always", _("Always, for any “{what}” there", { what: does })],
+    ...(q.once ? [] : q.tab ? [["tab", q.targets.length > 1 ? _("Until these tabs close") : _("Until this tab closes")] as [typeof scope, string]] : []),
+    ...(q.once || !q.what ? [] : [["same", _("Always, for exactly this")] as [typeof scope, string]]),
+    ...(q.once ? [] : [["always", _("Always, for any “{what}” there", { what: does })] as [typeof scope, string]]),
   ]);
 </script>
 
@@ -82,7 +82,9 @@
       <label class="check"><input type="radio" name="scope" value={id} disabled={!ready} bind:group={scope} />{label}</label>
     {/each}
   </fieldset>
-  {#if scope === "same" || scope === "always"}
+  {#if q.once}
+    <p class="weak">{_("xtermium always asks you before it stops or restarts a container, whatever Settings › Permissions says.")}</p>
+  {:else if scope === "same" || scope === "always"}
     <p class="weak">{_("xtermium won't ask about this again, for any assistant. You can undo it in Settings › Permissions.")}</p>
   {:else}
     <p class="weak">{_("The assistant gives this name itself, and xtermium can't check it. Settings › Permissions sets what needs your answer.")}</p>
