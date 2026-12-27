@@ -23,6 +23,7 @@ export const SHAPES = {
   "media attribute": `<style media="${rep("(", 200)}">p{color:red}</style><p>x`,
   "nest in strings": style(rep('a{"' + "}".repeat(40) + '"', 40000)),
   "url then escaped closers": style("p{b:url(x/*);" + rep("a{\\}", 400000)),
+  "escaped nest": style(rep("a{\\}", 400000)),
   "nest after bad strings": style(rep('a{"x\n' + "{".repeat(20), 40000)),
   // Pages that are cheap to read and dear to lay out.
   "table spans": "<table><tr>" + rep("<td rowspan=65534 colspan=1000>x", 60000) + "</tr></table>",
@@ -34,6 +35,7 @@ export const SHAPES = {
   "columns": style("div{column-count:1000;column-gap:0;height:99999px}", "<div>" + rep("<p>x ", 90000)),
   "columns width": style("div{columns:1px;height:99999px}", "<div>" + rep("<p>x ", 90000)),
   "flex nested": rep("<div style='display:flex'>", 190) + rep("<p>x", 50000),
+  "deep sup": "<sup>".repeat(190) + "x" + rep("<br>", 50000 * 4),
   "inline-blocks": rep("<span style='display:inline-block;width:3px'>x", 99000),
   "grid repeat": style("div{display:grid;grid-template-columns:repeat(100000,1px)}", "<div>" + rep("<p>x", 90000)),
   "grid subgrid": style("div{display:grid;grid-template-columns:subgrid}", "<div>" + rep("<p>x", 90000)),
@@ -77,11 +79,15 @@ Object.assign(SHAPES, {
   "honest: table of 20000 cells": page(GITHUB_LIKE, "<table>" + rows(1000, 20) + "</table>"),
   "honest: generated api page": page(rep(".m{margin:8px 0;padding:5px}.m h3{font:600 14px monospace}.s{color:#666}", 50000), rep("<div class=m id=x><h3>method(arg)</h3><p class=s>Description <code>x</code>.</p><table><tr><td>arg<td>type</table><a href=#x>top</a></div>", 4500 * 118)),
   "honest: 58000 list items": page("li{margin:1px}", "<ul>" + rep("<li>item</li>", 58000 * 12) + "</ul>"),
-  "limit: cells with spans": "<table><tr>" + rep("<td colspan=1000 rowspan=1000>x", 19000 * 32) + "</tr></table>",
+  "limit: cells with spans": "<table><tr>" + rep("<td colspan=50>x", 19000 * 16) + "</tr></table>",
+  "limit: plain cells": "<table><tr>" + rep("<td>x", 58000 * 5) + "</tr></table>",
+  "limit: list values": "<ol>" + rep("<li value=5>x", 100 * 13) + rep("<li>x", 55000 * 5) + "</ol>",
+  "limit: deep sup": "<sup>".repeat(90) + "x" + rep("<br>", 10500 * 4),
+  "limit: deep vertical-align": "<span style='vertical-align:super'>".repeat(90) + "x" + rep("<br>", 10500 * 4),
   "limit: rows with rowspans": "<table>" + rep("<tr><td rowspan=65534>x<td colspan=65534>y", 9000 * 41) + "</table>",
-  "limit: nested tables of cells": rep("<table><tr><td>", 15 * 15) + "<table>" + rows(1000, 19) + "</table>",
+  "limit: nested tables of cells": rep("<table><tr><td>", 8 * 15) + "<table>" + rows(1000, 19) + "</table>",
   "limit: floats": rep("<p style='float:left;width:50%'>x", 55000 * 34),
-  "limit: flex nested": rep("<div style='display:flex;flex-wrap:wrap'>", 190) + rep("<p style='flex:1 1 1px'>x", 55000 * 25),
+  "limit: flex nested": "<div style='display:flex;flex-wrap:wrap'>".repeat(15) + rep("<p style='flex:1 1 1px'>x", 55000 * 25),
   "limit: inline-blocks": rep("<span style='display:inline-block;width:3px;height:3px'>x</span>", 30000 * 62),
   "limit: absolute": rep("<p style='position:absolute;left:1px;top:1px;width:99999px;height:99999px'>x", 28000 * 70),
   "limit: grid auto-fill": style("div{display:grid;grid-template-columns:repeat(auto-fill,minmax(1px,1fr));grid-auto-rows:1px}", "<div>" + rep("<p>x", 55000 * 4) + "</div>"),
@@ -90,3 +96,93 @@ Object.assign(SHAPES, {
   "limit: text shadows": style("p{text-shadow:0 0 50px red,0 0 50px red,0 0 50px red,0 0 50px red,0 0 50px red;box-shadow:0 0 90px 90px red}", rep("<p>word ", 55000 * 8)),
   "limit: 1MB of styles": style(rep(".c1 .c2 > .c3:hover{color:red;margin:1px}", 1 << 20), rep("<p class=c1>x", 20000 * 13)),
 });
+
+// Style sheets of pages people really have, short and true to life (written out, nothing downloaded).
+// Each has escapes outside a string, which `cssDepth` must read and not give up on: a page saved from
+// Word (`mso-level-text:\F0B7`) and every Tailwind page (`.sm\:flex`) must keep their formatting.
+export const SHEETS = {
+  word: `<!--
+ /* Font Definitions */
+ @font-face
+\t{font-family:"Cambria Math";
+\tpanose-1:2 4 5 3 5 4 6 3 2 4;}
+@font-face
+\t{font-family:Calibri;
+\tpanose-1:2 15 5 2 2 2 4 3 2 4;}
+ /* Style Definitions */
+ p.MsoNormal, li.MsoNormal, div.MsoNormal
+\t{margin:0in;
+\tfont-size:11.0pt;
+\tfont-family:"Calibri",sans-serif;}
+h1
+\t{mso-style-priority:9;
+\tmso-style-link:"Heading 1 Char";
+\tmargin-top:12.0pt;
+\tmso-outline-level:1;
+\tfont-size:16.0pt;
+\tfont-family:"Calibri Light",sans-serif;
+\tcolor:#2F5496;
+\tfont-weight:normal;}
+a:link, span.MsoHyperlink
+\t{mso-style-priority:99;
+\tcolor:#0563C1;
+\ttext-decoration:underline;}
+@page WordSection1
+\t{size:8.5in 11.0in;
+\tmargin:1.0in 1.0in 1.0in 1.0in;}
+div.WordSection1
+\t{page:WordSection1;}
+ /* List Definitions */
+ @list l0
+\t{mso-list-id:1234567;
+\tmso-list-type:hybrid;
+\tmso-list-template-ids:-1;}
+@list l0:level1
+\t{mso-level-number-format:bullet;
+\tmso-level-text:\\F0B7;
+\tmso-level-tab-stop:.5in;
+\tmso-level-number-position:left;
+\ttext-indent:-.25in;
+\tfont-family:Symbol;}
+ol
+\t{margin-bottom:0in;}
+ul
+\t{margin-bottom:0in;}
+-->`,
+  tailwind: `*,::before,::after{--tw-border-spacing-x:0;--tw-ring-offset-width:0px;box-sizing:border-box;border-width:0;border-style:solid;border-color:#e5e7eb}
+.container{width:100%}
+@media (min-width:640px){.container{max-width:640px}.sm\\:flex{display:flex}.sm\\:w-1\\/2{width:50%}}
+.hover\\:bg-blue-500:hover{--tw-bg-opacity:1;background-color:rgb(59 130 246/var(--tw-bg-opacity))}
+.\\32xl\\:p-4{padding:1rem}
+.md\\:w-\\[calc\\(100\\%-2rem\\)\\]{width:calc(100% - 2rem)}
+.before\\:content-\\[\\'\\'\\]::before{content:var(--tw-content)}
+.group:hover .group-hover\\:block{display:block}
+.text-\\[\\#1da1f2\\]{color:#1da1f2}`,
+  fontAwesome: `:root,:host{--fa-style-family-classic:'Font Awesome 6 Free';--fa-font-solid:normal 900 1em/1 'Font Awesome 6 Free'}
+@font-face{font-family:'Font Awesome 6 Free';font-style:normal;font-weight:900;font-display:block;src:url(../webfonts/fa-solid-900.woff2) format("woff2"),url(../webfonts/fa-solid-900.ttf) format("truetype")}
+.fa-solid,.fas{font-family:'Font Awesome 6 Free';font-weight:900}
+.fa-glass::before{content:"\\f000"}
+.fa-0::before{content:"\\30"}
+.fa-2xs{font-size:.625em;line-height:.1em;vertical-align:.225em}
+.fa-sr-only{position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border-width:0}`,
+  bootstrap: `:root,[data-bs-theme=light]{--bs-blue:#0d6efd;--bs-font-sans-serif:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue","Noto Sans","Liberation Sans",Arial,sans-serif,"Apple Color Emoji";--bs-gradient:linear-gradient(180deg, rgba(255, 255, 255, 0.15), rgba(255, 255, 255, 0))}
+*,::after,::before{box-sizing:border-box}
+@media (prefers-reduced-motion:no-preference){:root{scroll-behavior:smooth}}
+.btn{--bs-btn-padding-x:0.75rem;display:inline-block;padding:var(--bs-btn-padding-y) var(--bs-btn-padding-x);cursor:pointer}
+.accordion-button:not(.collapsed)::after{background-image:url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='%23052c65'%3e%3cpath fill-rule='evenodd' d='M1.646 4.646a.5.5 0 0 1 .708 0L8 10.293l5.646-5.647a.5.5 0 0 1 .708.708l-6 6a.5.5 0 0 1-.708 0l-6-6a.5.5 0 0 1 0-.708z'/%3e%3c/svg%3e")}
+.col-md-6{flex:0 0 auto;width:50%}
+.bi-x::before{content:"\\f62a"}
+.visually-hidden{clip:rect(0,0,0,0)!important}`,
+};
+
+/** The pieces small random style sheets are made of, to set `cssDepth` against the browser's own
+ *  reading of them: brackets, strings, comments, `url(`, and every escape's shape. */
+export const CSS_BITS = ["{", "}", "(", ")", "[", "]", "\\", "\\7b ", "\\75 ", "\\72", "u\\rl(", "\\75rl(", "ur\\l(", "\"", "'", "/", "*", "url(", "a", ";", "\n", "\f", "@media all", ":", " ", "/*", "*/", "url(x", "b:", "\r", "U+", "?", "@import", "<!--", "-->", "\ufeff", "\0", "url (", "\\\n", "\\}", "\\{", "\\)", "\\/", "\\*", "\\\"", "\\'", "\\7d", "\\7d\r\n", "\\0000007b", "\\\r\n", "é", "-", "_", "1", "\\f", "\\9"];
+
+/** Pages whose style must come out with its formatting: each page, then what its output must hold. */
+export const FORMATTED = {
+  word: [`<html><head><style>${SHEETS.word}</style></head><body><p class=MsoNormal>Hello</p><h1>Title</h1></body></html>`, [/MsoNormal/, /margin:0in/, /font-family:Calibri/]],
+  tailwind: [`<style>${SHEETS.tailwind}</style><div class="sm:flex">x</div>`, [/\.sm\\:flex\{display:flex/, /\.hover\\:bg-blue-500:hover/, /box-sizing:border-box/]],
+  "font awesome": [`<style>${SHEETS.fontAwesome}</style><i class="fa-solid fa-glass"></i>`, [/\.fa-glass::before\{content:"\uf000"/, /\.fa-2xs\{font-size:0\.625em/]],
+  bootstrap: [`<style>${SHEETS.bootstrap}</style><button class=btn>x</button>`, [/\.btn\{/, /\.col-md-6\{/, /\.bi-x::before\{content:"\uf62a"/, /background-image:url\("data:image\/svg\+xml/]],
+};

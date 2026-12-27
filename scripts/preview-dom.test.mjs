@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { hostile } from "./preview-hostile.mjs";
+import { FORMATTED } from "./preview-shapes.mjs";
 
 const BROWSERS = [
   "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
@@ -37,7 +38,7 @@ const listen = (server) => new Promise((ok) => server.listen(0, "127.0.0.1", () 
 
 const PAGE = `<!doctype html><title>app</title><body><script type="module">
 import { cleanPage, cssDepth, SANDBOX, TooBig } from "/preview.js";
-import { SHAPES } from "/shapes.js";
+import { CSS_BITS, FORMATTED, SHAPES } from "/shapes.js";
 await fetch("/start");
 const [clean, raw] = await (await fetch("/hostile")).json();
 const frame = (html) => new Promise((ok) => {
@@ -48,6 +49,8 @@ const frame = (html) => new Promise((ok) => {
   document.body.append(f);
 });
 const out = {};
+const clock = performance.now();
+out.ms = {};
 // Pages that cost far more than their size (preview-shapes.mjs): refused or left out, each fast, and
 // laid out in a frame as the editor does it. A crash of the renderer would end this test by itself.
 out.shapes = {};
@@ -67,17 +70,18 @@ for (const [k, v] of Object.entries(SHAPES)) {
   }
   out.shapes[k] = [r, cleanMs, layoutMs];
 }
+out.ms.shapes = Math.round(performance.now() - clock);
 // The depth check against the browser's own reading: for small random sheets over the characters that
-// matter, cssDepth is never less than the nesting of the rules the browser makes of them.
+// matter (and every shape an escape takes), cssDepth is never less than the nesting of the rules the
+// browser makes of them.
 {
   let seed = 12345;
   const rnd = (n) => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff) * n | 0;
-  const bits = ["{", "}", "(", ")", "[", "]", "\\\\", '"', "'", "/", "*", "url(", "a", ";", "\\n", "\\f", "@media all", ":", " ", "/*", "*/", "url(x", "b:", "\\r"];
   const real = (rules) => Math.max(0, ...Array.from(rules, (r) => 1 + (r.cssRules ? real(r.cssRules) : 0)));
   const bad = [];
   let tried = 0, finite = 0;
   for (let i = 0; i < 150000 && bad.length < 5; i++) {
-    const t = Array.from({ length: 1 + rnd(16) }, () => bits[rnd(bits.length)]).join("");
+    const t = Array.from({ length: 1 + rnd(14) }, () => CSS_BITS[rnd(CSS_BITS.length)]).join("");
     const sheet = new CSSStyleSheet();
     try { sheet.replaceSync(t); } catch { continue; }
     tried++;
@@ -87,6 +91,55 @@ for (const [k, v] of Object.entries(SHAPES)) {
   }
   out.fuzz = { tried, finite, bad };
 }
+out.ms.fuzz = Math.round(performance.now() - clock);
+// Pages whose style has escapes outside strings keep their formatting.
+out.formatted = Object.fromEntries(Object.entries(FORMATTED).map(([k, [page]]) => [k, cleanPage(page)]));
+// The text a person sees is the browser's own reading of the page, whatever its comments and styles do
+// (a style no end tag closes takes the rest of an HTML page, as it does there; svg and stray quotes aside).
+{
+  let seed = 3;
+  const rnd = (n) => { seed = (seed + 0x6D2B79F5) >>> 0; let t = seed; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return (((t ^ (t >>> 14)) >>> 0) / 4294967296) * n | 0; };
+  const bits = ["<style>", "</style>", "<style media=a>", "</style >", "<!--", "-->", "<!-->", "<!--->", "--!>", "-", "--", "<p>", "</p>", "<b>", "</b>", "honest", "t", "x{", "}", "<textarea>", "</textarea>", "<title>", "</title>", "<script>", "<" + "/script>", "<noscript>", "</noscript>", "<template>", "</template>", "<div>", "</div>", " ", "<br>", "<select>", "</select>", "<iframe>", "</iframe>", "<noembed>", "&amp;", "<!doctype html>", "<?x>", "<!x>", "<!-- x -->"];
+  const GONE = "script noembed noframes template iframe frame frameset object embed applet svg math canvas audio video source track title textarea select option optgroup datalist button input output meter progress dialog slot portal fencedframe param head link meta base style x-style".split(" ");
+  const norm = (s) => s.replace(/\\s+/g, " ").trim();
+  const text = (html) => { const d = new DOMParser().parseFromString(html, "text/html"); for (const e of Array.from(d.querySelectorAll(GONE.join(",")))) e.remove(); return norm(d.body.textContent); };
+  const bad = [];
+  let tried = 0;
+  for (let i = 0; i < 10000; i++) {
+    const html = Array.from({ length: 1 + rnd(12) }, () => bits[rnd(bits.length)]).join("");
+    tried++;
+    const [mine, theirs] = [text(cleanPage(html).html), text(html)];
+    if (mine !== theirs && bad.length < 5) bad.push([html, theirs, mine]);
+  }
+  out.visible = { tried, bad };
+}
+out.ms.visible = Math.round(performance.now() - clock);
+// Pictures of every kind an honest page has show; those that can't be bounded don't, and are counted.
+{
+  const cv = document.createElement("canvas");
+  cv.width = 40; cv.height = 30;
+  const g = cv.getContext("2d");
+  g.fillStyle = "#c33"; g.fillRect(0, 0, 40, 30); g.fillStyle = "#39c"; g.fillRect(10, 5, 20, 20);
+  const jpg = cv.toDataURL("image/jpeg");
+  const bin = atob(jpg.split(",")[1]);
+  // A phone's JPEG: its EXIF and thumbnails come before the picture and take over 64 KB.
+  const seg = (m) => "\\xff" + String.fromCharCode(m) + "\\xff\\xff" + "x".repeat(65533);
+  const svg = (inner) => "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30">' + inner + "</svg>");
+  const honest = {
+    png: cv.toDataURL("image/png"), jpeg: jpg, "jpeg with EXIF": "data:image/jpeg;base64," + btoa(bin.slice(0, 2) + seg(0xe1) + seg(0xe2) + bin.slice(2)),
+    webp: cv.toDataURL("image/webp"), gif: "data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=", svg: svg('<rect width="40" height="30" fill="#c33"/>'),
+    "svg with a filter": svg('<filter id="f"><feGaussianBlur stdDeviation="2"/></filter><rect width="30" height="20" filter="url(#f)"/>'),
+  };
+  const bomb = svg("<defs><g id='a'><rect width='1' height='1'/></g><g id='b'>" + "<use href='#a'/>".repeat(10) + "</g></defs><use href='#b'/>");
+  const refused = { "percent-escaped": "data:image/png," + encodeURIComponent(atob(cv.toDataURL("image/png").split(",")[1])), "bad base64": "data:image/png;base64,@@@@", avif: "data:image/avif;base64,AAAAHGZ0eXBhdmlm", "use of use": bomb };
+  const page = "<p>" + Object.entries({ ...honest, ...refused }).map(([k, v]) => '<img alt="' + k + '" src="' + v + '">').join("") + "</p>";
+  const c = cleanPage(page);
+  const f = await frame(c.html);
+  await Promise.all([...f.contentDocument.images].map((i) => i.decode().catch(() => {})));
+  out.pictures = { left: c.left, shown: [...f.contentDocument.images].filter((i) => i.naturalWidth > 0).map((i) => i.alt), kept: [...f.contentDocument.images].map((i) => i.alt), want: Object.keys(honest) };
+  f.remove();
+}
+out.ms.pictures = Math.round(performance.now() - clock);
 // A style's text is read as the text it was, and nothing after a style is taken into it.
 out.styles = {
   angle: cleanPage('<style>p::before{content:"<b>&amp;"}</style><p>after</p>').html,
@@ -236,24 +289,45 @@ test("the cleaned page loads and runs nothing, in a frame set up as the editor d
   assert.ok(out.cleaned.left >= 30, `left out: ${out.cleaned.left}`);
   // Markdown's blocks take their direction from their text; a given one stays, code has none.
   assert.match(out.auto, /<p dir="auto">a<\/p><ul dir="auto"><li dir="auto">b<\/li><\/ul><pre>c<\/pre><p dir="ltr">d<\/p>/);
+  t.diagnostic(`page time, ms (cumulative): ${JSON.stringify(out.ms)}`);
   // Pages that cost far more than their size are refused or have the costly part left out, each fast.
   // The limits are what a slow computer still passes: the app's own are a tenth of them.
   const slowest = Object.entries(out.shapes).sort((a, b) => b[1][1] + b[1][2] - (a[1][1] + a[1][2]))[0];
   t.diagnostic(`slowest shape: ${slowest[0]}, read ${slowest[1][1]} ms, laid out ${slowest[1][2]} ms`);
+  t.diagnostic(Object.entries(out.shapes).sort((a, b) => b[1][1] + b[1][2] - (a[1][1] + a[1][2])).slice(0, 12).map(([k, v]) => `${k} ${v[1] + v[2]}`).join(", "));
   for (const [name, [result, cleanMs, layoutMs]] of Object.entries(out.shapes)) {
-    assert.match(result, /^(?:ok:\d+|deep|many|slow|long)$/, `${name}: ${result}`);
+    assert.match(result, /^(?:ok:\d+|deep|many|cells|slow|long)$/, `${name}: ${result}`);
     assert.ok(cleanMs < 3000 && layoutMs < 8000, `${name} took ${cleanMs} + ${layoutMs} ms`);
   }
   // Styles that nest are left out, counted, not read; a fine page is shown whole.
   for (const name of Object.keys(out.shapes).filter((n) => n.startsWith("honest: "))) assert.equal(out.shapes[name][0], "ok:0", `${name} is shown whole`);
   assert.equal(out.shapes["url then escaped closers"][0], "ok:1");
-  for (const name of ["rules nested", "media nested", "supports nested", ":is() nested", "value parentheses", "inline style nested", "nest in strings", "nest after bad strings"]) assert.equal(out.shapes[name][0], "ok:1", name);
+  for (const name of ["rules nested", "media nested", "supports nested", ":is() nested", "value parentheses", "inline style nested", "nest in strings", "nest after bad strings", "escaped nest"]) assert.equal(out.shapes[name][0], "ok:1", name);
   assert.equal(out.shapes.fine[0], "ok:0");
-  assert.equal(out.shapes["table spans"][0], "ok:0");
+  // A table is bound by its elements alone, and by what its spans take besides; deep nesting by depth and by depth times elements.
+  assert.equal(out.shapes["table spans"][0], "cells");
+  assert.equal(out.shapes["table cells with spans"][0], "ok:0");
+  assert.equal(out.shapes["deep sup"][0], "deep");
+  for (const name of Object.keys(out.shapes).filter((n) => n.startsWith("limit: cells") || n.startsWith("limit: plain") || n.startsWith("limit: deep") || n.startsWith("limit: sup") || n.startsWith("limit: list") || n.startsWith("limit: nested"))) assert.equal(out.shapes[name][0], "ok:0", name);
   // The depth check holds against the browser's own reading of small random sheets, and reads some of them.
   t.diagnostic(`depth check against the browser: ${out.fuzz.tried} small sheets, ${out.fuzz.finite} read (the rest left out), ${out.fuzz.bad.length} read as shallower than the browser did`);
   assert.deepEqual(out.fuzz.bad, [], "cssDepth was less than the nesting the browser made");
   assert.ok(out.fuzz.tried > 20000 && out.fuzz.finite > 5000, JSON.stringify([out.fuzz.tried, out.fuzz.finite]));
+  // Pages saved from Word, Tailwind, Font Awesome and Bootstrap keep their formatting: an escape outside a string doesn't cost the sheet.
+  for (const [name, [, wants]] of Object.entries(FORMATTED)) {
+    const { html: made, left } = out.formatted[name];
+    for (const want of wants) assert.match(made, want, `${name}: ${want}`);
+    assert.ok(left <= 3, `${name} left out ${left}`);
+  }
+  assert.equal(out.formatted.tailwind.left, 0);
+  assert.equal(out.formatted.bootstrap.left, 0);
+  // The text a person sees is the browser's own, wherever comments end and styles begin.
+  t.diagnostic(`visible text against the browser's own reading: ${out.visible.tried} small pages, ${out.visible.bad.length} different`);
+  assert.deepEqual(out.visible.bad, [], "the page shows other text than the browser's");
+  // An honest page's pictures show; the ones that can't be bounded are left out and counted.
+  const pic = out.pictures;
+  assert.deepEqual(pic.shown, pic.want, JSON.stringify(pic));
+  assert.equal(pic.left, 4, JSON.stringify(pic));
   // A style's text is whole, and what follows a style is not lost.
   assert.match(out.styles.angle, /content:"\\3c b>&amp;"/);
   assert.match(out.styles.angle, /<p>after<\/p>/);

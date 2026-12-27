@@ -26,6 +26,32 @@ export const LIMIT = 2 * 1024 * 1024;
  *  from another page of the same window is of one that died (a renderer that crashed). */
 export const PAGE = Math.random().toString(36).slice(2) + Date.now().toString(36);
 
+/** The note that a page is being drawn, the net against a file that crashes the window on every
+ *  start (src/preview.rs `Drawing`): `begin` writes it and renews it every `every` ms while the page
+ *  is drawn, `end` takes it away. Each draw has a number of its own and a newer one takes the note
+ *  over, so an older draw that is still waiting (for a slow picture) ends nothing of the newer one's:
+ *  `end(id)` does something only for the draw that has the note, `end()` for whichever has it. */
+export function drawNote(send: (what: "preview_drawing" | "preview_drawn") => unknown, every = 500) {
+  let holder = 0;
+  let beat: ReturnType<typeof setInterval> | undefined;
+  return {
+    async begin(id: number) {
+      holder = id;
+      clearInterval(beat);
+      await send("preview_drawing");
+      // (A newer draw may have taken over while the note was being written.)
+      if (holder === id) beat = setInterval(() => void send("preview_drawing"), every);
+    },
+    /** Whether the note went, which is only so for the draw that has it. */
+    end(id?: number): boolean {
+      if (id !== undefined && id !== holder) return false;
+      clearInterval(beat);
+      void send("preview_drawn");
+      return true;
+    },
+  };
+}
+
 /** The languages (highlight.ts) that have a preview. */
 export const previewable = (lang: string) => lang === "html" || lang === "markdown";
 
@@ -98,55 +124,138 @@ export function placeOf(href: string): string {
 }
 
 /** Whether `v` is a picture written into the page itself, the only kind that is shown. (SVG is
- *  fine as a picture: one drawn as an image runs nothing and loads nothing.) */
-export const dataImage = (v: string) => /^data:image\/(?:png|jpe?g|gif|webp|bmp|avif|svg\+xml|x-icon|vnd\.microsoft\.icon)[;,]/i.test(v.trim());
+ *  fine as a picture: one drawn as an image runs nothing and loads nothing. AVIF and ICO aren't
+ *  here: their size can't be read simply, so no page can have one.) */
+export const dataImage = (v: string) => /^data:image\/(?:png|jpe?g|gif|webp|bmp|svg\+xml)[;,]/i.test(v.trim());
 
 /** The most pixels one picture in the page may have, and all of them together: a few hundred bytes
  *  of PNG can say 20,000 by 20,000, which the browser then makes room for. */
 export const PIXELS = { one: 25_000_000, all: 100_000_000 };
 
-/** The width and height a picture written into the page says it has, read from its first bytes
- *  (PNG, GIF, JPEG, WebP and BMP); null for any other kind, and for one that can't be read. */
-export function pictureSize(url: string): [number, number] | null {
-  const m = /^data:image\/[\w.+-]+(?:;[\w=.+-]+)*?;base64,/i.exec(url.trim());
-  if (!m) return null;
-  let b: string;
+/** The bytes of strict base64 (the letters, digits, `+` and `/`, at most two `=` at the end, and the
+ *  white space a browser skips); null for anything else. A percent-escape, a `-` or `_` or a stray
+ *  character is what a browser may read otherwise, so none of it is guessed at. */
+function unbase64(text: string): string | null {
+  const b64 = text.replace(/[\t\n\f\r ]+/g, "");
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(b64)) return null;
   try {
-    // (64 KB are enough for a JPEG's header, which is where its size is.)
-    b = atob(url.trim().slice(m[0].length, m[0].length + 87_384).replace(/\s/g, "").replace(/=+$/, "").slice(0, 87_380));
+    return atob(b64);
   } catch {
     return null;
   }
+}
+
+/** The bytes of a raster picture written into the page as base64; null for any other writing. */
+function bytesOf(url: string): string | null {
+  const m = /^data:image\/[\w.+-]+(?:;[\w=.+-]+)*?;base64,/i.exec(url.trim());
+  return m ? unbase64(url.trim().slice(m[0].length)) : null;
+}
+
+/** The text of an SVG picture written into the page (base64 or percent-escaped), when it is plainly
+ *  text a browser reads as it is written: no NUL and no byte order mark of UTF-16, and no other
+ *  character set named, by the address or by the file (UTF-7 and its kind spell `<use` in ways
+ *  nothing here would find). Null otherwise. */
+function svgText(url: string): string | null {
+  const v = url.trim();
+  const comma = v.indexOf(",");
+  if (comma < 0) return null;
+  const params = v.slice(0, comma).split(";").slice(1).map((p) => p.trim().toLowerCase());
+  if (params.some((p) => /^charset=/.test(p) && !/^charset=["']?(?:utf-8|us-ascii)["']?$/.test(p))) return null;
+  const body = v.slice(comma + 1);
+  const text = params.at(-1) === "base64" ? unbase64(body) : body.replace(/%([0-9a-f]{2})/gi, (_m, h: string) => String.fromCharCode(parseInt(h, 16)));
+  if (text === null || /\0|^(?:\xfe\xff|\xff\xfe)/.test(text)) return null;
+  const encoding = /^\s*<\?xml[^>]*?\bencoding\s*=\s*["']([^"']+)["']/i.exec(text);
+  return encoding && !/^(?:utf-8|us-ascii|iso-8859-1|latin1)$/i.test(encoding[1]) ? null : text;
+}
+
+/** The width and height a raster picture written into the page really has, read from its own bytes
+ *  whatever its label says (a browser tells the kinds apart by their bytes): PNG, GIF (the screen
+ *  and every frame it can read, as a frame may be larger than the screen), JPEG (anywhere in its
+ *  header, fill bytes and all), WebP and BMP. Null for any other kind (AVIF, ICO…), for a header
+ *  that isn't whole, and for a side of 0. It reads base64 only (`bytesOf`); SVG has no size to read
+ *  (see `pictureFits`). */
+export function pictureSize(url: string): [number, number] | null {
+  const b = bytesOf(url);
+  if (b === null) return null;
+  const n = b.length;
   const u = (at: number) => b.charCodeAt(at);
-  const [be16, le16, be32, le32] = [(a: number) => (u(a) << 8) | u(a + 1), (a: number) => u(a) | (u(a + 1) << 8), (a: number) => ((u(a) << 24) | (u(a + 1) << 16) | (u(a + 2) << 8) | u(a + 3)) >>> 0, (a: number) => (u(a) | (u(a + 1) << 8) | (u(a + 2) << 16) | (u(a + 3) << 24)) >>> 0];
-  if (b.startsWith("\x89PNG") && b.length >= 24) return [be32(16), be32(20)];
-  if (b.startsWith("GIF8") && b.length >= 10) return [le16(6), le16(8)];
-  if (b.startsWith("BM") && b.length >= 26) return [le32(18), Math.abs(le32(22) | 0)];
-  if (b.startsWith("RIFF") && b.slice(8, 12) === "WEBP" && b.length >= 30) {
+  const be16 = (a: number) => (u(a) << 8) | u(a + 1);
+  const le16 = (a: number) => u(a) | (u(a + 1) << 8);
+  const be32 = (a: number) => ((u(a) << 24) | (u(a + 1) << 16) | (u(a + 2) << 8) | u(a + 3)) >>> 0;
+  const le32 = (a: number) => (u(a) | (u(a + 1) << 8) | (u(a + 2) << 16) | (u(a + 3) << 24)) >>> 0;
+  const size = (w: number, h: number): [number, number] | null => (w > 0 && h > 0 ? [w, h] : null);
+  if (b.startsWith("\x89PNG\r\n\x1a\n") && n >= 24 && b.slice(12, 16) === "IHDR") return size(be32(16), be32(20));
+  if (/^GIF8[79]a/.test(b) && n >= 13) {
+    let [w, h] = [le16(6), le16(8)];
+    let [at, frames] = [13 + (u(10) & 0x80 ? 3 << ((u(10) & 7) + 1) : 0), 0];
+    // The blocks: extensions and sub-blocks are walked over, and each picture says where and how large it is.
+    const skip = (from: number) => {
+      while (from < n && u(from)) from += u(from) + 1;
+      return from + 1;
+    };
+    while (at < n && u(at) !== 0x3b) {
+      if (u(at) === 0x21) at = skip(at + 2);
+      else if (u(at) === 0x2c && at + 10 <= n) {
+        [w, h] = [Math.max(w, le16(at + 1) + le16(at + 5)), Math.max(h, le16(at + 3) + le16(at + 7))];
+        frames++;
+        at = skip(at + 10 + (u(at + 9) & 0x80 ? 3 << ((u(at + 9) & 7) + 1) : 0) + 1);
+      } else break;
+    }
+    return frames ? size(w, h) : null;
+  }
+  if (b.startsWith("BM") && n >= 26) return le32(14) === 12 ? size(le16(18), le16(20)) : size(le32(18), Math.abs(le32(22) | 0));
+  if (b.startsWith("RIFF") && b.slice(8, 12) === "WEBP" && n >= 30) {
     const kind = b.slice(12, 16);
-    if (kind === "VP8 ") return [le16(26) & 0x3fff, le16(28) & 0x3fff];
-    if (kind === "VP8L") return [1 + ((u(21) | (u(22) << 8)) & 0x3fff), 1 + (((u(22) >> 6) | (u(23) << 2) | (u(24) << 10)) & 0x3fff)];
-    if (kind === "VP8X") return [1 + (u(24) | (u(25) << 8) | (u(26) << 16)), 1 + (u(27) | (u(28) << 8) | (u(29) << 16))];
+    if (kind === "VP8 " && b.slice(23, 26) === "\x9d\x01\x2a") return size(le16(26) & 0x3fff, le16(28) & 0x3fff);
+    if (kind === "VP8L" && u(20) === 0x2f) return size(1 + ((u(21) | (u(22) << 8)) & 0x3fff), 1 + (((u(22) >> 6) | (u(23) << 2) | (u(24) << 10)) & 0x3fff));
+    if (kind === "VP8X") return size(1 + (u(24) | (u(25) << 8) | (u(26) << 16)), 1 + (u(27) | (u(28) << 8) | (u(29) << 16)));
   }
   if (u(0) === 0xff && u(1) === 0xd8) {
-    for (let at = 2; at + 9 < b.length && u(at) === 0xff; at += 2 + be16(at + 2)) {
+    // Segments: `ff`, any number of `ff` fill bytes, the marker, and a length that counts its own two bytes.
+    let at = 2;
+    while (at + 4 <= n) {
+      if (u(at) !== 0xff) return null;
+      while (u(at + 1) === 0xff) at++;
       const marker = u(at + 1);
-      if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) return [be16(at + 7), be16(at + 5)];
-      if (marker === 0xd9 || marker === 0xda) break;
+      if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) return at + 9 <= n ? size(be16(at + 7), be16(at + 5)) : null;
+      // The picture's data begins (or ends) with no size said.
+      if (marker === 0xd9 || marker === 0xda) return null;
+      // A marker with no length, then one with.
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) at += 2;
+      else at += 2 + be16(at + 2);
     }
   }
   return null;
 }
 
-/** Whether a picture written into the page is small enough, adding its pixels to `left.px`. */
-export function pictureFits(url: string, left: { n: number; px?: number }): boolean {
+/** Whether a picture written into the page may be shown, adding its pixels to `left.px`. Any raster
+ *  picture only when its size could be read (`pictureSize`) and fits: one that can't be (not strict
+ *  base64, a kind that isn't read, a header that isn't whole) is left out, and counted by the caller.
+ *
+ *  An SVG is drawn as an image, which runs no script and loads nothing, and its cost is mostly
+ *  paid by the thread that paints (measured: a blur of 10,000, 8,000 pixels of turbulence, patterns
+ *  8 deep, a 100,000-pixel dash line and a 1,000,000-pixel width cost the page nothing). What is
+ *  paid by the page's own thread is a `<use>` of a `<use>` of a `<use>`: six levels of ten copies
+ *  held the renderer for over 40 s, five levels took 3.5 s and four 0.27 s. So an SVG that has any
+ *  `<use>` (with any prefix) or declares an entity (which can be made to say the same) is left
+ *  out, as one whose text can't be read as written (`svgText`). Honest pictures (logos, icons,
+ *  badges) rarely have either; sprites that do lose their picture and are counted. */
+export function pictureFits(url: string, left: Left): boolean {
+  if (/^data:image\/svg\+xml[;,]/i.test(url.trim())) {
+    const text = svgText(url);
+    return text !== null && !/<(?:[\w.-]+:)?use[\s/>]|<!ENTITY/i.test(text);
+  }
   const size = pictureSize(url);
-  if (!size) return true;
+  if (!size) return false;
   const px = size[0] * size[1];
   if (px > PIXELS.one || (left.px ?? 0) + px > PIXELS.all) return false;
   left.px = (left.px ?? 0) + px;
   return true;
 }
+
+/** What is counted while a page is cleaned: what was left out (`n`), the pixels of the pictures kept
+ *  (`px`) and the list items that keep a number of their own (`values`). */
+export type Left = { n: number; px?: number; values?: number };
 
 // ---- styles ----
 
@@ -179,21 +288,41 @@ export function valueOk(value: string): boolean {
  *  sheet through. So an opener always counts, and a closer takes one off only where it plainly is
  *  that closer: outside a string and a comment, and only the closer of the bracket opened last (any
  *  other is a stray the parser doesn't act on). What could make a closer something else is not
- *  guessed at: an escape outside a string, a string that a line end or the text's end cuts short, a
- *  comment that isn't closed, an unquoted `url(` with a quote, a bracket, a backslash or a space
- *  inside, or one that isn't closed, make the whole sheet `Infinity` deep, which is left out. Real
- *  sheets hardly ever have those. */
+ *  guessed at: a string that a line end or the text's end cuts short, a comment that isn't closed,
+ *  an unquoted `url(` with a quote, a bracket, a backslash or a space inside, or one that isn't
+ *  closed, a backslash before a line end or the end, make the whole sheet `Infinity` deep, which is
+ *  left out.
+ *
+ *  An escape outside a string (`.sm\:flex`, `mso-level-text:\F0B7`) is read as the parser reads it:
+ *  a backslash and 1 to 6 hex digits and one space after them, or a backslash and any one other
+ *  character, is a unit that can't be a bracket, so it hides nothing. What an escape can still do is
+ *  spell a name (`u\rl(`, `\75 rl(` are `url(`): so a `(` met while an escape is in the name before it
+ *  (`esc`, which ends at the first character a name can't hold, and at a string, a comment and an
+ *  opener) is too deep, since the unquoted address after it would be read otherwise. */
 export function cssDepth(css: string): number {
   const open: string[] = [];
-  let peak = 0;
+  let [peak, esc] = [0, false];
   const n = css.length;
+  const hex = /[0-9a-fA-F]/;
   for (let i = 0; i < n; i++) {
     const c = css[i];
-    if (c === "\\") return Infinity;
-    if (c === "/" && css[i + 1] === "*") {
+    if (c === "\\") {
+      const d = css[i + 1];
+      if (d === undefined || d === "\n" || d === "\r" || d === "\f") return Infinity;
+      if (hex.test(d)) {
+        let k = i + 1;
+        while (k < n && k < i + 7 && hex.test(css[k])) k++;
+        // One space after the digits belongs to the escape (and a CR LF is one).
+        if (css[k] === "\r" && css[k + 1] === "\n") k++;
+        if (k < n && /[ \t\n\r\f]/.test(css[k])) k++;
+        i = k - 1;
+      } else i++;
+      esc = true;
+    } else if (c === "/" && css[i + 1] === "*") {
       const end = css.indexOf("*/", i + 2);
       if (end < 0) return Infinity;
       i = end + 1;
+      esc = false;
     } else if (c === '"' || c === "'") {
       let j = i + 1;
       for (; j < n && css[j] !== c; j++) {
@@ -202,7 +331,9 @@ export function cssDepth(css: string): number {
       }
       if (j >= n) return Infinity;
       i = j;
-    } else if (c === "(" && /url$/i.test(css.slice(Math.max(0, i - 3), i))) {
+      esc = false;
+    } else if (c === "(" && esc) return Infinity;
+    else if (c === "(" && /url$/i.test(css.slice(Math.max(0, i - 3), i))) {
       let j = i + 1;
       while (j < n && /[ \t\n\r\f]/.test(css[j])) j++;
       if (css[j] === '"' || css[j] === "'") {
@@ -215,10 +346,16 @@ export function cssDepth(css: string): number {
         if (end < 0 || /["'(\\\s]|\/\*/.test(css.slice(j, end).trimEnd())) return Infinity;
         i = end;
       }
+      esc = false;
     } else if (c === "{" || c === "(" || c === "[") {
       open.push(c === "{" ? "}" : c === "(" ? ")" : "]");
       peak = Math.max(peak, open.length);
-    } else if ((c === "}" || c === ")" || c === "]") && open[open.length - 1] === c) open.pop();
+      esc = false;
+    } else {
+      if ((c === "}" || c === ")" || c === "]") && open[open.length - 1] === c) open.pop();
+      // A name is letters, digits, `_`, `-` and anything outside ASCII; the first other character ends it.
+      if (!/[\w-]|[^\x00-\x7f]/.test(c)) esc = false;
+    }
   }
   return peak;
 }
@@ -290,7 +427,7 @@ export function declarations(css: string): { prop: string; value: string; import
 
 /** What is left of a style block (`cssText`): its declarations that may stay, written as one;
  *  `left` is raised for each that named something to load. */
-export function cleanStyle(css: string, left: { n: number; px?: number }): string {
+export function cleanStyle(css: string, left: Left): string {
   let out = "";
   for (const d of declarations(css)) {
     if (!/^(?:--[^\s:;{}]+|-?[a-z][a-z0-9-]*)$/i.test(d.prop)) continue;
@@ -367,7 +504,7 @@ const TEXT = new Set(["title", "alt", "abbr", "summary", "class"]);
 
 /** What an attribute of a kept element is in the new page, or null when it stays out. `left` is
  *  raised for a picture it names that isn't in the page. (`style` is cleaned by the caller.) */
-export function attributeOf(tag: string, name: string, value: string, left: { n: number; px?: number }): string | null {
+export function attributeOf(tag: string, name: string, value: string, left: Left): string | null {
   const n = name.toLowerCase();
   if (n === "background" || n === "srcset") {
     left.n++;
@@ -412,6 +549,9 @@ export function attributeOf(tag: string, name: string, value: string, left: { n:
       const n = parseInt(value, 10);
       return n >= 1 ? String(Math.min(n, BOUNDS.span)) : null;
     }
+    case "value":
+      // Each one has the list work out its numbers again from there: a few are a list, thousands a cost.
+      return /^-?\d{1,9}$/.test(value) && (left.values = (left.values ?? 0) + 1) <= BOUNDS.values ? value : null;
     case "headers":
     case "datetime":
       return /^[\w\s:.+-]{1,200}$/.test(value) ? value : null;
@@ -436,7 +576,12 @@ export class TooBig extends Error {
 /** What a page may be: open elements at once, elements, time for reading it, the text of its
  *  styles and rules, and the size of what is made of it. */
 export const BOUNDS = {
-  depth: 200,
+  depth: 100,
+  /** The depth of every element added up. A line of text is laid out against every box round it, so
+   *  50,000 line breaks in 100 nested `<sup>` took 6.5 s (21 s at 190), and `<big>` or a
+   *  `vertical-align` do the same. The honest pages of scripts/preview-shapes.mjs are 40,000 to
+   *  110,000; this is where such a page still lays out in about half a second. */
+  work: 1_000_000,
   elements: 60_000,
   ms: 500,
   chunk: 4096,
@@ -445,10 +590,16 @@ export const BOUNDS = {
   selector: 1000,
   attributes: 100,
   out: 8 << 20,
-  /** Cells of tables, the span of one, and tables inside tables: what a table costs is its cells times its spans. */
-  cells: 20_000,
+  /** What the cells of tables take besides their own, added up: a cell costs `colspan × rowspan − 1`,
+   *  so a plain table is bound by the elements alone (58,000 cells lay out in 0.1 s) and 20,000
+   *  cells of 50 columns, the most this lets through, in 0.25 s. Then the span of one, and the
+   *  tables inside tables. */
+  cells: 1_000_000,
   span: 50,
   tables: 16,
+  /** List items that keep a number of their own (`<li value>`): each has the list number the rest
+   *  again, so 20,000 of them took 16 s, and 100 on a list of 55,000 take a second. */
+  values: 100,
   /** How deep brackets may nest in a style (a real one nests a handful), and how long one value or an inline style may be. */
   nest: 32,
   value: 5000,
@@ -461,21 +612,56 @@ const asText = (css: string) => css.replace(/&/g, "&amp;").replace(/</g, "&lt;")
 
 /** `html` with every `<style>` made an `<x-style>` (an element that means nothing), its text
  *  written out as text up to its real end tag (`<style>` holds raw text, so a `<` or a `&amp;` in it
- *  is not markup), so that nothing after it is taken into it and nothing in it is lost. Comments and
- *  the other raw-text elements are passed over as they are. What the scan may have taken for
- *  something else is then caught by a last, plain renaming of every `<style` left (its text is then
- *  read as markup, which costs text and nothing else). `cleanPage` reads the style from the new
- *  element, after `cssDepth` has looked at it. */
+ *  is not markup), so that nothing after it is taken into it and nothing in it is lost. Comments
+ *  end where a browser ends them (`<!-->`, `<!--->`, `-->` and `--!>`), and the other raw-text
+ *  elements, comment-like `<!…>`, `<?…>` and `</…>` are passed over as they are. What the scan may
+ *  have taken for something else is then caught by a last, plain renaming of every `<style` left
+ *  (its text is then read as markup, which costs text and nothing else). `cleanPage` reads the
+ *  style from the new element, after `cssDepth` has looked at it.
+ *
+ *  A `<style>` in an `<svg>` is no raw text for a browser: it ends with its end tag or with the
+ *  svg's, whichever is first, and the page goes on after it. Whether a style is in an svg isn't
+ *  followed, so any style ends at the first `</svg` too (no style sheet has one inside it): a page
+ *  after an svg whose style has no end tag, or an end tag far on, stays. In HTML a style with no end
+ *  tag holds the rest of the file, as in a browser. A start tag that doesn't end (a quote that is
+ *  never closed) is cut off by the file's end for a browser too: the rest is left to the renaming.
+ *  The scan is one pass: every search goes forward from where the last one stopped, and one that
+ *  found nothing is not made again. */
 export function shield(html: string): string {
-  const scan = /<!--|<(script|textarea|title|xmp|noembed|noframes|iframe|plaintext|style)(?=[\s/>])/gi;
+  const scan = /<!--|<!|<\?|<\/(?![a-z>])|<(script|textarea|title|xmp|noembed|noframes|iframe|plaintext|style)(?=[\s/>])/gi;
   const startTag = /<style(?:[^>"']|"[^"]*"|'[^']*')*>/iy;
+  const endComment = /--!?>/g;
+  /** The next match of `re` at or after `from`, kept while it is still ahead; `gone` once there is none. */
+  const ahead = (re: RegExp, from: number, k: { m: RegExpExecArray | null; gone: boolean }) => {
+    if (!k.gone && !(k.m && k.m.index >= from)) {
+      re.lastIndex = from;
+      k.m = re.exec(html);
+      k.gone = !k.m;
+    }
+    return k.m;
+  };
+  const [styleEnds, svgEnds] = [{ m: null, gone: false }, { m: null, gone: false }];
   const endTag = /<\/style(?=[\s/>])[^>]*>?/gi;
+  const endSvg = /<\/svg(?=[\s/>])/gi;
   let [out, at] = ["", 0];
   for (let m = scan.exec(html); m; m = scan.exec(html)) {
     const name = m[1]?.toLowerCase();
     if (!name) {
-      const end = html.indexOf("-->", m.index + 4);
-      scan.lastIndex = end < 0 ? html.length : end + 3;
+      if (m[0] === "<!--") {
+        // `<!-->` and `<!--->` are comments of their own, whole.
+        const i = m.index + 4;
+        if (html[i] === ">") scan.lastIndex = i + 1;
+        else if (html[i] === "-" && html[i + 1] === ">") scan.lastIndex = i + 2;
+        else {
+          endComment.lastIndex = i;
+          const end = endComment.exec(html);
+          scan.lastIndex = end ? end.index + end[0].length : html.length;
+        }
+      } else {
+        // A bogus comment (`<!doctype …>`, `<?xml …?>`, `</ …>`): up to the first `>`.
+        const end = html.indexOf(">", m.index + 2);
+        scan.lastIndex = end < 0 ? html.length : end + 1;
+      }
     } else if (name === "plaintext") scan.lastIndex = html.length;
     else if (name !== "style") {
       const end = new RegExp(`</${name}(?=[\\s/>])`, "gi");
@@ -484,11 +670,10 @@ export function shield(html: string): string {
     } else {
       startTag.lastIndex = m.index;
       const tag = startTag.exec(html);
-      if (!tag) continue;
+      if (!tag) break;
       const from = m.index + tag[0].length;
-      endTag.lastIndex = from;
-      const end = endTag.exec(html);
-      const [bodyEnd, after] = end ? [end.index, end.index + end[0].length] : [html.length, html.length];
+      const [end, svg] = [ahead(endTag, from, styleEnds), ahead(endSvg, from, svgEnds)];
+      const [bodyEnd, after] = svg && (!end || svg.index < end.index) ? [svg.index, svg.index] : end ? [end.index, end.index + end[0].length] : [html.length, html.length];
       out += html.slice(at, m.index) + "<x-style" + tag[0].slice(6) + asText(html.slice(from, bodyEnd)) + "</x-style>";
       at = scan.lastIndex = after;
     }
@@ -505,9 +690,10 @@ export function parse(html: string): Document {
   if (html.length > BOUNDS.out) throw new TooBig("long");
   // A `<style>` in a document, even one with no window, is read by the style parser at once, and
   // that one crashes the renderer on a sheet that nests deep: so no style element is made (`shield`).
-  html = shield(html);
-  const doc = document.implementation.createHTMLDocument("");
   const start = performance.now();
+  html = shield(html);
+  if (performance.now() - start > BOUNDS.ms) throw new TooBig("slow");
+  const doc = document.implementation.createHTMLDocument("");
   doc.open();
   for (let at = 0; at < html.length; at += BOUNDS.chunk) {
     doc.write(html.slice(at, at + BOUNDS.chunk));
@@ -537,7 +723,7 @@ export function cleanPage(html: string, o: { head?: string; colour?: Colour; aut
   const src = parse(html);
   const out = document.implementation.createHTMLDocument("");
   out.head.replaceChildren();
-  const left: { n: number; px?: number } = { n: 0 };
+  const left: Left = { n: 0 };
   // An inline style is looked at as written before the browser reads it (it parses it when `.style` is first used).
   const cssOf = (e: Element) => {
     const raw = e.getAttribute("style") ?? "";
@@ -562,7 +748,11 @@ export function cleanPage(html: string, o: { head?: string; colour?: Colour; aut
     if (COUNTED.has(tag) || (tag === "link" && /stylesheet/.test(rel)) || (tag === "input" && (e.getAttribute("type") ?? "").toLowerCase() === "image")) left.n++;
   };
 
-  let [nodes, cells, tables] = [0, 0, 0];
+  const spanOf = (e: Element, name: string) => {
+    const n = parseInt(e.getAttribute(name) ?? "", 10);
+    return n >= 1 ? Math.min(n, BOUNDS.span) : 1;
+  };
+  let [nodes, cells, tables, work] = [0, 0, 0, 0];
   const walk = (from: Node, to: Node, depth: number) => {
     if (depth > BOUNDS.depth) throw new TooBig("deep");
     for (let n = from.firstChild; n; n = n.nextSibling) {
@@ -572,13 +762,15 @@ export function cleanPage(html: string, o: { head?: string; colour?: Colour; aut
       }
       if (n.nodeType !== 1) continue;
       if (++nodes > BOUNDS.elements) throw new TooBig("many");
+      if ((work += depth + 1) > BOUNDS.work) throw new TooBig("deep");
       const e = n as Element;
       const tag = e.localName;
       if (e.namespaceURI !== NS) {
         if (tag === "svg") left.n++;
         continue;
       }
-      if ((tag === "td" || tag === "th") && ++cells > BOUNDS.cells) throw new TooBig("cells");
+      // What a cell costs is the room it takes besides its own: a plain table is bound by its elements alone.
+      if ((tag === "td" || tag === "th") && (cells += spanOf(e, "colspan") * spanOf(e, "rowspan") - 1) > BOUNDS.cells) throw new TooBig("cells");
       if (tag === "table" && tables >= BOUNDS.tables) throw new TooBig("deep");
       if (KEEP.has(tag)) {
         const made = out.createElement(tag);
@@ -665,7 +857,7 @@ export function cleanPage(html: string, o: { head?: string; colour?: Colour; aut
  *  sheet that isn't applied to anything loads nothing). Style rules and the `@media` and
  *  `@supports` around them stay; the rest (`@import`, `@font-face`, animations…) goes. A browser
  *  without constructable sheets leaves all of it out. */
-function sheetText(text: string, left: { n: number }): string {
+function sheetText(text: string, left: Left): string {
   // Before the browser's parser sees it: one that nests too deep crashes the renderer, and the window with it.
   if (cssDepth(text) > BOUNDS.nest) return (left.n++, "");
   let sheet: CSSStyleSheet;

@@ -15,7 +15,7 @@
   import Icon from "./Icon.svelte";
   import { menu as menuAt } from "./menu";
   import Modal, { dialogTakesKeys } from "./Modal.svelte";
-  import { aboutLink, cleanPage, hrefOf, isPage, LIMIT, markdownCss, placeOf, PAGE, previewable, SANDBOX, themeNow, TooBig } from "./preview";
+  import { aboutLink, cleanPage, drawNote, hrefOf, isPage, LIMIT, markdownCss, placeOf, PAGE, previewable, SANDBOX, themeNow, TooBig } from "./preview";
   import { app, failed, fileTabs, toast } from "./state.svelte";
 
   type Eol = "lf" | "crlf";
@@ -535,13 +535,12 @@
   /** While a page is being drawn the note is renewed twice a second: a window that is still there
    *  when the program is quit in the ordinary way says so, and one that has stopped (it crashed)
    *  doesn't, so only its note is kept (preview.rs `Drawing::quit`). */
-  let beat: ReturnType<typeof setInterval> | undefined;
-  const begin = async () => {
-    clearInterval(beat);
-    await note("preview_drawing");
-    beat = setInterval(() => void note("preview_drawing"), 500);
-  };
-  const end = () => (clearInterval(beat), clearTimeout(settle), void note("preview_drawn"));
+  const notes = drawNote(note);
+  const begin = notes.begin;
+  /** The draw that made the page now in the frame. */
+  let pageOf = 0;
+  /** The note goes (preview.ts `drawNote`): for the draw `id` only while it has the note, for any when none is named. */
+  const end = (id?: number) => notes.end(id) && clearTimeout(settle);
   /** Loads of the frame, so that only the last one clears the note. */
   let loads = 0;
 
@@ -571,21 +570,21 @@
     try {
       // The note first, written where a crash of this page leaves it: the reading of the page, its
       // styles and its layout are what can take the window down.
-      await begin();
+      await begin(mine);
       const html = markdown ? await invoke<string>("preview_markdown", { text: source }) : source;
       if (mine !== made) return;
       hadKeys = !!frame && document.activeElement === frame;
       const done = cleanPage(html, markdown ? { head: markdownCss(themeNow()), colour: codeColours, auto: true } : { head: ":root{color-scheme:light}html{background:#fff;color:#000}" });
-      [page, hidden, pageError, drawn] = [done.html, done.left, "", true];
+      [page, hidden, pageError, drawn, pageOf] = [done.html, done.left, "", true, mine];
       // Cleared once the page is up and the app answers (framed); this one if it never comes.
       clearTimeout(settle);
-      settle = setTimeout(end, 6000);
+      settle = setTimeout(() => end(mine), 6000);
     } catch (e) {
       if (mine === made) [page, hidden, pageError] = ["", 0, whyNot(e instanceof TooBig ? e.why : typeof e === "string" ? e : "")];
     } finally {
       took = performance.now() - began;
       running = false;
-      if (!drawn) end();
+      if (!drawn) end(mine);
       const next = again;
       again = null;
       if (next && showing) pause = setTimeout(() => void make(...next), backoff());
@@ -625,10 +624,10 @@
     // are decoded and two frames have been painted (a window that never paints, hidden, is not
     // waited for past three seconds).
     clearTimeout(settle);
-    const mine = ++loads;
+    const [mine, draw] = [++loads, pageOf];
     const frames = new Promise<void>((ok) => requestAnimationFrame(() => requestAnimationFrame(() => ok())));
     const pictures = Promise.all(Array.from(doc.images, (i) => i.decode().catch(() => {})));
-    void Promise.race([Promise.all([frames, pictures]), new Promise((ok) => setTimeout(ok, 3000))]).then(() => mine === loads && end());
+    void Promise.race([Promise.all([frames, pictures]), new Promise((ok) => setTimeout(ok, 3000))]).then(() => mine === loads && end(draw));
     win.scrollTo(pageAt.x, pageAt.y);
     win.addEventListener("scroll", () => (pageAt = { x: win.scrollX, y: win.scrollY }));
     doc.addEventListener("click", linked, true);

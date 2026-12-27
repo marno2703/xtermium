@@ -181,10 +181,11 @@ impl Drawing {
     /// `page` of `run` starts drawing `key` (a note of another page is put over).
     pub fn set(&mut self, key: &str, run: &str, page: &str, now: u64) {
         self.0.retain(|_, (_, _, at)| now.saturating_sub(*at) < DRAWING_KEEP_MS);
-        if self.0.len() >= DRAWING_MOST && !self.0.contains_key(key) {
-            if let Some(oldest) = self.0.iter().min_by_key(|(_, (_, _, at))| *at).map(|(k, _)| k.clone()) {
-                self.0.remove(&oldest);
-            }
+        if self.0.len() >= DRAWING_MOST
+            && !self.0.contains_key(key)
+            && let Some(oldest) = self.0.iter().min_by_key(|(_, (_, _, at))| *at).map(|(k, _)| k.clone())
+        {
+            self.0.remove(&oldest);
         }
         self.0.insert(key.into(), (run.into(), page.into(), now));
     }
@@ -228,11 +229,9 @@ fn drawing<T>(change: bool, f: impl FnOnce(&mut Drawing) -> T) -> T {
     let mut guard = DRAWING.lock().unwrap_or_else(|e| e.into_inner());
     let notes = guard.get_or_insert_with(|| crate::config::read_if(DRAWING_FILE).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default());
     let out = f(notes);
-    if change {
-        if let Ok(text) = serde_json::to_string(notes) {
-            // (A locked program can't seal: the notes then live as long as it does.)
-            let _ = crate::config::write(DRAWING_FILE, &text);
-        }
+    if change && let Ok(text) = serde_json::to_string(notes) {
+        // (A locked program can't seal: the notes then live as long as it does.)
+        let _ = crate::config::write(DRAWING_FILE, &text);
     }
     out
 }
