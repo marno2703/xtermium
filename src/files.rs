@@ -128,6 +128,10 @@ struct State {
     more: Option<String>,
     /// How many names the listing can't show (`Fs::page`).
     hidden: usize,
+    /// The tab this belongs to is gone (`Browser::close`): nothing it still holds is shown or started.
+    closed: bool,
+    /// The connection being opened, as long as it is (`Browser::open`).
+    opening: Option<tauri::async_runtime::JoinHandle<()>>,
 }
 
 /// What the UI's panel shows.
@@ -1066,12 +1070,46 @@ impl Fs {
         if let Fs::Local = from {
             return self.upload(Path::new(path), to, m).await;
         }
+        // One FTP connection can't read a file and write another at once: the write would wait for
+        // the read, which waits for the write.
+        if matches!(self, Fs::Ftp(_)) && std::ptr::eq(from, self) {
+            return self.take_by_file(to, from, path, m).await;
+        }
         let (w, r) = tokio::io::duplex(1 << 20);
         let (done, total) = Default::default();
         let quiet = Meter::new(&done, &total, &|| {});
         // A read that fails ends both: the writer alone would take it for the file's end.
         let size = tokio::try_join!(from.read_into(path, w, m), self.write_from(r, to, mode, &quiet))?.0;
         self.whole(to, size).await
+    }
+
+    /// The same where `from` is this very connection (a copy inside one FTP column): all of the file
+    /// comes to a file of ours in this run's folder for passing data first, and goes from there. Stop
+    /// is asked in both halves, and the file is gone at the end of either way. The row counts the two
+    /// halves (`copy_tree` doubles its total). Until the second half starts the old file is not
+    /// touched, so a stop in the first costs nothing (`over` is told only for the second).
+    // ponytail: no look at the free room first (no call for it without a new dependency); a full disk
+    // fails the job with the system's words, and the file is removed.
+    async fn take_by_file(&self, to: &str, from: &Fs, path: &str, m: &Meter<'_>) -> Result<u64, String> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        /// Removes the file when it goes out of scope, however the job ended, or if it was cut off.
+        struct Held(PathBuf);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let dir = crate::config::temp().ok_or("there is no folder to hold the file meanwhile")?;
+        let held = Held(dir.join(format!("copy-{}", NEXT.fetch_add(1, Relaxed))));
+        let was = m.over.is_some_and(|o| o.load(Relaxed));
+        m.writes_over(false);
+        let got = from.download(path, &held.0, m).await?;
+        m.writes_over(was);
+        let sent = self.upload(&held.0, to, m).await?;
+        if sent != got {
+            return Err(format!("only {sent} of {got} bytes arrived"));
+        }
+        self.whole(to, got).await
     }
 
     /// Whether the file `to` has all `size` bytes.
@@ -1408,7 +1446,9 @@ async fn copy_tree(from: &Arc<Fs>, to: &Arc<Fs>, path: &str, target: &str, repla
     }
     let mut r = Copied { from: walk(from, path, root, true, m).await?, skipped: 0, changed: 0 };
     let left_out = |e: &Entry| e.link || e.special();
-    m.total.store(r.from.nodes.iter().filter(|n| !n.e.dir && !left_out(&n.e)).map(|n| n.e.size).sum(), Relaxed);
+    // Inside one FTP column each file goes down and up again (`Fs::take_by_file`): the row counts both.
+    let twice = if Arc::ptr_eq(from, to) && matches!(**to, Fs::Ftp(_)) { 2 } else { 1 };
+    m.total.store(twice * r.from.nodes.iter().filter(|n| !n.e.dir && !left_out(&n.e)).map(|n| n.e.size).sum::<u64>(), Relaxed);
     (m.tick)();
     // Where each went (None: it didn't), and whether it's a folder that was there before.
     let mut at: Vec<Option<(String, bool)>> = vec![];
@@ -1498,13 +1538,25 @@ async fn copy_tree(from: &Arc<Fs>, to: &Arc<Fs>, path: &str, target: &str, repla
 /// link, another share or another tab on the same host, or because the server is this computer. Two
 /// ends that can't be told apart so count a file of the same name, size and time as the same.
 async fn same_file(from: &Arc<Fs>, to: &Arc<Fs>, path: &str, e: &Entry, dst: &str, there: &Entry) -> bool {
-    // An FTP server finds a name that differs only by case: that is a clash, never an unchanged file.
+    // Two columns, or one, on one FTP server, whoever they log in as. `there` under another case than
+    // `dst` was found by a name that differs only by case: a server that ignores case has the very file
+    // there, and writing it would empty what is read, so it is the same one. (When the server lists
+    // `dst` as it is written, two names that differ by case are two files.) Their time is often
+    // unknown, so size and time tell nothing: the path does.
+    if let (Fs::Ftp(a), Fs::Ftp(b)) = (&**from, &**to)
+        && (Arc::ptr_eq(from, to) || a.server() == b.server())
+    {
+        let (a, b) = (path.trim_matches('/'), dst.trim_matches('/'));
+        return if there.name == last(dst) { a == b } else { a.to_lowercase() == b.to_lowercase() };
+    }
+    // From anywhere else, onto an FTP server that found a name that differs only by case: that is a
+    // clash, never an unchanged file.
     if matches!(**to, Fs::Ftp(_)) && there.name != last(dst) {
         return false;
     }
     match (&**from, &**to) {
         (a, _) if Arc::ptr_eq(from, to) => match a {
-            Fs::Sftp(..) | Fs::Local | Fs::S3(_) | Fs::Ftp(_) => a.real(path).await == a.real(dst).await,
+            Fs::Sftp(..) | Fs::Local | Fs::S3(_) => a.real(path).await == a.real(dst).await,
             Fs::Smb(smb) => {
                 let id = async |path: &str| {
                     let (share, p) = in_share(path).ok()?;
@@ -1513,11 +1565,10 @@ async fn same_file(from: &Arc<Fs>, to: &Arc<Fs>, path: &str, e: &Entry, dst: &st
                 let one = id(path).await;
                 one.is_some() && one == id(dst).await
             }
+            // (Told above.)
+            Fs::Ftp(_) => false,
         },
         (_, Fs::Local) => false,
-        // Two columns on one FTP server, each with its own login, can't be told apart by size and time (the
-        // time is often unknown): the same path is the same file.
-        (Fs::Ftp(a), Fs::Ftp(b)) if a.server() == b.server() => path.trim_matches('/') == dst.trim_matches('/'),
         // (A time that isn't known, as an FTP listing's often isn't, tells nothing.)
         _ => there.secs != 0 && (there.size, there.secs) == (e.size, e.secs),
     }
@@ -1775,7 +1826,7 @@ impl Browser {
     fn open(fs: impl Future<Output = Result<Arc<Fs>, String>> + Send + 'static, app: AppHandle, tab: u32, start: String) -> Self {
         let b = Self { state: Default::default(), app, tab };
         let b2 = b.clone();
-        tauri::async_runtime::spawn(async move {
+        let opening = tauri::async_runtime::spawn(async move {
             match fs.await {
                 Ok(fs) => {
                     let home = if start.is_empty() { fs.home().await } else { start };
@@ -1786,7 +1837,48 @@ impl Browser {
             }
             b2.publish();
         });
+        b.state.lock().unwrap().opening = Some(opening);
         b
+    }
+
+    /// The tab this belongs to is gone (closed, connected again, xtermium quits): what it was doing
+    /// ends the way a Stop ends it, partial files cleaned up and nothing new started, the
+    /// connection being opened is given up, and with it the question it was waiting for an answer
+    /// to (the page takes a question away once nothing waits for it). A tab that only moves to
+    /// another window never calls this. It is the one place every way of ending a tab goes through.
+    pub fn close(&self) {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.closed = true;
+            if let Some(opening) = st.opening.take() {
+                opening.abort();
+            }
+        }
+        self.stop_all();
+    }
+
+    /// Stops every transfer, those that run and those that wait, as a Stop on each would.
+    pub fn stop_all(&self) {
+        for t in &self.state.lock().unwrap().transfers {
+            let mut t = t.lock().unwrap();
+            t.stop.store(true, Relaxed);
+            // One that waits for its turn never gets one.
+            if !t.started && t.result.is_none() {
+                t.result = Some(Err(STOPPED.into()));
+            }
+        }
+    }
+
+    /// Whether a transfer runs or waits that nobody has stopped.
+    pub fn working(&self) -> bool {
+        self.state.lock().unwrap().transfers.iter().any(|t| {
+            let t = t.lock().unwrap();
+            t.result.is_none() && !t.stop.load(Relaxed)
+        })
+    }
+
+    fn closed(&self) -> bool {
+        self.state.lock().unwrap().closed
     }
 
     /// SFTP over an SSH tab's connection.
@@ -1935,7 +2027,7 @@ impl Browser {
     /// Whether the tab has another file panel by now (SFTP for SMB, another account): what this one
     /// still does, a slow sign-in or a job, isn't the panel's any more.
     fn replaced(&self) -> bool {
-        crate::files_of(&self.app.state::<crate::App>(), self.tab).is_some_and(|b| !Arc::ptr_eq(&b.state, &self.state))
+        self.closed() || crate::files_of(&self.app.state::<crate::App>(), self.tab).is_some_and(|b| !Arc::ptr_eq(&b.state, &self.state))
     }
 
     /// Send the current state to the UI. (Not with the tabs' lock held: `replaced` takes it.)
@@ -2189,6 +2281,8 @@ impl Browser {
                 tauri::async_runtime::spawn(async move {
                     let why = match fs.stat(&path, true).await {
                         Ok(Some(e)) if e.dir => return b.cmd(Cmd::Cd { path }, None),
+                        // A file on this computer is where it is: "downloading" it would copy it into Downloads.
+                        Ok(Some(_)) if matches!(*fs, Fs::Local) => return,
                         Ok(Some(_)) => return b.cmd(Cmd::Download { paths: vec![path], to: None }, None),
                         Ok(None) => "the link leads nowhere".into(),
                         Err(e) => e,
@@ -2203,17 +2297,20 @@ impl Browser {
             Cmd::Rename { from, to } => self.run(
                 move |fs, _| async move {
                     not_a_share(&fs, &from)?;
-                    // Some servers rename over what's there without a word. A change of case alone
-                    // finds the file itself on a Windows share.
-                    let case = matches!(*fs, Fs::Smb(_)) && from.to_lowercase() == to.to_lowercase();
-                    if !case && fs.stat(&to, false).await?.is_some() {
-                        return Err(format!("{} is there already", last(&to)));
+                    // Some servers rename over what's there without a word.
+                    if fs.stat(&to, false).await?.is_some() && !only_case_changes(&fs, &from, &to).await? {
+                        return Err(format!("{} is there already", fs.name(&to)));
                     }
                     fs.rename(&from, &to).await
                 },
                 None,
             ),
             Cmd::Delete { paths } => self.jobs(Job::Delete, paths),
+            // Whoever asks: nothing on this computer is downloaded, which would only copy it into another folder here.
+            Cmd::Download { .. } if self.state.lock().unwrap().fs.as_deref().is_some_and(|fs| matches!(fs, Fs::Local)) => {
+                self.state.lock().unwrap().error = "These files are on this computer already: copy them to a folder with Paste, or drag them there.".into();
+                self.publish();
+            }
             Cmd::Download { paths, to } => self.jobs(Job::Download { to }, paths),
             Cmd::Upload { paths, to, clash } => self.jobs(Job::Upload { to, clash }, paths),
             Cmd::Paste { paths, to, cut, clash, .. } => {
@@ -2352,6 +2449,9 @@ impl Browser {
         let (fs, queue) = {
             let st = self.state.lock().unwrap();
             let Some(fs) = st.fs.clone() else { return };
+            if st.closed {
+                return;
+            }
             (fs, st.queue.clone())
         };
         let what = match &job {
@@ -2382,6 +2482,11 @@ impl Browser {
                     t.started = true;
                     (t.stop.clone(), t.over.clone())
                 };
+                // The tab went while it waited (or between this and the sweep that stops what runs).
+                if b.closed() {
+                    t.lock().unwrap().result = Some(Err(STOPPED.into()));
+                    continue;
+                }
                 let tick = || b.publish_progress();
                 tick();
                 let r = ftp::JOB.scope(true, job.run(&fs, path, &Meter::new(&done, &total, &tick).until(&stop, &over))).await;
@@ -2394,7 +2499,7 @@ impl Browser {
                 t.lock().unwrap().result = Some(r);
                 tick();
             }
-            if what != What::Download {
+            if what != What::Download && !b.closed() {
                 b.refresh(&fs).await;
             }
         });
@@ -2466,6 +2571,19 @@ async fn copy(mut r: impl AsyncRead + Unpin, mut w: impl AsyncWrite + Unpin, m: 
     }
     w.shutdown().await?;
     Ok(all)
+}
+
+/// Whether renaming `from` to `to` only changes the case of its name, and the folder holds nothing else
+/// under that name in any case: a place that ignores case (a Windows drive or share, many FTP servers)
+/// finds the file itself under the new name, which is no clash. Another file there (a place that tells
+/// the cases apart, with both) is one, and the rename is refused.
+async fn only_case_changes(fs: &Fs, from: &str, to: &str) -> Result<bool, String> {
+    let (a, b) = (fs.name(from), fs.name(to));
+    if a == b || a.to_lowercase() != b.to_lowercase() || fs.parent(from) != fs.parent(to) {
+        return Ok(false);
+    }
+    let same: Vec<Entry> = fs.list(&fs.parent(from)).await?.into_iter().filter(|e| e.name.to_lowercase() == a.to_lowercase()).collect();
+    Ok(matches!(&same[..], [one] if one.name == a))
 }
 
 /// What is said where a name is a file and a folder at once (S3), whichever way it is met.
@@ -3227,6 +3345,35 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A rename that changes only the case of a name is allowed where the folder holds the file itself
+    /// under that name and nothing else (this computer on Windows, whose stat finds the file under
+    /// the new name), and refused where another file has the new name.
+    #[tokio::test]
+    async fn a_rename_of_case_alone_is_allowed_where_nothing_else_has_the_name() {
+        let here = this_computer();
+        let dir = scratch("case-rename-test");
+        let p = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        std::fs::write(p("a.txt"), "a").unwrap();
+        assert!(only_case_changes(&here, &p("a.txt"), &p("A.txt")).await.unwrap());
+        // Another name, another folder, or the same name are no change of case.
+        assert!(!only_case_changes(&here, &p("a.txt"), &p("b.txt")).await.unwrap());
+        assert!(!only_case_changes(&here, &p("a.txt"), &p("a.txt")).await.unwrap());
+        assert!(!only_case_changes(&here, &p("a.txt"), &dir.join("sub").join("A.txt").to_string_lossy()).await.unwrap());
+        // Where the two names are two files, it is the other file that is in the way.
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::write(p("A.txt"), "A").unwrap();
+            assert!(!only_case_changes(&here, &p("a.txt"), &p("A.txt")).await.unwrap());
+        }
+        // And on Windows the rename itself goes through, keeping the contents.
+        #[cfg(windows)]
+        {
+            here.rename(&p("a.txt"), &p("A.txt")).await.unwrap();
+            assert_eq!(here.list(&dir.to_string_lossy()).await.unwrap().iter().map(|e| e.name.clone()).collect::<Vec<_>>(), ["A.txt"]);
+            assert_eq!(std::fs::read_to_string(p("A.txt")).unwrap(), "a");
+        }
+    }
+
     /// This computer is a backend like a server: its folders list as a server's do, and a tree
     /// copied to it and back, or within it, is the same tree.
     #[tokio::test]
@@ -3921,8 +4068,11 @@ mod s3_tests {
         assert_eq!(clashing(&fs, "/b", &paths(&["/e/one", "/e/new", "/e/dir"]), false).await.unwrap(), ["one", "dir"]);
         let said = clashing(&fs, "/b", &paths(&["/e/new", "/e/site"]), false).await.unwrap_err();
         assert!(said.contains("both called site"), "{said}");
-        // Names from this computer are the same.
-        assert!(clashing(&fs, "/b", &paths(&["C:\\x\\site"]), true).await.is_ok() || cfg!(not(windows)) || true);
+        // Names from this computer are the same, written the way this system writes a path.
+        let mine = if cfg!(windows) { "C:\\x\\site" } else { "/x/site" };
+        let said = clashing(&fs, "/b", &paths(&[mine]), true).await.unwrap_err();
+        assert!(said.contains("both called site"), "{said}");
+        assert_eq!(clashing(&fs, "/b", &paths(&[mine.replace("site", "one").as_str()]), true).await.unwrap(), ["one"]);
     }
 
     /// A merge looks at one listing of the folder it writes into, not at each file.
@@ -4078,6 +4228,7 @@ mod s3_tests {
 #[cfg(test)]
 mod ftp_tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn ftp_has_no_modes_or_links_and_refuses_odd_names() {
@@ -4121,6 +4272,61 @@ mod ftp_tests {
         assert!(fs.rename_over("/a", "/b").await.unwrap_err().contains("left as /b.xtermium-old1"));
     }
 
+    /// Two files of one FTP column: `a.bin` is read, `b.bin` is written over.
+    async fn column_with(retr_len: usize, pause: u64, stored: &Arc<AtomicUsize>) -> Arc<Fs> {
+        let size = retr_len;
+        let lines = vec![format!("-rw-r--r-- 1 u g {size} Jan  5 12:01 a.bin"), format!("-rw-r--r-- 1 u g {size} Jan  5 12:01 b.bin")];
+        on_stub(crate::ftp::tests::Opts { list_lines: lines, retr_len, retr_pause: Duration::from_millis(pause), stored: stored.clone(), ..Default::default() }).await
+    }
+
+    /// What of a copy inside one column is left in this run's folder for passing data.
+    fn left_in_temp() -> Vec<String> {
+        let dir = crate::config::temp().unwrap();
+        std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("copy-")).collect()
+    }
+
+    /// One connection can't read a file while it writes another: a copy inside one column (a job of
+    /// the Transfers list, which queues for the connection as long as it takes) hung for good over about 1 MiB.
+    #[tokio::test]
+    async fn ftp_a_copy_inside_one_column_goes_by_a_file_ends_and_can_be_stopped() {
+        let stored = Arc::new(AtomicUsize::new(0));
+        let big = 3 << 20;
+        let fs = column_with(big, 0, &stored).await;
+        let (done, total) = Default::default();
+        let m = Meter::new(&done, &total, &|| {});
+        let r = crate::ftp::JOB.scope(true, tokio::time::timeout(Duration::from_secs(20), copy_tree(&fs, &fs, "/a.bin", "/b.bin", true, &m))).await;
+        let r = r.expect("the copy hung").unwrap();
+        assert_eq!(r.verdict("ok".into()).unwrap(), "ok");
+        assert_eq!(stored.load(Relaxed), big);
+        // The bar counts the file twice (down, then up), and ends full.
+        assert_eq!((done.load(Relaxed), total.load(Relaxed)), (2 * big as u64, 2 * big as u64));
+        assert!(left_in_temp().is_empty(), "{:?}", left_in_temp());
+
+        // A Stop during the download of such a copy gets in; nothing was written to the old file, so no
+        // question. (One test: both look at the same folder for what is left.)
+        let stored = Arc::new(AtomicUsize::new(0));
+        let fs = column_with(8 << 20, 20, &stored).await;
+        let (stop, over) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (flag, seen) = (stop.clone(), over.clone());
+        let watcher = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let asked = seen.load(Relaxed);
+            flag.store(true, Relaxed);
+            asked
+        });
+        let (done, total) = Default::default();
+        let m = Meter::new(&done, &total, &|| {}).until(&stop, &over);
+        let r = crate::ftp::JOB.scope(true, tokio::time::timeout(Duration::from_secs(20), copy_tree(&fs, &fs, "/a.bin", "/b.bin", true, &m))).await;
+        let r = r.expect("a stop didn't get in").unwrap();
+        assert_eq!(r.verdict("ok".into()).unwrap_err(), STOPPED);
+        assert!(!watcher.await.unwrap(), "nothing was being written over the old file yet");
+        assert_eq!(stored.load(Relaxed), 0);
+        assert!(done.load(Relaxed) < 8 << 20);
+        assert!(left_in_temp().is_empty(), "{:?}", left_in_temp());
+        // The connection is in step after it.
+        assert_eq!(fs.list("/").await.unwrap().len(), 2);
+    }
+
     /// A file found under a name that differs only by case is a clash, never the same file unchanged.
     #[tokio::test]
     async fn ftp_a_case_only_match_is_not_the_same_file() {
@@ -4133,6 +4339,40 @@ mod ftp_tests {
         assert!(!same_file(&from, &fs, "file.txt", &e, "/file.txt", &like("FILE.txt")).await, "a case-only match goes on being a clash");
         assert!(same_file(&from, &fs, "file.txt", &e, "/file.txt", &like("file.txt")).await, "the exact name, size and time are the same file");
         assert!(!same_file(&from, &fs, "file.txt", &e, "/file.txt", &Entry { size: 6, ..like("file.txt") }).await);
+    }
+
+    /// With the same server at both ends, `/a/File.txt` onto `/a/file.txt` is one file on a server that
+    /// ignores case: read and written at once, it would be lost.
+    #[tokio::test]
+    async fn ftp_one_server_that_ignores_case_has_one_file_under_two_cases() {
+        let one = |user: &str| Arc::new(Fs::Ftp(Box::new(Ftp::new("Same.example", 21, FtpTls::Explicit, user, String::new()).unwrap())));
+        let (a, b) = (one("x"), one("y"));
+        let e = Entry { name: "File.txt".into(), size: 5, ..Default::default() };
+        let like = |name: &str| Entry { name: name.into(), size: 5, ..Default::default() };
+        // The server found the old name under the one asked for: the same file, by one login or two.
+        assert!(same_file(&a, &a, "/a/File.txt", &e, "/a/file.txt", &like("File.txt")).await);
+        assert!(same_file(&a, &b, "/a/File.txt", &e, "/a/file.txt", &like("File.txt")).await);
+        // The server lists `/a/file.txt` as written: another file than `File.txt`, a copy is fine.
+        assert!(!same_file(&a, &a, "/a/File.txt", &e, "/a/file.txt", &like("file.txt")).await);
+        assert!(!same_file(&a, &b, "/a/File.txt", &e, "/a/file.txt", &like("file.txt")).await);
+        // Other folders or names stay other files.
+        assert!(!same_file(&a, &a, "/a/File.txt", &e, "/b/file.txt", &like("File.txt")).await);
+        // Another server: size and time decide (unknown time tells nothing).
+        let other = Arc::new(Fs::Ftp(Box::new(Ftp::new("Other.example", 21, FtpTls::Explicit, "x", String::new()).unwrap())));
+        assert!(!same_file(&a, &other, "/a/File.txt", &e, "/a/file.txt", &like("File.txt")).await);
+    }
+
+    /// On an FTP server that ignores case, `File.txt` to `file.txt` is the file itself under another case.
+    #[tokio::test]
+    async fn ftp_a_rename_of_case_alone_is_the_file_itself_unless_another_has_the_name() {
+        let one = |lines: &[&str]| on_stub(crate::ftp::tests::Opts { list_lines: lines.iter().map(|l| format!("-rw-r--r-- 1 u g 5 Jan  5 12:01 {l}")).collect(), ..Default::default() });
+        let fs = one(&["File.txt"]).await;
+        assert!(only_case_changes(&fs, "/File.txt", "/file.txt").await.unwrap());
+        assert!(!only_case_changes(&fs, "/File.txt", "/Other.txt").await.unwrap());
+        assert!(!only_case_changes(&fs, "/File.txt", "/sub/file.txt").await.unwrap());
+        // A server that tells the cases apart, with both there: the other one is in the way.
+        let fs = one(&["File.txt", "file.txt"]).await;
+        assert!(!only_case_changes(&fs, "/File.txt", "/file.txt").await.unwrap());
     }
 
     #[test]

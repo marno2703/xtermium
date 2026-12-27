@@ -1054,6 +1054,11 @@ pub(crate) mod tests {
         pub(crate) dele_fails: bool,
         /// `RETR` sends a little and then waits for this before it ends.
         pub(crate) hold: Arc<tokio::sync::Notify>,
+        /// `RETR` sends this many bytes, in parts with a pause between, and ends by itself (0: the little above).
+        pub(crate) retr_len: usize,
+        pub(crate) retr_pause: Duration,
+        /// How many bytes `STOR` has taken.
+        pub(crate) stored: Arc<AtomicUsize>,
     }
 
     pub(crate) struct Stub {
@@ -1142,9 +1147,33 @@ pub(crate) mod tests {
                 "RETR" => {
                     w.write_all(b"150 Sending.\r\n").await.unwrap();
                     let (mut d, _) = data.take().unwrap().accept().await.unwrap();
-                    d.write_all(&[b'x'; 1000]).await.unwrap();
-                    o.hold.notified().await;
+                    if o.retr_len == 0 {
+                        d.write_all(&[b'x'; 1000]).await.unwrap();
+                        o.hold.notified().await;
+                    } else {
+                        let mut left = o.retr_len;
+                        while left > 0 {
+                            let n = left.min(64 << 10);
+                            if d.write_all(&vec![b'x'; n]).await.is_err() {
+                                break;
+                            }
+                            left -= n;
+                            tokio::time::sleep(o.retr_pause).await;
+                        }
+                    }
                     drop(d);
+                    "226 Done.\r\n".into()
+                }
+                "STOR" => {
+                    w.write_all(b"150 Receiving.\r\n").await.unwrap();
+                    let (mut d, _) = data.take().unwrap().accept().await.unwrap();
+                    let mut buf = vec![0u8; 64 << 10];
+                    while let Ok(n) = d.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        o.stored.fetch_add(n, SeqCst);
+                    }
                     "226 Done.\r\n".into()
                 }
                 "QUIT" => return Next::Done,
