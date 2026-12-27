@@ -123,6 +123,9 @@ fn summary(tool: &str, args: &Value) -> (String, Option<usize>) {
         "handoffs" if !text("id").is_empty() => text("id").into(),
         "handoffs" if !text("query").is_empty() => return (String::new(), long("query")),
         "handoffs" => text("dir").into(),
+        // The place, the container and what was done to it: never what the program printed.
+        "containers" => text("session").into(),
+        "container" => format!("{} {}", text("name"), text("action")),
         "workspace_switch" | "workspace_clone" | "layout_open" | "snippet_save" | "snippet_delete" | "tunnel_start" | "tunnel_stop" | "tunnel_delete" => text("name").into(),
         _ => String::new(),
     };
@@ -285,6 +288,23 @@ mod tests {
         let long = Entry::new(true, "x", "run", &json!({ "command": "x".repeat(9000) })).0.take().unwrap();
         assert_eq!((long.what.chars().count(), long.what.ends_with('…')), (LONGEST, true));
         assert!(Entry::new(false, "x", "run", &json!({})).0.is_none(), "turned off");
+    }
+
+    /// A container's call is logged with its place, its name and the action; no output, no context, no
+    /// list is in it, whatever else the call had, and a name that doesn't show is written out.
+    #[test]
+    fn the_log_keeps_the_place_the_name_and_the_action() {
+        let mut place = Target::default();
+        (place.name, place.host) = ("Prod/web".into(), "root@web1:22".into());
+        let args = json!({ "session": "Prod/web", "name": "api", "action": "stop", "context": "hunter2", "grep": "hunter2", "said": "hunter2" });
+        let mut e = Entry::new(true, "claude", "container", &args);
+        e.place(&[place.clone()]);
+        let r = e.0.take().unwrap();
+        assert_eq!((r.place.as_str(), r.what.as_str(), r.chars), ("Prod/web (root@web1:22)", "api stop", None));
+        let r = Entry::new(true, "claude", "containers", &args).0.take().unwrap();
+        assert_eq!((r.what.as_str(), r.chars), ("Prod/web", None), "the list: the place, and nothing of what was asked for in it");
+        let r = Entry::new(true, "claude", "container", &json!({ "name": "a\nb\u{202e}", "action": "logs" })).0.take().unwrap();
+        assert_eq!(r.what, "a\nb\\u{202e} logs", "what doesn't show is written out");
     }
 
     /// The newest rows are kept; calls alike in a row are one with a count, and reading several

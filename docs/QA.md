@@ -603,3 +603,75 @@ Seen working on Windows 11 over the webview's DevTools. Still to see:
 - An assistant reading the answers' new shape (compact JSON, then the terminal's text) and the
   tools' read-only and destructive marks: checked with a script, not yet with Claude Code, Codex
   or another client.
+
+## Container sessions
+
+Docker, Podman (and Docker in a Swarm) and Kubernetes places, their shells and logs, pins and the `containers` and
+`container` tools. Seen working: Docker 29 on this Windows computer, a Podman and a two-node Swarm in throwaway
+containers, a k3s cluster (v1.36, one node) in a throwaway container, and a stand-in SSH server running Docker
+commands (2026-12-26 and 2026-12-27).
+
+- A real server: Docker, Podman, Swarm and Kubernetes places over a real OpenSSH server with its own shell and
+  login files (checked over an asyncssh stand-in for Docker only), a server's own `PATH` where `docker` or `kubectl`
+  lives in `/usr/local/bin`, a server whose shell isn't POSIX, and a jump host or gateway in front of it.
+- The signal that ends a program that took too long (a list or an action, 20 seconds): OpenSSH 7.9 and later pass
+  the KILL on, an older server ends it at its next write. Only the local side (ending a `.cmd` shim's child) was run.
+- The Unix side of the local runner: `setsid`, TERM then KILL, a `sudo` in front of the program ending with it. The
+  `sh` flavours of the test programs never ran here (Windows), and no macOS or Linux computer was used for any of
+  the containers, nor for Kubernetes (`kubectl` from Homebrew or `~/.local/bin` found through the login shell's
+  environment).
+- Podman on Windows and macOS (a client that always goes to a machine: `podman machine`): `ServiceIsRemote` being
+  true there, the default connection named and passed, a connection with a remote `ssh://` address, and a Linux Podman
+  reached by `CONTAINER_HOST` alone (listed and acted on with nothing passed, checked against a fake program only).
+  Rootless Podman on a server, `sudo podman`, and a paused Podman container.
+- A Swarm of several real nodes: a task on another node (its words), two nodes of one host name, a manager stepping
+  down while the list is open.
+- `nerdctl` and OpenShift's `oc` as the session's program, and `sudo docker` with NOPASSWD.
+- A real cluster whose `kubectl` signs in through a plugin (EKS, GKE, AKS, an OIDC login that opens a browser: the 20
+  seconds a list is given, and the words when it waited), a cluster behind a proxy or a VPN, a kubeconfig of several
+  files (`KUBECONFIG` with a path list), and a `kubectl` older than the `jsonpath` of the list (filters in
+  `ownerReferences[?(@.controller==true)]`, long supported). Seen: one cluster, a Deployment of two, a StatefulSet, a
+  DaemonSet, a Job that ended, a pod of two containers, one crash-looping, one that can't be scheduled, an image that
+  can't be pulled, an init container, a pod being deleted; a context that may list one namespace only (the program's
+  words, then typing the namespace); a rollout under a pinned Deployment; a Deployment scaled to none.
+- A big cluster: 2,000 pods in one namespace listed in 0.65 s, but they were pods the scheduler never placed (about
+  90 bytes each in the list; a running pod is about 340). Not seen: 2,000 running pods, a server with a slow link,
+  and the list row count past 2,000 in the page's own memory while polling for hours.
+- Kubernetes names read from the list: a pod whose name `kubectl` prints with other characters than lower case
+  letters, digits, `-` and `.` (the API doesn't allow one); a pod owned by a custom resource (shown as its own owner,
+  no restart).
+- `describe` of other kubectl versions: its layout is read by shape and hides what it can't place, so a version that
+  prints a section differently hides more, never less. Seen only on kubectl 1.36.
+- A pod that has an ephemeral (debug) container: its shell and logs are offered, never tried here.
+- Windows containers (`docker exec` into a Windows container's `bash`, then `sh`): not tried.
+- A screen reader on the list, its menus, the container question and the restart question.
+- What a screen reader says of an action ("Stopping web…", then "Stopped web."), and that the keyboard stays on the list
+  after Start from the menu: seen as the live region's text and the focused element over the DevTools protocol only. The
+  list is one tab stop plus the buttons of the row the keyboard is on (rows with buttons inside `role="option"` stay as
+  they are: no screen reader here to prove another pattern).
+- An Enter held down on a row opens one shell: proved with repeated key events from the DevTools protocol and a unit
+  test, not with a real keyboard's repeat.
+- An assistant's `session_save` of a place with its own program: asked once, "This time" only, the program on a line of
+  its own, seen over raw MCP calls against a throwaway test exe (English and Arabic). Not seen with a real assistant
+  client, nor through `workspace_sync`, nor with a place on a server.
+- A place's tab after its SSH session was edited to another server: a tool's call opens a tab of its own (unit test);
+  the page's own questions name the server the tab runs on. Not run against two real servers.
+- Two computers doing the same workspace sync end with the same ids for what came new: a unit test, not two computers.
+- The list at a narrow pane was not looked at again after the last changes (the markup that changed adds no width).
+- A place's window hidden to the tray while its list polls; a place in a window of its own opening a shell in the main
+  window (seen with a Docker place, not a Kubernetes one).
+- Terminal Co-op sharing a shell or logs tab of a container; broadcast into several pods at once.
+- Settings › Appearance's "Spacing" at 0 and a display scaled above 100% for the list and its dialogs.
+- Every container string is machine-translated in the 12 languages, and the Arabic list was seen only on the
+  Kubernetes place's own page; no native speaker has read any of it.
+- An SSH session to the API server's own host doesn't get the rule of a Kubernetes session nobody has opened yet: the
+  guard never starts a program, so a cluster's address is known only after its place's tab has listed (or a tool's call
+  read it). Until then a Kubernetes place takes the strictest rule of any session, and a saved Kubernetes session whose
+  address isn't known holds its rule for every Kubernetes place, but not for a host that isn't one.
+- A pod's Details through a real cluster with a failing probe and an environment value of several lines were seen on
+  k3s 1.36 only; events that a restricted account may not read say so and still show the pod (a fake program, not a
+  real refusal).
+- After a kubeconfig is edited outside xtermium, the address the guard holds for another saved place can be up to 5 minutes
+  old (a place that names no context, 30 seconds, refreshed at every list of its open tab); a tool's own call always reads
+  the address of the context it uses afresh. Seen only against fake programs and one k3s cluster.
+

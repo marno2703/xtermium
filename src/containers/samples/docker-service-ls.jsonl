@@ -1,0 +1,3 @@
+{"ID":"zazeh0xugxez","Image":"alpine:latest","Mode":"replicated","Name":"api","Ports":"*:18080-\u003e80/tcp","Replicas":"1/1"}
+{"ID":"xqf99qe2lh16","Image":"alpine:latest","Mode":"replicated","Name":"cache","Ports":"","Replicas":"1/1"}
+{"ID":"gre8zmeb0hse","Image":"nginx:alpine","Mode":"replicated","Name":"web","Ports":"","Replicas":"3/3"}

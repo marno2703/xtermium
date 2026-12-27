@@ -7,7 +7,7 @@
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { bindings, cell, chord, DIRECTIONS, EDGES, even, fill as fillIn, follow, MOVES, neighbour, nudge, resize as resized, placeholders, stays, tile, tileRows, zoomed, type Filter, type Sizes, altGr } from "./lib/actions";
   import { arrange, dropPart, GROUP_ICON, groupAt, newGroup, type TabGroup } from "./lib/groups";
-  import { AGENT_DOES, broadcasts, COLORS, here, isDesktop, joinsBroadcast, marked, MCP_TOOLS, newSession, openUrl, seeThrough, shape as shapeUi, SKILL_TOOLS, type AgentAnswer, type AgentQuestion, type CoopRemote, type Meta, type SavedLayout, type Session, type Snippet, type Update } from "./lib/api";
+  import { AGENT_DOES, broadcasts, COLORS, copyName, ENGINES, here, isDesktop, joinsBroadcast, marked, MCP_TOOLS, newId, newSession, openUrl, seeThrough, shape as shapeUi, SKILL_TOOLS, sshSessions, type AgentAnswer, type AgentQuestion, type CoopRemote, type Meta, type SavedLayout, type Session, type Snippet, type Update } from "./lib/api";
   import Guide, { guideRows, type Step } from "./lib/Guide.svelte";
   import Logo from "./lib/Logo.svelte";
   import Account from "./lib/Account.svelte";
@@ -26,6 +26,8 @@
   import Settings, { openSettings } from "./lib/Settings.svelte";
   import LockScreen from "./lib/LockScreen.svelte";
   import Files from "./lib/Files.svelte";
+  import Containers from "./lib/Containers.svelte";
+  import { freeName, placeFor } from "./lib/containers";
   import FilesTab from "./lib/FilesTab.svelte";
   import HandoffEdit from "./lib/HandoffEdit.svelte";
   import Handoffs from "./lib/Handoffs.svelte";
@@ -93,6 +95,8 @@
     logging?: boolean;
     /** A website's pop-up or new-tab link, from a tab the ring shares: shared too, once it has started. */
     share?: boolean;
+    /** An editor tab that shows this text and no file (a container's details): read only, never reopened with the tabs. */
+    shown?: string;
   };
   /** "tiles": a pane for every ticked tab, sized to fit however many there are (broadcast ticks them all).
    *  "dynamic": panes split in two on demand (split.ts, `split`). */
@@ -269,6 +273,8 @@
   const pages: Record<number, Web | undefined> = $state({});
   /** File transfer tabs' views, by tab key (`release` before a move to another window). */
   const transfers: Record<number, FilesTab | undefined> = $state({});
+  /** Containers places' views, by tab key (`release` before a move to another window). */
+  const places: Record<number, Containers | undefined> = $state({});
   let nextKey = 1;
 
   boot().then(() => {
@@ -385,7 +391,7 @@
     if (!ready) return;
     // A tab's colour goes with its session; the name it was given beside it.
     // (Not a server's file open in an editor tab: the connection it came over is another tab's.)
-    const kept = app.settings?.restore_tabs ? tabs.filter((t) => !coopTab(t) && !t.closed && !(t.session.kind.type === "file" && t.session.kind.on && !t.session.kind.session)) : [];
+    const kept = app.settings?.restore_tabs ? tabs.filter((t) => !coopTab(t) && !t.closed && t.shown === undefined && !(t.session.kind.type === "file" && t.session.kind.on && !t.session.kind.session)) : [];
     const list = kept.map((t) => {
       return { ...$state.snapshot(t.session), color: t.color ?? t.session.color };
     });
@@ -1000,9 +1006,9 @@
     if (!force && t?.working && !t.closed) return askStop(t, false);
     // A File transfer tab in a window of its own shows no transfers here: the backend says what runs.
     if (!force && t?.detached && !t.closed && t.id && t.session.kind.type === "files") return void askDetached(t);
-    if (!force && t?.alive && app.settings?.confirm_close && !coopTab(t) && t.session.kind.type !== "file") return void (closing = t);
+    if (!force && t?.alive && app.settings?.confirm_close && !coopTab(t) && t.session.kind.type !== "file" && !(t.session.kind.type === "containers" && !t.session.kind.pin)) return void (closing = t);
     const grace = t && (isDesktop(t.session.kind) || t.working) ? 0 : (app.settings?.close_grace ?? 0) * 1000;
-    if (t && !now && !grace && app.settings?.close_grace && !t.closed && !t.detached && !coopTab(t)) sayClosed(_("Closed {name}.", { name: titleOf(t) }), () => void open(t.session));
+    if (t && !now && !grace && app.settings?.close_grace && !t.closed && !t.detached && !coopTab(t)) sayClosed(_("Closed {name}.", { name: titleOf(t) }), () => void openAgain(t));
     if (t && !now && grace && !t.closed && !t.detached && !coopTab(t)) {
       t.closed = Date.now() + grace;
       // By the tab, not its key: connecting again gives it a new one.
@@ -1070,7 +1076,7 @@
     if (live.length)
       sayClosed(
         live.length === 1 ? _("Closed {name}, which was still connected.", { name: titleOf(live[0]) }) : _("Closed {n} tabs that were still connected.", { n: live.length }),
-        () => live.forEach((t) => (tabs.includes(t) && t.closed ? reopen(t.key) : open(t.session))),
+        () => live.forEach((t) => (tabs.includes(t) && t.closed ? reopen(t.key) : openAgain(t))),
       );
     unsaved.forEach(askDiscard);
     working.forEach((t) => askStop(t, false));
@@ -1153,7 +1159,7 @@
     const keys = ["ControlLeft", "AltLeft", "Delete"];
     for (const [code, down] of [...keys.map((k) => [k, true] as const), ...keys.reverse().map((k) => [k, false] as const)]) await invoke("rdp_input", { id, ev: { t: "key", code, down } }).catch(() => {});
   }
-  const detachable = (k: Session["kind"]) => k.type === "rdp" || k.type === "files" || !(isDesktop(k) || k.type === "browser" || k.type === "kvm" || k.type === "coop");
+  const detachable = (k: Session["kind"]) => k.type === "rdp" || k.type === "files" || (k.type === "containers" && !k.pin) || !(isDesktop(k) || k.type === "browser" || k.type === "kvm" || k.type === "coop");
 
   // ---- detached tabs: a terminal in a window of its own (Detached.svelte), its connection kept.
   // Closing that window, its menu's "Reattach", or Tasks here bring it back.
@@ -1161,7 +1167,7 @@
     const t = tabs.find((t) => t.key === key);
     if (!t) return;
     const k = t.session.kind;
-    if (!t.id || !detachable(k)) return void (app.status = _("Only terminal, RDP and File transfer tabs can move to a window of their own."));
+    if (!t.id || !detachable(k)) return void (app.status = _("Only terminal, RDP, File transfer and Containers tabs can move to a window of their own."));
     const box = document.querySelector(`.view[data-pane="${panes.indexOf(key)}"]`)?.getBoundingClientRect();
     const scale = app.settings?.ui_scale ?? 1;
     // The new window has a title bar of its own over the view: the view keeps its size.
@@ -1177,7 +1183,7 @@
     } catch (e) {
       return void (app.status = String(e));
     }
-    (views[key] ?? desks[key] ?? transfers[key])?.release();
+    (views[key] ?? desks[key] ?? transfers[key] ?? places[key])?.release();
     const heir = nextTo(key);
     Object.assign(t, { detached: true, attach: t.id });
     unpane(key, heir);
@@ -1224,6 +1230,11 @@
     fill();
     tick().then(refocus);
   });
+  // A place in a window of its own opened a shell or logs, or details: they open here.
+  listen<Session>("containers-open", (e) => void open(e.payload));
+  listen<{ title: string; text: string }>("containers-details", ({ payload: p }) => showText(p.title, p.text));
+  listen<Session>("containers-place", (e) => openPlace(e.payload));
+  listen<{ session: Session; workspace: string }>("containers-pin", ({ payload: p }) => pinContainer(p.session, p.workspace));
   // Ended there, or closed from its menu.
   listen<number>("detached-close", (e) => {
     const t = tabs.find((t) => t.id === e.payload);
@@ -1237,7 +1248,8 @@
   /** Lets go of these tabs and has window `to` ("": the other one used last) take them. */
   async function give(list: Tab[], to: string, closing = false) {
     // One still starting has no number yet to be found by.
-    for (let i = 0; i < 40 && list.some((t) => !t.id && t.alive && !coopTab(t)); i++) await new Promise((r) => setTimeout(r, 50));
+    // (A details tab never gets a number: it is the page's own text.)
+    for (let i = 0; i < 40 && list.some((t) => !t.id && t.alive && !coopTab(t) && t.shown === undefined); i++) await new Promise((r) => setTimeout(r, 50));
     // All there are by now: one may have opened, or closed, meanwhile.
     list = closing ? [...tabs] : list.filter((t) => tabs.includes(t));
     // An editor tab's unsaved changes wouldn't make the move: it stays until they're saved.
@@ -1246,7 +1258,7 @@
       list = list.filter((t) => !t.unsaved);
       if (!list.length) return;
     }
-    const held = list.map((t) => views[t.key] ?? desks[t.key] ?? pages[t.key] ?? transfers[t.key]);
+    const held = list.map((t) => views[t.key] ?? desks[t.key] ?? pages[t.key] ?? transfers[t.key] ?? places[t.key]);
     const web = list.filter((t) => t.id && ["browser", "kvm"].includes(t.session.kind.type)).map((t) => t.id);
     const given: Given = {
       tabs: list.map((t) => {
@@ -1304,7 +1316,8 @@
   /** What `at` says of a layout's tab that was in no pane (src/config.rs `OFF_SCREEN`). */
   const OFF_SCREEN = 255;
   /** What a layout saves: the tabs on screen, and every tab of the groups in the strip. */
-  const laidOut = $derived(strip.filter((t) => (panes.includes(t.key) || t.group) && !coopTab(t)));
+  // (A details tab is no session to open again: its text has no file, so a layout leaves it out.)
+  const laidOut = $derived(strip.filter((t) => (panes.includes(t.key) || t.group) && !coopTab(t) && t.shown === undefined));
 
   /** Saves the tabs on screen and the tab groups: their sessions in strip order, the pane each is
    *  in, their names, colours and groups, and the panes' sizes. */
@@ -1591,11 +1604,63 @@
   /** The tab strip's right-click menu. */
   let tabMenu = $state<{ x: number; y: number; key: number } | null>(null);
 
+  /** A tab's session opened again; a details tab brings its text, which is all there is of it. */
+  function openAgain(t: Tab) {
+    const key = open(t.session);
+    if (key !== undefined && t.shown !== undefined) update(key, { shown: t.shown });
+    return key;
+  }
+
   /** The same session in a tab of its own, in the same group. */
   function duplicate(t: Tab) {
-    const key = open(t.session);
+    const key = openAgain(t);
     const g = groupOf(t);
     if (g && key !== undefined) setGroup(key, g);
+  }
+
+  /** A text to read in a read-only editor tab that has no file (a container's details). */
+  function showText(title: string, text: string) {
+    const key = open({ ...newSession("file", "", title), kind: { type: "file", path: "" } });
+    if (key !== undefined) update(key, { shown: text });
+  }
+
+  /** "Pin as a session" in a place's menu: `s` is saved (in the folder of the place's own session) and the person is told
+   *  where it went, with a way to it. */
+  function pinContainer(s: Session, workspace: string) {
+    if (workspace !== app.store.id) return void toast(_("Another workspace is in use now. Switch back to save this session."));
+    // (A window of its own for the place doesn't know the sessions: the name is settled here.)
+    const saved = { ...s, id: newId(), name: freeName(s.name, s.folder, $state.snapshot(app.store.session), copyName) };
+    app.store.session.push(saved);
+    saveStore();
+    // The row pulses where it is, or the sessions' button counts it and says so; with the sidebar open it also says it.
+    added(app.store.session[app.store.session.length - 1], false);
+    if (showSidebar && !app.settings?.sidebar_collapsed) toast(_("{name} is saved in your sessions.", { name: saved.name }), { label: _("Show"), run: () => pulseRows([sessionId(saved)]) });
+  }
+
+  /** The end of a pinned container's tab (its O key): the place it matches, which is the saved place of that engine,
+   *  server, context and program, else one made from the pin's own fields. It opens beside the tab. */
+  function openPlace(pin: Session, from?: Tab) {
+    const k = pin.kind;
+    if (k.type !== "containers" || !k.pin) return;
+    const server = k.on ? sshSessions(app.store.session).find((o) => o.id === k.on)?.label : "";
+    const engine = ENGINES.find(([e]) => e === k.engine)?.[1] ?? "";
+    const place = placeFor($state.snapshot(pin), $state.snapshot(app.store.session), server ? _("{engine} on {server}", { engine, server }) : engine);
+    if (from) openBeside(place, from);
+    else open(place);
+  }
+
+  /** A tab opened from another's list (a container's shell): in the same group as it, beside it in the strip. */
+  function openBeside(s: Session, from: Tab) {
+    const key = open(s);
+    const g = groupOf(from);
+    if (g && key !== undefined) setGroup(key, g);
+    // Right after it in the strip (a group's end is already there).
+    const [t, at] = [tabs.find((t) => t.key === key), tabs.indexOf(from)];
+    // (The place may be gone by now: the tab stays where it opened.)
+    if (t && !g && at >= 0) {
+      tabs.splice(tabs.indexOf(t), 1);
+      tabs.splice(tabs.indexOf(from) + 1, 0, t);
+    }
   }
 
   /** The number a tab had before it was connected again, by its new key, until it has another (`started`). */
@@ -2861,6 +2926,7 @@
                     else toast(_("That session isn't saved any more."));
                   }}
                   onid={(id) => started(t.key, id)}
+                  given={t.shown}
                   onpath={(path) => filePath(t, path)}
                   onunsaved={(unsaved) => update(t.key, { unsaved })}
                   onfocus={() => (focus = pane)}
@@ -2875,6 +2941,23 @@
                   onbusy={(working, over) => update(t.key, { working, over })}
                   onfocus={() => (focus = pane)}
                   onedit={(path, on) => open({ ...newSession("file", "", path.split(/[\\/]/).pop() || path), kind: on === null ? { type: "file", path } : { type: "file", path, on } })}
+                />
+              {:else if t.session.kind.type === "containers" && !t.session.kind.pin}
+                <Containers
+                  bind:this={places[t.key]}
+                  session={t.session}
+                  attach={t.attach}
+                  visible={pane >= 0 && !t.closed && !t.background}
+                  onid={(id) => started(t.key, id)}
+                  onfocus={() => (focus = pane)}
+                  onopen={(s) => openBeside(s, t)}
+                  ondetails={showText}
+                  onpin={(s) => pinContainer(s, t.workspace)}
+                  onsettings={() => {
+                    const i = app.store.session.findIndex((s) => s.id === t.session.id);
+                    if (i >= 0) editor = { session: app.store.session[i], index: i };
+                    else toast(_("That session isn't saved any more."));
+                  }}
                 />
               {:else if t.session.kind.type === "browser" || t.session.kind.type === "kvm"}
                 <Web
@@ -2903,6 +2986,7 @@
                   onmeta={(m) => metaOf(t, m)}
                   onfocus={() => (focus = pane)}
                   onexit={(ended) => !(ended && t.background) && close(t.key, true, true)}
+                  onplace={t.session.kind.type === "containers" && t.session.kind.pin ? () => openPlace(t.session, t) : undefined}
                   onzoom={(scope, by) => (scope === "tab" ? zoom(by, t) : fontStep(by))}
                 />
               {/if}

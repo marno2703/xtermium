@@ -9,7 +9,7 @@
   import { tick, untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { _, N_ } from "./i18n.svelte";
-  import { byName, COLORS, host, KVM_VENDORS, marked, newId, newSession, openUrl, type Folder, type Session, type Workspaces } from "./api";
+  import { byName, COLORS, ENGINES, here, host, KVM_VENDORS, marked, newId, newSession, openUrl, sshSessions, type Folder, type Session, type Workspaces } from "./api";
   import Appearance from "./Appearance.svelte";
   import Export from "./Export.svelte";
   import Icon from "./Icon.svelte";
@@ -33,6 +33,7 @@
     agent: N_("AI agent"),
     file: N_("File"),
     files: N_("File transfer"),
+    containers: N_("Containers"),
   };
 
   /** The hover hint on a session: its type, who and where it connects, and the rest worth knowing. */
@@ -77,6 +78,14 @@
         add(_("Server"), k.endpoint || _("Amazon S3"));
       } else add(_("Host"), `${k.host}:${k.port}`);
       add(_("Server folder"), k.start);
+    } else if (k.type === "containers") {
+      add(_("Engine"), ENGINES.find(([id]) => id === k.engine)?.[1]);
+      add(_("Where"), !k.on ? _("This computer") : (sshSessions(app.store.session).find((o) => o.id === k.on)?.label ?? _("Server missing, pick it again")));
+      add(k.engine === "podman" ? _("Connection") : _("Context"), k.context);
+      add(_("Namespace"), k.engine === "kubernetes" && k.namespace);
+      add(_("Program"), k.program && here(k.program));
+      add(_("Container"), k.pin && (k.pin.container ? `${k.pin.name} (${k.pin.container})` : k.pin.name));
+      add(_("Opens"), k.pin && (k.pin.open === "logs" ? _("Logs") : _("Shell")));
     }
     else if (k.type === "agent") {
       add(_("Runs"), host(k));
@@ -438,7 +447,13 @@
     let to = _("{name} (copy)", { name: path });
     for (let n = 2; folders.has(to); n++) to = _("{name} (copy {n})", { name: path, n });
     const move = (p: string) => to + p.slice(path.length);
-    const sessions = app.store.session.filter((s) => inside(s.folder, path)).map((s) => ({ ...$state.snapshot(s), id: newId(), folder: move(s.folder) }));
+    const was = app.store.session.filter((s) => inside(s.folder, path));
+    const sessions = was.map((s) => ({ ...$state.snapshot(s), id: newId(), folder: move(s.folder) }));
+    // A place copied together with its server points at the copy of it.
+    for (const c of sessions) {
+      const i = was.findIndex((s) => s.kind.type === "ssh" && c.kind.type === "containers" && s.id === c.kind.on);
+      if (c.kind.type === "containers" && i >= 0) c.kind.on = sessions[i].id;
+    }
     const copies = app.store.folder.filter((f) => inside(f.path, path)).map((f) => ({ ...$state.snapshot(f), path: move(f.path) }));
     if (!copies.some((f) => f.path === to)) copies.push({ path: to, tags: [], color: "", icon: "" });
     app.store.session.push(...sessions);

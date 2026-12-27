@@ -18,10 +18,10 @@ pub enum Typing<'a> {
     Desktop(&'a Input),
 }
 
-/// Sessions broadcast reaches: every kind but websites, and Files tabs, which have nothing to type
-/// into (ui/lib/api.ts `joinsBroadcast`).
+/// Sessions broadcast reaches: every kind but websites, Files tabs and a Containers place, which
+/// have nothing to type into (ui/lib/api.ts `joinsBroadcast`). A pinned container is a terminal.
 pub fn joins(kind: &Kind) -> bool {
-    !matches!(kind, Kind::Browser { .. } | Kind::Files { .. })
+    !matches!(kind, Kind::Browser { .. } | Kind::Files { .. } | Kind::Containers { pin: None, .. })
 }
 
 /// Whether broadcast reaches tab `t`.

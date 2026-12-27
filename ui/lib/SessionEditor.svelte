@@ -1,7 +1,7 @@
 <script lang="ts">
   import { _, N_ } from "./i18n.svelte";
   import { invoke } from "@tauri-apps/api/core";
-  import { AGENT_EFFORTS, AGENT_MODES, AGENT_RULES, AGENTS, broadcasts, EFFORT_TOOLS, here, KIND_COLOR, MCP_TOOLS, KIND_ICON, KVM_VENDORS, newEndpoint, newKind, SKILL_TOOLS, type FilesHow, type Kind, type KindName, type Session } from "./api";
+  import { AGENT_EFFORTS, AGENT_MODES, AGENT_RULES, AGENTS, broadcasts, EFFORT_TOOLS, ENGINE_PROGRAM, ENGINES, here, KIND_COLOR, kindIcon, MCP_TOOLS, KIND_ICON, KVM_VENDORS, newEndpoint, newKind, SKILL_TOOLS, sshSessions, type FilesHow, type Kind, type KindName, type Session } from "./api";
   import Appearance from "./Appearance.svelte";
   import Ciphers from "./Ciphers.svelte";
   import Endpoint from "./Endpoint.svelte";
@@ -13,6 +13,7 @@
   import PathInput from "./PathInput.svelte";
   import QualityBar from "./QualityBar.svelte";
   import { untrack } from "svelte";
+  import { nameOk, settled, switchEngine, type Typed } from "./containers";
   import { putBack } from "./pick";
   import { app, folderColor, saveStore, siteIcon } from "./state.svelte";
 
@@ -86,8 +87,8 @@
     el.value = "";
   }
 
-  // What reaches a machine first, then what doesn't: two rows of six.
-  const KINDS: [KindName, string][] = [["ssh", "SSH"], ["rdp", "RDP"], ["vnc", "VNC"], ["kvm", "BMC"], ["telnet", "Telnet"], ["winrm", "WinRM"], ["browser", N_("Browser")], ["shell", N_("Shell")], ["serial", N_("Serial")], ["file", N_("File")], ["files", N_("File transfer")], ["agent", N_("AI Agent")]];
+  // What reaches a machine first, then what doesn't: rows of five, so the longer names fit.
+  const KINDS: [KindName, string][] = [["ssh", "SSH"], ["rdp", "RDP"], ["vnc", "VNC"], ["kvm", "BMC"], ["telnet", "Telnet"], ["winrm", "WinRM"], ["browser", N_("Browser")], ["shell", N_("Shell")], ["serial", N_("Serial")], ["file", N_("File")], ["files", N_("File transfer")], ["containers", N_("Containers")], ["agent", N_("AI Agent")]];
   /** The ways a File transfer session reaches its server (src/config.rs `FilesHow`). */
   const HOWS: [FilesHow, string][] = [["sftp", "SFTP"], ["s3", "S3"], ["ftp", "FTP"]];
   type Files = Extract<Kind, { type: "files" }>;
@@ -121,6 +122,7 @@
     if (k.type === "serial") return k.port.trim();
     if (k.type === "file") return k.path.trim().split(/[\\/]/).pop() || _("File");
     if (k.type === "files" && k.how === "s3") return (k.bucket ?? "").trim() || "S3";
+    if (k.type === "containers") return k.pin?.name || ENGINES.find(([id]) => id === k.engine)?.[1] || "";
     if (k.type === "agent") return k.tool === "custom" ? (k.args.trim().split(/\s+/)[0] ?? "") : (AGENTS.find(([id]) => id === k.tool)?.[1] ?? "");
     return hostOf(k);
   });
@@ -183,6 +185,10 @@
       if (bad) return bad;
     }
     if (k.type === "serial" && !k.port.trim()) return _("Choose a serial port.");
+    if (k.type === "containers" && k.pin) {
+      if (!k.pin.name) return _("Enter the container's name.");
+      if (!nameOk(k.pin.name)) return _("A container's name starts with a letter or digit and may hold letters, digits and _ . : / @ -");
+    }
     if (k.type === "agent" && k.tool === "custom" && !k.args.trim()) return _("Enter the command to run.");
     if (k.type === "browser" && !/^https?:\/\/[^\s/]+/.test(k.url.trim())) return _("Enter a web address starting with https://");
     if (k.type === "file" && k.session && !k.path.trim()) return _("Enter the file's path on the server.");
@@ -190,10 +196,14 @@
     return "";
   });
 
+  /** What was typed for each engine, kept while the editor is open: picking another engine clears the context and the program, and picking this one again brings them back. */
+  const typed: Typed = {};
   function save(connect = false) {
     const v = $state.snapshot(s);
     v.name = v.name.trim() || fallback;
     // What there was to choose from is settled; another folder's, or computer's, stays known too.
+    // Kubernetes alone has namespaces, and a container in a pod: one typed and then switched away from isn't kept.
+    if (v.kind.type === "containers") v.kind = settled(v.kind);
     if (v.kind.type === "agent") {
       const add = (known: string[] | undefined, found: string[] | null) => (found ? [...new Set([...(known ?? []), ...found])] : known);
       v.kind.mcp_known = add(v.kind.mcp_known, servers);
@@ -385,6 +395,43 @@
       <input bind:value={() => f.start ?? "", (v) => (f.start = v)} placeholder={f.how === "s3" ? _("a prefix in the bucket; leave empty for the top") : _("leave empty to start where the server puts you")} spellcheck="false" />
       <span>{_("This computer")}</span>
       <PathInput bind:value={() => f.local ?? "", (v) => (f.local = v)} dirs placeholder={_("your home folder")} />
+    {:else if s.kind.type === "containers"}
+      {@const c = s.kind}
+      {#if c.pin}
+        {@const pin = c.pin}
+        <!-- What a pin opens: the container by its name, as a place's list gave it, and a shell or the logs. -->
+        <span>{c.engine === "kubernetes" ? _("Pod or owner") : _("Container")}</span><input bind:value={pin.name} placeholder={c.engine === "kubernetes" ? "deployment/web" : ""} spellcheck="false" aria-invalid={!nameOk(pin.name)} />
+        {#if c.engine === "kubernetes"}
+          <!-- An owner (deployment/web, statefulset/db, daemonset/agent, job/x) opens its first ready pod, each time it opens; pod/NAME is one pod. -->
+          <span>{_("Container in the pod")}</span><input bind:value={() => pin.container ?? "", (v) => (pin.container = v)} placeholder={_("the only one")} spellcheck="false" />
+        {/if}
+        <span>{_("Opens")}</span>
+        <div class="seg">
+          <button class:selected={pin.open !== "logs"} aria-pressed={pin.open !== "logs"} onclick={() => (pin.open = "shell")}>{_("Shell")}</button>
+          <button class:selected={pin.open === "logs"} aria-pressed={pin.open === "logs"} onclick={() => (pin.open = "logs")}>{_("Logs")}</button>
+        </div>
+      {/if}
+      <span>{_("Engine")}</span>
+      <div class="seg">
+        {#each ENGINES as [id, label] (id)}
+          <button class:selected={c.engine === id} aria-pressed={c.engine === id} onclick={() => switchEngine(c, id, typed)}>{label}</button>
+        {/each}
+      </div>
+      <span>{_("Where")}</span>
+      <select bind:value={() => c.on ?? "", (v) => (c.on = v)}>
+        <option value="">{_("This computer")}</option>
+        {#each sshSessions(app.store.session) as o (o.id)}<option value={o.id}>{o.label}</option>{/each}
+        <!-- A server that is gone stays as it was until another is picked. -->
+        {#if c.on && !sshSessions(app.store.session).some((o) => o.id === c.on)}<option value={c.on}>{_("Server missing, pick it again")}</option>{/if}
+      </select>
+      <span>{c.engine === "podman" ? _("Connection") : _("Context")}</span><input bind:value={() => c.context ?? "", (v) => (c.context = v)} placeholder={c.engine === "podman" ? _("the default one") : _("the current one")} spellcheck="false" />
+      {#if c.engine === "kubernetes"}
+        <span>{_("Namespace")}</span><input bind:value={() => c.namespace ?? "", (v) => (c.namespace = v)} placeholder={_("empty shows every namespace")} spellcheck="false" />
+      {/if}
+      <span>{_("Program")}</span><PathInput bind:value={() => c.program ?? "", (v) => (c.program = v)} exec placeholder={ENGINE_PROGRAM[c.engine]} />
+      <span>{_("Shell")}</span><input bind:value={() => c.shell ?? "", (v) => (c.shell = v)} placeholder={_("bash, then sh")} spellcheck="false" />
+      <span></span>
+      <p class="weak">{_("Another program works too, such as nerdctl or oc. A sudo in front of it has to work without asking for a password. A path with spaces goes in double quotes.")}</p>
     {:else if s.kind.type === "browser"}
       {@const web = s.kind}
       <span>{_("URL")}</span><input bind:value={web.url} />
@@ -621,7 +668,7 @@
         bind:color={s.color}
         bind:icon={s.icon}
         bind:still={() => !!s.still, (v) => (s.still = v)}
-        fallbackIcon={KIND_ICON[s.kind.type]}
+        fallbackIcon={kindIcon(s.kind)}
         fallbackColor={folderColor(s.folder)}
         iconColor={KIND_COLOR[s.kind.type]}
         label={_("Name colour")}
@@ -639,7 +686,7 @@
   /* rows of six, whatever the language: the names end in … rather than reflowing */
   .kinds {
     display: grid;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: var(--gap);
   }
   .kinds button {

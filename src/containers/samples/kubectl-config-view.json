@@ -1,0 +1,32 @@
+{
+    "kind": "Config",
+    "apiVersion": "v1",
+    "clusters": [
+        {
+            "name": "xtm8",
+            "cluster": {
+                "server": "https://127.0.0.1:16443",
+                "certificate-authority-data": "DATA+OMITTED"
+            }
+        }
+    ],
+    "users": [
+        {
+            "name": "xtm8",
+            "user": {
+                "client-certificate-data": "DATA+OMITTED",
+                "client-key-data": "DATA+OMITTED"
+            }
+        }
+    ],
+    "contexts": [
+        {
+            "name": "xtm8",
+            "context": {
+                "cluster": "xtm8",
+                "user": "xtm8"
+            }
+        }
+    ],
+    "current-context": "xtm8"
+}

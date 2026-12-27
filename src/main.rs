@@ -12,6 +12,7 @@ mod automation;
 mod clean;
 mod cli;
 mod config;
+mod containers;
 mod coop;
 mod explorer;
 mod files;
@@ -108,6 +109,10 @@ pub struct App {
     /// How a tab's file panel reaches files when that was switched in the panel (`files_use`):
     /// "sftp" or "smb", for as long as the tab is open.
     pub files_how: Mutex<HashMap<u32, &'static str>>,
+    /// The Containers tabs' places (`containers_tab`), by the number each took. Kept apart from
+    /// `tabs` on purpose: no terminal or file tool finds one by its number, so none of them can
+    /// act on a place without the rules of the tools that are made for it.
+    places: Mutex<HashMap<u32, Arc<containers::PlaceTab>>>,
     /// The tabs broadcast types into, by window (wins.rs): the ones ticked in its tab strip, empty
     /// while it's off there.
     broadcast: Mutex<HashMap<String, HashSet<u32>>>,
@@ -595,7 +600,7 @@ fn workspace_op(app: &App, op: WorkspaceOp) -> Res<Workspaces> {
             let mut all = app.all();
             let src = all.data(&from).unwrap_or_default();
             if let Some(d) = all.data_mut(&to) {
-                d.sync_sessions(&src);
+                d.sync_sessions(&src, &to);
             }
             all.own_profiles();
             app.use_workspace(all, &ws);
@@ -2181,6 +2186,83 @@ fn files_tab_close(app: State<App>, handle: AppHandle, id: u32) {
     close_tab(app, handle, id);
 }
 
+/// A Containers place's tab (the list of what runs there): nothing runs until `containers_list`.
+/// A pinned container is a terminal (`open_term`) instead. The place on a server gets a
+/// connection of its own, when first needed, with the SSH session's login, jump host, gateway and
+/// host key rules, and the app's prompts; `containers_tab_close` ends it with the running program.
+#[tauri::command]
+fn containers_tab(app: State<App>, mut session: Session) -> Res<u32> {
+    app.store.lock().unwrap().resolve(&mut session.kind);
+    if matches!(&session.kind, Kind::Containers { pin: Some(_), .. }) {
+        return Err("a pinned container opens as a terminal".into());
+    }
+    let (place, _) = containers::place_of(&session.kind)?;
+    let runner = match &session.kind {
+        Kind::Containers { via: Some(ssh), .. } => containers::Runner::on((**ssh).clone(), app.prompter.clone()),
+        _ => containers::Runner::here(),
+    };
+    let id = app.next_id.fetch_add(1, Relaxed);
+    let on = match &session.kind {
+        Kind::Containers { on, .. } => on.as_str(),
+        _ => "",
+    };
+    app.places.lock().unwrap().insert(id, Arc::new(containers::PlaceTab::new(place, runner).owned_by(&session.id, on)));
+    Ok(id)
+}
+
+/// Ends a place's tab: the program running for it, its connection and any question it was asking.
+#[tauri::command]
+fn containers_tab_close(app: State<App>, id: u32) {
+    if let Some(p) = app.places.lock().unwrap().remove(&id) {
+        p.close();
+    }
+}
+
+/// What runs in the place now. A second ask while one is being read gets that one's answer. `fresh` is a person's refresh, not the poll.
+#[tauri::command]
+async fn containers_list(app: State<'_, App>, id: u32, fresh: Option<bool>) -> Res<containers::Listed> {
+    let place = app.places.lock().unwrap().get(&id).cloned().ok_or("this tab is closed")?;
+    // A person's refresh asks again whether the node is a Swarm manager; the poll leaves it be.
+    if fresh == Some(true) { place.list_fresh().await } else { place.list().await }
+}
+
+/// `start`, `stop`, `restart` or `details` on `target`, in the context the list it was clicked in
+/// came with (`Listed.context`; a session that names its own context uses that).
+#[tauri::command]
+async fn containers_do(app: State<'_, App>, id: u32, target: containers::Target, action: String, context: String) -> Res<String> {
+    let place = app.places.lock().unwrap().get(&id).cloned().ok_or("this tab is closed")?;
+    place.act(&target, &action, &context).await
+}
+
+/// Kubernetes: this tab lists in `context` and `namespace` from now on ("" is the context in use, every namespace; none
+/// leaves one as it is). For this tab alone: the saved session isn't changed.
+#[tauri::command]
+fn containers_pick(app: State<App>, id: u32, context: Option<String>, namespace: Option<String>) -> Res<()> {
+    let place = app.places.lock().unwrap().get(&id).cloned().ok_or("this tab is closed")?;
+    place.pick(context.as_deref(), namespace.as_deref())
+}
+
+/// The kubeconfig's contexts and the one in use, for the context picker.
+#[tauri::command]
+async fn containers_choices(app: State<'_, App>, id: u32) -> Res<containers::Choices> {
+    let place = app.places.lock().unwrap().get(&id).cloned().ok_or("this tab is closed")?;
+    place.choices().await
+}
+
+/// The namespaces of `context`, for the namespace picker.
+#[tauri::command]
+async fn containers_namespaces(app: State<'_, App>, id: u32, context: String) -> Res<Vec<String>> {
+    let place = app.places.lock().unwrap().get(&id).cloned().ok_or("this tab is closed")?;
+    place.namespaces(&context).await
+}
+
+/// Whether the pod a row names is still the one it was (its uid, read again), before a shell or logs open on it.
+#[tauri::command]
+async fn containers_check(app: State<'_, App>, id: u32, target: containers::Target, context: String) -> Res<()> {
+    let place = app.places.lock().unwrap().get(&id).cloned().ok_or("this tab is closed")?;
+    place.check(&target, &context).await
+}
+
 /// Saves a terminal's scrollback and screen as text; the path, or None if cancelled.
 #[tauri::command]
 async fn save_output(handle: AppHandle, window: tauri::Window, id: u32) -> Res<Option<String>> {
@@ -2197,6 +2279,10 @@ async fn save_output(handle: AppHandle, window: tauri::Window, id: u32) -> Res<O
 
 #[tauri::command]
 fn close_tab(app: State<App>, handle: AppHandle, id: u32) {
+    // A Containers place (a tab in a window of its own is ended from here).
+    if let Some(p) = app.places.lock().unwrap().remove(&id) {
+        p.close();
+    }
     let (tab, column) = {
         let mut tabs = app.tabs.lock().unwrap();
         let tab = tabs.remove(&id);
@@ -2320,6 +2406,8 @@ fn tab_attach(app: State<App>, window: tauri::Window, id: u32, out: Channel) -> 
         Some(Tab::Vnc(t)) => t.attach(out),
         // Its columns speak through `files` events, which every window hears.
         Some(Tab::Files(_) | Tab::Local(_)) => {}
+        // A Containers place keeps no channel: the window only has to know it is still there.
+        None if app.places.lock().unwrap().contains_key(&id) => {}
         None => return false,
     }
     if wins::has_tabs(window.label())
@@ -2812,6 +2900,7 @@ fn main() {
         next_id: AtomicU32::new(1),
         texts: Mutex::new(HashMap::new()),
         files_how: Mutex::new(HashMap::new()),
+        places: Default::default(),
         broadcast: Mutex::default(),
         open_tabs: Mutex::default(),
         tunnels: Mutex::new(HashMap::new()),
@@ -3065,6 +3154,10 @@ fn main() {
             files_clash,
             files_tab,
             files_tab_close,
+            containers_tab,
+            containers_tab_close,
+            containers_list,
+            containers_do, containers_pick, containers_choices, containers_namespaces, containers_check,
             files_working,
             files_local,
             tunnel_start,
@@ -3236,6 +3329,7 @@ pub(crate) mod tests {
                     next_id: AtomicU32::new(1),
                     texts: Default::default(),
                     files_how: Default::default(),
+                    places: Default::default(),
                     broadcast: Default::default(),
                     open_tabs: Default::default(),
                     tunnels: Default::default(),

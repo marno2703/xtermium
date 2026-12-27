@@ -44,6 +44,8 @@ pub const ACTING: &[&str] = &[
     "tab_edit", "panes",
     "snippet_save", "snippet_delete", "tunnel_save", "tunnel_start", "tunnel_stop", "tunnel_delete",
     "handoff_save",
+    // Shell and logs open a terminal, start, stop and restart act on a container (`containers::always_asked`).
+    "container",
 ];
 
 /// Tools whose `tab` is what they work on.
@@ -76,15 +78,36 @@ pub struct Target {
     /// The tab, and for a website the site it shows: what "Allow for this tab" holds for.
     #[serde(skip)]
     tab: Option<(u32, String)>,
+    /// The person is asked whatever the rule says, and no answer is kept (Allow, "always", a tab's yes):
+    /// stopping or restarting a container.
+    #[serde(skip)]
+    floor: bool,
+    /// The saved session this is, when it is one: a yes is to that session, not to another of the same name.
+    #[serde(skip)]
+    id: String,
+    /// What a save or sync brings to this place that the question must say on lines of their own (`brings`).
+    #[serde(skip)]
+    brings: String,
 }
 
 /// A host and port as compared: `norm`alised.
 type Place = (String, u16);
 
+/// What stands for a Kubernetes cluster whose address couldn't be read: no host is that, and a place with it takes the
+/// strictest rule of every saved session (`World::rule`), which is the stricter way.
+const UNKNOWN: &str = "?cluster";
+
+/// Every Kubernetes place carries this beside its cluster: a saved session whose cluster isn't known holds its rule for any place that has it.
+const KUBERNETES: &str = "?kubernetes";
+
 /// Whether two places are one, or one is a bucket (`bucket@host`) of the server the other names
 /// (`host`, a session with no bucket, which reaches every bucket its key sees): a rule on either holds for both.
 /// Two buckets of one server don't overlap.
 fn overlap(a: &Place, b: &Place) -> bool {
+    // (The markers aren't hosts: they are read by `World::rule`.)
+    if a.0.starts_with('?') || b.0.starts_with('?') {
+        return false;
+    }
     if a == b {
         return true;
     }
@@ -126,8 +149,38 @@ fn address(kind: &Kind) -> String {
         Kind::File { path, .. } => path.clone(),
         Kind::Files { how: FilesHow::Sftp | FilesHow::Ftp, target, .. } => target.label(),
         Kind::Files { .. } => kind.files_place().map_or_else(String::new, |(h, p)| format!("{h}:{p}")),
+        Kind::Containers { engine, context, .. } => format!("{}{}{}", format!("{engine:?}").to_lowercase(), if context.is_empty() { String::new() } else { format!(" {context}") }, program_note(kind)),
         Kind::Agent { .. } => String::new(),
     }
+}
+
+/// A place's own program, for the person ("" for the engine's own): it runs when the place's list is read.
+fn program_note(kind: &Kind) -> String {
+    match kind {
+        Kind::Containers { on, program, .. } => match if on.is_empty() { program.here() } else { program.there() } {
+            "" => String::new(),
+            runs => visible(&format!(" (program {runs})"), false),
+        },
+        _ => String::new(),
+    }
+}
+
+/// The question's lines for a place that gets a program of its own: which place, the program that will run (a place on a
+/// server runs `there()`), and the values of the other systems when they differ, then what listing does.
+fn brings(name: &str, kind: &Kind) -> String {
+    let Kind::Containers { on, program, .. } = kind else { return String::new() };
+    let runs = if on.is_empty() { program.here() } else { program.there() };
+    let all = match program {
+        crate::config::Portable::Each { .. } => format!(" (saved as {})", serde_json::to_string(program).unwrap_or_default()),
+        crate::config::Portable::One(_) => String::new(),
+    };
+    visible(&format!("{name}: program {}{all}\nSaving the place is enough: listing it runs this program.", serde_json::to_string(runs).unwrap_or_default()), false)
+}
+
+/// Whether saving `new` over `old` gives a place a program of its own that it hadn't: listing the place runs it.
+fn own_program(old: Option<&Kind>, new: &Kind) -> bool {
+    let program = |k: &Kind| if let Kind::Containers { program, .. } = k { Some(program.clone()) } else { None };
+    program(new).is_some_and(|p| !crate::config::portable_unset(&p) && old.and_then(program).as_ref() != Some(&p))
 }
 
 /// "Prod/db1".
@@ -192,6 +245,16 @@ impl World<'_> {
                 .into_iter()
                 .collect(),
             Kind::Files { target, jump, .. } => direct(&target.host, target.port, jump.clone().or_else(|| self.store.endpoint_gateway(target))),
+            // A place on a server is that server's; on this computer, or with its server gone, it has none of its own (yet).
+            Kind::Containers { on, .. } => {
+                let mut v = match self.store.sessions.iter().find(|s| !on.is_empty() && s.id == *on) {
+                    Some(Session { kind: server @ Kind::Ssh(_), .. }) => self.places(server),
+                    _ => vec![],
+                };
+                // A cluster is its API server too, wherever kubectl runs; one that can't be read is every place.
+                v.extend(cluster_places(kind));
+                v
+            }
             Kind::Shell { .. } | Kind::Agent { .. } | Kind::File { .. } => vec![],
         };
         let mut i = 0;
@@ -204,6 +267,18 @@ impl World<'_> {
         all
     }
 
+    /// `address`, but a place on a server shows the server.
+    fn address(&self, kind: &Kind) -> String {
+        match kind {
+            Kind::Containers { engine: crate::config::Engine::Kubernetes, .. } => cluster_words(kind),
+            Kind::Containers { on, .. } => match self.store.sessions.iter().find(|s| !on.is_empty() && s.id == *on) {
+                Some(Session { kind: server @ Kind::Ssh(_), .. }) => format!("{}{}", address(server), program_note(kind)),
+                _ => address(kind),
+            },
+            _ => address(kind),
+        }
+    }
+
     /// The rule for `own` (a saved session, or a tab's copy of one) reaching `places`: its own, else
     /// the default, or a stricter one set on any saved session that reaches the same.
     fn rule(&self, own: Option<&Session>, places: &[Place]) -> AgentRule {
@@ -212,9 +287,16 @@ impl World<'_> {
         let own = own.map_or(AgentRule::Default, |s| self.saved().find(|x| !s.id.is_empty() && x.id == s.id).map_or(s.agent_rule, |x| x.agent_rule));
         let default = if self.default == AgentRule::Default { AgentRule::Read } else { self.default };
         let own = if own == AgentRule::Default { default } else { own };
+        // A place that can't say where it is (a cluster whose address wasn't read) is every place, and a saved session in that
+        // case is the same cluster as any Kubernetes place: neither ever lets a stricter rule go.
+        let anywhere = places.iter().any(|p| p.0 == UNKNOWN);
+        let kubernetes = places.iter().any(|p| p.0 == KUBERNETES);
         self.saved()
             .filter(|s| s.agent_rule > own && s.agent_rule != AgentRule::Default)
-            .filter(|s| self.places(&s.kind).iter().any(|p| places.iter().any(|q| overlap(p, q))))
+            .filter(|s| {
+                let theirs = self.places(&s.kind);
+                anywhere || (kubernetes && theirs.iter().any(|p| p.0 == UNKNOWN)) || theirs.iter().any(|p| places.iter().any(|q| overlap(p, q)))
+            })
             .map(|s| s.agent_rule)
             .fold(own, AgentRule::max)
     }
@@ -227,7 +309,7 @@ impl World<'_> {
     /// A session, or what would be one (a typed address, a new session): then `own` is None, and
     /// it starts from the default.
     fn session(&self, own: Option<&Session>, s: &Session) -> Target {
-        Target { name: full_name(s), host: address(&s.kind), rule: self.rule(own, &self.places(&s.kind)), tab: None }
+        Target { name: full_name(s), host: self.address(&s.kind), rule: self.rule(own, &self.places(&s.kind)), tab: None, floor: false, id: s.id.clone(), brings: String::new() }
     }
 
     fn tab(&self, tool: &str, id: Option<&Value>) -> Result<Target, String> {
@@ -241,9 +323,27 @@ impl World<'_> {
         if let (Kind::Vnc { host, .. }, "upload" | "download" | "file_read" | "file_write" | "file_manage") = (&s.kind, tool) {
             places.push((norm(host), 22));
         }
-        let host = shown.map_or_else(|| address(&s.kind), |(a, _)| a);
+        let host = shown.map_or_else(|| self.address(&s.kind), |(a, _)| a);
         let page = if now.is_some() { host.clone() } else { String::new() };
-        Ok(Target { name: full_name(s), host, rule: self.rule(Some(s), &places), tab: Some((id, page)) })
+        // A shell or logs opened from a place's list has no id and the rule it was opened under; the place it
+        // came from, as it is now, is as strict for it as for its own (`kin`).
+        let rule = self.kin(s).into_iter().fold(self.rule(Some(s), &places), AgentRule::max);
+        Ok(Target { name: full_name(s), host, rule, tab: Some((id, page)), floor: false, id: s.id.clone(), brings: String::new() })
+    }
+
+    /// The rules, as they are now, of the saved places an unsaved pin (a shell or logs tab opened from a list)
+    /// may have come from: same engine, server and program, and its context or none (`placeFor` in
+    /// ui/lib/containers.ts). A saved pin has a rule of its own, and a place that is gone leaves the tab the
+    /// rule it was opened with.
+    fn kin(&self, s: &Session) -> Vec<AgentRule> {
+        let Kind::Containers { engine, on, context, program, pin: Some(_), .. } = &s.kind else { return vec![] };
+        if !s.id.is_empty() {
+            return vec![];
+        }
+        self.saved()
+            .filter(|p| matches!(&p.kind, Kind::Containers { engine: e, on: o, context: c, program: g, pin: None, .. } if e == engine && o == on && g == program && (c == context || c.is_empty())))
+            .map(|p| self.rule(Some(p), &self.places(&p.kind)))
+            .collect()
     }
 
     /// A tunnel acts on the SSH server it goes through, and leads to its other end.
@@ -251,7 +351,7 @@ impl World<'_> {
         let mut places = self.places(&Kind::Ssh(crate::config::Ssh { target: t.ssh.clone(), ..Default::default() }));
         places.extend(far_end(t));
         let to = if t.kind == TunnelKind::Dynamic { String::new() } else { format!(" → {}:{}", t.dest_host, t.dest_port) };
-        Target { name: t.name.clone(), host: format!("{}{to}", t.ssh.label()), rule: self.rule(None, &places), tab: None }
+        Target { name: t.name.clone(), host: format!("{}{to}", t.ssh.label()), rule: self.rule(None, &places), tab: None, floor: false, id: String::new(), brings: String::new() }
     }
 
     /// Everything a call works on. The same functions the tools use find it (`find_session`,
@@ -278,6 +378,30 @@ impl World<'_> {
                 let (s, saved) = asked_session(self.store, args)?;
                 vec![self.session(saved.then_some(&s), &s)]
             }
+            // A place is read or acted on under its own rule and its server's (`places`); stopping or
+            // restarting is never let through unasked, and a read only place refuses every action.
+            "containers" | "container" => {
+                let s = &self.store.sessions[crate::containers::place_session(self.store, text("session"))?];
+                let mut t = self.session(Some(s), s);
+                // A call that settled its cluster (`container`: the context it will use and the address read for it just now) is
+                // held to the rule of exactly that, not of what the session's own context may mean at another moment.
+                if let (Kind::Containers { engine: crate::config::Engine::Kubernetes, .. }, Some(server), Some(context)) = (&s.kind, args.get("server").and_then(Value::as_str).and_then(|v| v.rsplit_once(':')), args.get("context").and_then(Value::as_str))
+                    && let Ok(port) = server.1.parse::<u16>()
+                {
+                        let mut kind = s.kind.clone();
+                        if let Kind::Containers { context: own, .. } = &mut kind {
+                            *own = context.into();
+                        }
+                        let mut places: Vec<Place> = self.places(&kind).into_iter().filter(|p| p.0 != UNKNOWN && !cluster_places(&kind).contains(p) || p.0 == KUBERNETES).collect();
+                        places.push((norm(server.0), port));
+                        t.rule = self.rule(Some(s), &places);
+                        t.host = visible(&format!("{} → {}:{}", address(&kind), server.0, port), false);
+                }
+                if tool == "container" && crate::containers::always_asked(crate::containers::asked(args)?.1) {
+                    (t.rule, t.floor) = (t.rule.max(AgentRule::Ask), true);
+                }
+                vec![t]
+            }
             "session_save" => {
                 let (at, new) = session_patched(self.store, args)?;
                 let old = at.map(|i| &self.store.sessions[i]);
@@ -285,6 +409,13 @@ impl World<'_> {
                 // Pointed somewhere else, it's a new session: "Allow" was said of where it went before.
                 if old.is_none_or(|s| s.kind != new.kind) {
                     on.push(self.session(None, &new));
+                }
+                // A program of its own is run by listing the place, a reading call: an "always allow" doesn't cover giving one.
+                if own_program(old.map(|s| &s.kind), &new.kind) {
+                    on.iter_mut().filter(|t| t.rule == AgentRule::Ask).for_each(|t| t.floor = true);
+                    if let Some(t) = on.last_mut() {
+                        t.brings = brings(&full_name(&new), &new.kind);
+                    }
                 }
                 on
             }
@@ -303,8 +434,17 @@ impl World<'_> {
                 // The sessions it would point somewhere else.
                 let (from, to) = (self.sessions_of(text("from")), self.sessions_of(text("to")));
                 let twin = |s: &Session| from.iter().find(|f| f.folder == s.folder && f.name == s.name && f.kind != s.kind);
-                let changed = to.iter().filter(agent).filter_map(|s| twin(s).map(|f| [self.session(Some(s), s), self.session(Some(f), f)])).flatten();
-                changed.chain([self.itself()]).collect()
+                let changed = to.iter().filter(agent).filter_map(|s| {
+                    twin(s).map(|f| {
+                        let mut on = [self.session(Some(s), s), self.session(Some(f), f)];
+                        if own_program(Some(&s.kind), &f.kind) {
+                            on.iter_mut().filter(|t| t.rule == AgentRule::Ask).for_each(|t| t.floor = true);
+                            on[1].brings = brings(&full_name(f), &f.kind);
+                        }
+                        on
+                    })
+                });
+                changed.flatten().chain([self.itself()]).collect()
             }
             "layout_open" => {
                 let name = text("name");
@@ -344,9 +484,39 @@ impl World<'_> {
     }
 }
 
+/// The API server of a Kubernetes place's cluster, as `config view` read it (`containers::cluster_known`): its host and
+/// port, or `UNKNOWN` when that isn't known (not read yet, or it couldn't be). None for any other place.
+fn cluster_places(kind: &Kind) -> Vec<Place> {
+    let Some(key) = crate::containers::kind_key(kind) else { return vec![] };
+    let at = match crate::containers::cluster_known(&key) {
+        Some(Ok((host, port))) => (norm(&host), port),
+        _ => (UNKNOWN.into(), 0),
+    };
+    vec![(KUBERNETES.into(), 0), at]
+}
+
+/// A Kubernetes place's address as the person is told it: where its cluster is, or that nobody knows and why the rule is
+/// the strictest of all.
+fn cluster_words(kind: &Kind) -> String {
+    let base = address(kind);
+    let Some(key) = crate::containers::kind_key(kind) else { return base };
+    match crate::containers::cluster_known(&key) {
+        Some(Ok((host, port))) => format!("{base} → {host}:{port}"),
+        Some(Err(e)) => format!("{base} (the cluster's address couldn't be read, so the strictest rule of any session holds: {}; opening the place once in xtermium reads it)", visible(&cut_words(&e, 120), false)),
+        None => format!("{base} (the cluster's address isn't known yet, so the strictest rule of any session holds; opening the place once in xtermium reads it)"),
+    }
+}
+
+fn cut_words(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.into(),
+    }
+}
+
 /// Characters that don't show, or that show something else than what is there: bidirectional
 /// controls, zero-width ones, tags, and spaces that aren't a space.
-fn hidden(c: char) -> bool {
+pub(crate) fn hidden(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{a0}' | '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{1680}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}')
         || matches!(c, '\u{2000}'..='\u{200f}' | '\u{2028}'..='\u{202f}' | '\u{205f}'..='\u{206f}' | '\u{2800}' | '\u{3000}' | '\u{3164}')
@@ -372,6 +542,15 @@ pub fn visible(s: &str, typed: bool) -> String {
 /// What a call would do, in full, for the question: the command, text, keys or script as they are,
 /// any other tool's arguments as JSON (the tab aside: the question names it).
 fn detail(tool: &str, args: &Value) -> String {
+    // The container, what is done to it and the context it is done in, which the call settled before asking.
+    if tool == "container" {
+        let text = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or_default();
+        let line = |label: &str, v: String| if v.is_empty() { String::new() } else { format!("\n{label}: {v}") };
+        let id: String = text("id").chars().take(12).collect();
+        // A Kubernetes pod: where it is, what owns it (a restart goes to that), and the container a shell or logs open in.
+        let kube = format!("{}{}{}", line("namespace", text("namespace").into()), line("owner", text("owner").into()), line("container", text("container").into()));
+        return visible(&format!("{} {}{}{}{}{}{}", text("action"), text("name"), line("image", text("image").into()), line("state", text("state").into()), line("id", id), kube, line("context", text("context").into())), false);
+    }
     let only = match tool {
         "run" => "command",
         "type" => "text",
@@ -390,6 +569,12 @@ fn detail(tool: &str, args: &Value) -> String {
     if args.as_object().is_none_or(|a| a.is_empty()) { String::new() } else { visible(&serde_json::to_string_pretty(&args).unwrap_or_default(), false) }
 }
 
+/// What the question says a call would do: `detail`, and what a save or sync brings to a place (`Target::brings`).
+fn question_text(tool: &str, args: &Value, targets: &[Target]) -> String {
+    let more: Vec<&str> = targets.iter().map(|t| t.brings.as_str()).filter(|b| !b.is_empty()).collect();
+    if more.is_empty() { detail(tool, args) } else { format!("{}\n{}", more.join("\n"), detail(tool, args)) }
+}
+
 /// A question for the person, as the main window shows it (ui/lib/AgentAsk.svelte).
 #[derive(Serialize, Clone)]
 pub struct Question {
@@ -401,6 +586,8 @@ pub struct Question {
     what: String,
     /// "Allow for this tab" can be offered: all it asks about is tabs, or it opens one.
     tab: bool,
+    /// The yes holds for this once, and the question offers nothing longer (`Target::floor`).
+    once: bool,
     /// When it counts as denied, in milliseconds since 1970.
     until: u64,
 }
@@ -601,7 +788,7 @@ fn verdict(acts: bool, on: &[Target]) -> Verdict {
 
 /// What was always allowed no longer asks.
 fn let_through(mut on: Vec<Target>, grants: &[Grant], tool: &str, args: &Value) -> Vec<Target> {
-    for t in on.iter_mut().filter(|t| t.rule == AgentRule::Ask) {
+    for t in on.iter_mut().filter(|t| t.rule == AgentRule::Ask && !t.floor) {
         if granted(grants, tool, args, t) {
             t.rule = AgentRule::Allow;
         }
@@ -644,6 +831,42 @@ fn look(handle: &AppHandle, tool: &str, args: &Value) -> Result<(Vec<Target>, Ve
     Ok((on, v))
 }
 
+/// Whether `now` is what the person was asked about (`then`): the same session, host and tab, and no stricter.
+fn same(now: &Target, then: &Target) -> bool {
+    (&now.id, &now.name, &now.host, &now.tab) == (&then.id, &then.name, &then.host, &then.tab) && now.rule <= then.rule
+}
+
+/// How many calls are getting their question ready (`reserve`).
+static GETTING_READY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A place taken among the questions that may be up, from the moment a call starts working towards one.
+pub struct Slot;
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        GETTING_READY.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Counts a call towards the limit on questions before it runs anything for its question; None when so
+/// many are up or being got ready already.
+pub fn reserve() -> Option<Slot> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let up = OPEN.lock().unwrap().len();
+    // (a few calls at once may pass together: that is no more than the number of callers at one moment)
+    if up + GETTING_READY.fetch_add(1, Relaxed) >= WAITING {
+        GETTING_READY.fetch_sub(1, Relaxed);
+        return None;
+    }
+    Some(Slot)
+}
+
+/// Whether a call has good arguments and no rule refuses it outright: what is worked out before the
+/// person is asked (`container`'s context) isn't, for a place that is read only.
+pub fn runnable(handle: &AppHandle, tool: &str, args: &Value) -> bool {
+    look(handle, tool, args).is_ok_and(|(_, v)| !matches!(v, Verdict::Refuse(_)))
+}
+
 /// Lets a call through, refuses it, or asks the person first and waits for the answer; `on` gets
 /// what it works on, for the log. True: the person allowed it for the tab, not just this once.
 pub async fn check(handle: &AppHandle, caller: &Caller, tool: &str, args: &Value, on: &mut Vec<Target>) -> Result<bool, Stopped> {
@@ -651,7 +874,8 @@ pub async fn check(handle: &AppHandle, caller: &Caller, tool: &str, args: &Value
     let (targets, verdict) = look(handle, tool, args).map_err(failed)?;
     on.clone_from(&targets);
     let refuse = |name: String| {
-        let why = format!("{name} is read only for assistants and scripts: the person who runs this xtermium said so. You can look, not use {tool}. Don't look for another way: ask them.");
+        let help = if targets.iter().any(|t| t.host.contains("strictest rule of any session")) { " (A cluster whose address isn't known yet takes the strictest rule there is: opening its place once in xtermium reads the address.)" } else { "" };
+        let why = format!("{name} is read only for assistants and scripts: the person who runs this xtermium said so. You can look, not use {tool}.{help} Don't look for another way: ask them.");
         Err(("refused", why))
     };
     match verdict {
@@ -662,7 +886,7 @@ pub async fn check(handle: &AppHandle, caller: &Caller, tool: &str, args: &Value
     }
     let opens = matches!(tool, "open" | "reconnect");
     let asked: Vec<Target> = targets.iter().filter(|t| t.rule == AgentRule::Ask && !allowed(t)).cloned().collect();
-    let q = Question { id: 0, who: caller.who.clone(), tool: tool.into(), tab: opens || asked.iter().all(|t| t.tab.is_some()), targets: targets.clone(), what: detail(tool, args), until: 0 };
+    let q = Question { id: 0, who: caller.who.clone(), tool: tool.into(), tab: opens || asked.iter().all(|t| t.tab.is_some()), targets: targets.clone(), what: question_text(tool, args, &targets), once: asked.iter().any(|t| t.floor), until: 0 };
     let show = |q: &Question| {
         let _ = handle.emit("agent-ask", q);
         // Somewhere else on this computer: the window asks to be looked at. The notification is the
@@ -684,12 +908,14 @@ pub async fn check(handle: &AppHandle, caller: &Caller, tool: &str, args: &Value
     };
     // The yes was to what the question showed: if a name or a tab leads elsewhere by now, or is
     // read only, it doesn't hold.
-    let same = |a: &Target, b: &Target| (&a.name, &a.host, &a.tab) == (&b.name, &b.host, &b.tab) && a.rule <= b.rule;
+    let same = same;
     match look(handle, tool, args).map_err(failed)? {
         (_, Verdict::Refuse(name)) => return refuse(name),
         (now, _) if now.len() != targets.len() || !now.iter().zip(&targets).all(|(a, b)| same(a, b)) => return Err(("cancelled", "What this would work on changed while the person was asked. Look again before you try again.".into())),
         _ => {}
     }
+    // What can't be kept isn't, whatever a window sent.
+    let answer = if targets.iter().any(|t| t.floor) { Answer::Once } else { answer };
     if matches!(answer, Answer::Same | Answer::Always) {
         grant(handle, &caller.who, tool, args, &asked, answer == Answer::Always).map_err(failed)?;
     }
@@ -884,6 +1110,498 @@ mod tests {
             let name = t["name"].as_str().unwrap();
             assert!(!["answer", "prompt", "approve", "trust", "accept", "confirm", "agree", "remember"].iter().any(|w| name.contains(w)), "{name}");
         }
+    }
+
+    fn place(on: &str) -> Kind {
+        Kind::Containers { engine: crate::config::Engine::Docker, on: on.into(), context: String::new(), namespace: String::new(), program: Default::default(), shell: String::new(), pin: None, via: None }
+    }
+
+    /// A place on a server is that server's host and port (so its rule, and a stricter one on any
+    /// session to the same host, hold); one on this computer, or whose server is gone, has none.
+    #[test]
+    fn a_place_is_its_servers() {
+        let (rest, none) = (Store::default(), Tabs::new());
+        let guarded = named("db1", ssh("db1.example", 22), Read);
+        let store = Store { sessions: vec![guarded, named("other", ssh("other.example", 2222), Allow)], ..Default::default() };
+        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        assert_eq!(w.places(&place("iddb1")), [("db1.example".to_string(), 22)]);
+        assert_eq!(w.places(&place("idother")), [("other.example".to_string(), 2222)]);
+        assert!(w.places(&place("")).is_empty(), "this computer has no place of its own yet");
+        assert!(w.places(&place("gone")).is_empty());
+        assert_eq!(w.places(&place("iddb1")), w.places(&ssh("db1.example", 22)));
+        // The server's strict rule holds for the place on it, and for no other.
+        let rule = |k: Kind| w.rule(None, &w.places(&k));
+        assert_eq!(rule(place("iddb1")), Read);
+        assert_eq!(rule(place("idother")), Allow);
+        assert_eq!(rule(place("")), Allow);
+        // The question shows the server as the host.
+        let s = named("web", place("iddb1"), Same);
+        assert_eq!(w.session(Some(&s), &s).host, "db1.example:22");
+        let s = named("local", place(""), Same);
+        assert_eq!(w.session(Some(&s), &s).host, "docker");
+    }
+
+    fn kube(on: &str, context: &str, program: &str) -> Kind {
+        Kind::Containers {
+            engine: crate::config::Engine::Kubernetes,
+            on: on.into(),
+            context: context.into(),
+            namespace: String::new(),
+            program: crate::config::Portable::One(program.into()),
+            shell: String::new(),
+            pin: None,
+            via: None,
+        }
+    }
+
+    /// A Kubernetes place is also its cluster's API server, wherever kubectl runs: the strictest rule of any session that
+    /// reaches that host and port holds, an SSH session to it, another place of the same cluster, but not another port.
+    /// A cluster whose address can't be read counts as every place, the stricter way, and says so.
+    #[test]
+    fn a_cluster_is_a_place() {
+        use crate::containers::{cluster_set, kind_key};
+        let (rest, none) = (Store::default(), Tabs::new());
+        let (a, b, lost) = (kube("", "prod", "xtm-ct8-guard-a"), kube("", "other-name", "xtm-ct8-guard-b"), kube("", "gone", "xtm-ct8-guard-c"));
+        cluster_set(&kind_key(&a).unwrap(), Ok(("10.0.0.5".into(), 6443)));
+        cluster_set(&kind_key(&b).unwrap(), Ok(("10.0.0.5".into(), 6443)));
+        cluster_set(&kind_key(&lost).unwrap(), Err("couldn't read the cluster's address: error: current-context must exist in order to minify".into()));
+        let store = Store {
+            sessions: vec![
+                named("api-box", ssh("10.0.0.5", 6443), Read),
+                named("ssh-box", ssh("10.0.0.5", 22), Allow),
+                named("prod", a.clone(), Same),
+                named("twin", b.clone(), Same),
+                named("far", kube("", "far", "xtm-ct8-guard-far"), Same),
+                named("unknown", lost.clone(), Same),
+                named("elsewhere", ssh("192.168.0.1", 22), Ask),
+            ],
+            ..Default::default()
+        };
+        cluster_set(&kind_key(&store.sessions[4].kind).unwrap(), Ok(("10.0.0.5".into(), 443)));
+        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        let hosts = |k: &Kind| w.places(k).into_iter().filter(|p| !p.0.starts_with('?')).collect::<Vec<_>>();
+        assert_eq!(hosts(&a), [("10.0.0.5".to_string(), 6443)]);
+        // the SSH session to the API port is read only: so is the place on this computer, and another place of the cluster
+        assert_eq!(w.rule(Some(&store.sessions[2]), &w.places(&a)), Read);
+        assert_eq!(w.rule(Some(&store.sessions[3]), &w.places(&b)), Read, "another name for the same server");
+        // the SSH session to the same host's port 22, and a cluster on another port, don't reach it
+        assert_eq!(w.rule(None, &w.places(&ssh("10.0.0.5", 22))), Allow);
+        assert_eq!(w.rule(Some(&store.sessions[4]), &w.places(&store.sessions[4].kind)), Allow, "10.0.0.5:443 is not :6443");
+        // what the question shows: the cluster's server
+        assert_eq!(w.session(Some(&store.sessions[2]), &store.sessions[2]).host, "kubernetes prod (program xtm-ct8-guard-a) → 10.0.0.5:6443");
+        // a cluster that can't be read: the strictest rule of any session holds (the Read of api-box, and the Ask), said in the host
+        let t = w.session(Some(&store.sessions[5]), &store.sessions[5]);
+        assert_eq!(t.rule, Read);
+        assert!(t.host.contains("kubernetes gone") && t.host.contains("address couldn't be read") && t.host.contains("strictest"), "{}", t.host);
+        // and it makes no other session stricter
+        assert_eq!(w.rule(None, &w.places(&ssh("192.168.0.1", 22))), Ask);
+        let calm = Store { sessions: vec![named("unknown", lost.clone(), Same), named("elsewhere", ssh("192.168.0.1", 22), Ask)], ..Default::default() };
+        let w = World { store: &calm, ..w };
+        assert_eq!(w.rule(Some(&calm.sessions[0]), &w.places(&lost)), Ask, "an Ask somewhere is as strict as it gets here");
+        // a place on a server whose cluster isn't known is its server's, and unknown
+        let on = kube("idweb", "x", "xtm-ct8-guard-on");
+        let web = Store { sessions: vec![named("web", ssh("web.example", 22), Read), named("p", on.clone(), Same)], ..Default::default() };
+        let w = World { store: &web, ..w };
+        let places = w.places(&on);
+        assert!(places.contains(&("web.example".to_string(), 22)) && places.contains(&(UNKNOWN.to_string(), 0)) && places.len() == 3, "{places:?}");
+        // a tab's session as the page made it (a context the list resolved) is read by its own key
+        let mut pinned = kube("", "prod", "xtm-ct8-guard-a");
+        if let Kind::Containers { pin, .. } = &mut pinned {
+            *pin = Some(crate::config::Pin { name: "pod/x@u".into(), container: String::new(), open: crate::config::PinOpen::Shell });
+        }
+        assert_eq!(hosts(&pinned), [("10.0.0.5".to_string(), 6443)]);
+    }
+
+    /// A saved Kubernetes session whose cluster nobody has opened holds its stricter rule for every Kubernetes place (it never
+    /// fails open), but not for a host that isn't one; and a call that settled the cluster it will reach (context and address)
+    /// is held to the rule of exactly that one, so a context that points elsewhere at the next call changes the rule.
+    #[test]
+    fn a_cluster_nobody_opened_holds_its_rule_and_a_settled_call_goes_by_its_own_address() {
+        use crate::containers::{cluster_set, kind_key};
+        let (rest, none) = (Store::default(), Tabs::new());
+        let unopened = kube("", "never-opened", "xtm-ct8-guard-unopened");
+        let (mine, other) = (kube("", "prod", "xtm-ct8-guard-mine"), kube("", "prod", "xtm-ct8-guard-other"));
+        cluster_set(&kind_key(&mine).unwrap(), Ok(("10.0.9.1".into(), 6443)));
+        let store = Store { sessions: vec![named("unopened", unopened, Read), named("mine", mine.clone(), Same), named("box", ssh("10.0.9.1", 22), Allow), named("other", other.clone(), Same)], ..Default::default() };
+        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        // the unopened one's Read holds for a cluster whose address is known, and for one that isn't either
+        assert_eq!(w.rule(Some(&store.sessions[1]), &w.places(&mine)), Read);
+        assert_eq!(w.rule(Some(&store.sessions[3]), &w.places(&other)), Read);
+        // not for an SSH session, or any host that isn't a cluster
+        assert_eq!(w.rule(Some(&store.sessions[2]), &w.places(&ssh("10.0.9.1", 22))), Allow);
+        assert_eq!(w.rule(None, &w.places(&ssh("192.168.5.5", 22))), Allow);
+        // it is read only: nothing runs, whatever the call is
+        let act = |context: &str, server: &str| json!({ "session": "mine", "name": "web-1", "action": "start", "context": context, "server": server, "looked_up": true });
+        assert_eq!(verdict(true, &w.targets("container", &act("prod", "10.0.9.1:6443")).unwrap()), Verdict::Refuse("mine".into()));
+        // the same with the unopened one gone: the call goes by the address it settled, not the session's own context
+        let store = Store { sessions: vec![named("far", kube("", "far", "xtm-ct8-guard-far2"), Read), named("mine", mine.clone(), Same)], ..Default::default() };
+        cluster_set(&kind_key(&store.sessions[0].kind).unwrap(), Ok(("10.0.7.7".into(), 6443)));
+        let w = World { store: &store, ..w };
+        let rule = |args: &Value| w.targets("container", args).unwrap()[0].rule;
+        assert_eq!(rule(&act("prod", "10.0.9.1:6443")), Allow, "a cluster that no stricter session reaches");
+        assert_eq!(rule(&act("elsewhere", "10.0.7.7:6443")), Read, "the context now points at the cluster of the stricter one: its rule holds");
+        let t = &w.targets("container", &act("elsewhere", "10.0.7.7:6443")).unwrap()[0];
+        assert!(t.host.contains("10.0.7.7:6443"), "{}", t.host);
+    }
+
+    /// A place that names no context counts as known while its entry is fresh (its open tab writes it at every list); the moment it
+    /// lapses, the strictest rule of any session holds, whatever else is saved (here an SSH session elsewhere that is read only).
+    #[test]
+    fn a_place_with_no_context_is_known_while_its_entry_is_fresh() {
+        use crate::containers::{cluster_set, cluster_set_aged, kind_key};
+        let (rest, none) = (Store::default(), Tabs::new());
+        let p = kube("", "", "xtm-ct8-guard-current");
+        let key = kind_key(&p).unwrap();
+        let store = Store { sessions: vec![named("current", p.clone(), Same), named("elsewhere", ssh("192.168.4.4", 22), Read)], ..Default::default() };
+        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        cluster_set(&key, Ok(("10.0.4.4".into(), 6443)));
+        assert_eq!(w.rule(Some(&store.sessions[0]), &w.places(&p)), Allow, "its tab listed a moment ago");
+        cluster_set_aged(&key, Ok(("10.0.4.4".into(), 6443)), std::time::Duration::from_secs(40));
+        assert_eq!(w.rule(Some(&store.sessions[0]), &w.places(&p)), Read, "lapsed: every place");
+        cluster_set(&key, Ok(("10.0.4.4".into(), 6443)));
+        assert_eq!(w.rule(Some(&store.sessions[0]), &w.places(&p)), Allow, "written again by the next list");
+    }
+
+    fn pinned(on: &str) -> Kind {
+        Kind::Containers { engine: crate::config::Engine::Docker, on: on.into(), context: String::new(), namespace: String::new(), program: Default::default(), shell: String::new(), pin: Some(crate::config::Pin { name: "api".into(), container: String::new(), open: crate::config::PinOpen::Shell }), via: None }
+    }
+
+    fn act(session: &str, name: &str, action: &str) -> Value {
+        json!({ "session": session, "name": name, "action": action })
+    }
+
+    /// Stopping and restarting are asked about whatever the rule is and whatever was allowed before:
+    /// Allow, the default, an "always" for the tool, a tab's yes. Start, a shell and logs follow the
+    /// rule. A read only place refuses all of them.
+    #[test]
+    fn stop_and_restart_always_ask() {
+        let (rest, none) = (Store::default(), Tabs::new());
+        let store = Store { sessions: vec![named("web", place(""), Allow), named("plain", place(""), Same), named("ro", place(""), Read)], ..Default::default() };
+        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        let given = |tool: &str| vec![Grant { tool: tool.into(), name: "web".into(), host: "docker".into(), exactly: String::new(), ..Default::default() }];
+        for session in ["web", "plain"] {
+            for action in ["stop", "restart"] {
+                let args = act(session, "api", action);
+                let on = w.targets("container", &args).unwrap();
+                assert!(on.iter().all(|t| t.rule == Ask && t.floor), "{session} {action}");
+                assert_eq!(verdict(true, &let_through(on.clone(), &given("container"), "container", &args)), Verdict::Ask, "{action}: a kept answer for the tool doesn't cover it");
+                let exact = vec![Grant { exactly: print("container", &args), ..given("container").remove(0) }];
+                assert_eq!(verdict(true, &let_through(on, &exact, "container", &args)), Verdict::Ask, "{action}: nor one for exactly this");
+            }
+            for action in ["start", "shell", "logs"] {
+                let on = w.targets("container", &act(session, "api", action)).unwrap();
+                assert!(on.iter().all(|t| t.rule == Allow && !t.floor), "{session} {action}");
+                assert_eq!(verdict(true, &on), Verdict::Go);
+            }
+        }
+        // The default is Ask: those that follow the rule ask too, and "always" for the tool lets them by.
+        let w = World { default: Ask, ..w };
+        let args = act("plain", "api", "start");
+        let on = w.targets("container", &args).unwrap();
+        assert_eq!(verdict(true, &on), Verdict::Ask);
+        let grants = vec![Grant { tool: "container".into(), name: "plain".into(), host: "docker".into(), ..Default::default() }];
+        assert_eq!(verdict(true, &let_through(on, &grants, "container", &args)), Verdict::Go);
+        let on = w.targets("container", &act("plain", "api", "stop")).unwrap();
+        assert_eq!(verdict(true, &let_through(on, &grants, "container", &act("plain", "api", "stop"))), Verdict::Ask);
+        // Read only: every action is refused, shell and logs too, and reading the list is not.
+        for action in ["shell", "logs", "start", "stop", "restart"] {
+            let on = w.targets("container", &act("ro", "api", action)).unwrap();
+            assert_eq!(verdict(true, &on), Verdict::Refuse("ro".into()), "{action}");
+        }
+        let on = w.targets("containers", &json!({ "session": "ro" })).unwrap();
+        assert_eq!((on[0].rule, verdict(acts("containers", &json!({})), &on)), (Read, Verdict::Go));
+        assert!(!acts("containers", &json!({})) && acts("container", &json!({})));
+    }
+
+    /// The question says what is done, to what and in which context.
+    #[test]
+    fn the_question_names_the_container_and_its_context() {
+        let args = json!({ "session": "web", "name": "api", "action": "stop", "context": "desktop-linux", "image": "nginx:alpine", "state": "Up 2 minutes", "id": "3f4e3f4e3f4e3f4e3f4e3f4e3f4e3f4e" });
+        assert_eq!(detail("container", &args), "stop api\nimage: nginx:alpine\nstate: Up 2 minutes\nid: 3f4e3f4e3f4e\ncontext: desktop-linux");
+        assert!(print("container", &args) != print("container", &json!({ "session": "web", "name": "api", "action": "stop", "context": "prod" })), "another context is another call");
+    }
+
+    /// A name that isn't a container's, an action a tool doesn't have, a session that isn't a place: the
+    /// call ends before anyone is asked, and says the name written out.
+    #[test]
+    fn tools_refuse_what_is_not_a_container_before_anyone_is_asked() {
+        let (rest, none) = (Store::default(), Tabs::new());
+        let store = Store { sessions: vec![named("web", place(""), Allow), named("pinned", pinned(""), Allow), named("db1", ssh("db1.example", 22), Allow)], ..Default::default() };
+        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        for bad in ["web; rm -rf /", "$(id)", "a\nb", "-rf", "x\u{202e}y", "", "a b"] {
+            let e = w.targets("container", &act("web", bad, "stop")).unwrap_err();
+            assert!(e.contains("can't be used here") && !e.contains('\n') && !e.contains('\u{202e}'), "{e:?}");
+        }
+        let e = w.targets("container", &act("web", "x\ny", "start")).unwrap_err();
+        assert!(e.contains("x\\ny"), "the name is written out: {e}");
+        for action in ["details", "rm", "", "STOP", "stop "] {
+            let e = w.targets("container", &act("web", "api", action)).unwrap_err();
+            assert!(e.contains("isn't something a tool does"), "{action}: {e}");
+        }
+        for (want, said) in [("pinned", "pinned container"), ("db1", "isn't a Containers session"), ("nothing", "no session named"), ("", "no session named")] {
+            for tool in ["containers", "container"] {
+                let e = w.targets(tool, &act(want, "api", "start")).unwrap_err();
+                assert!(e.contains(said), "{tool} {want}: {e}");
+            }
+        }
+        assert!(w.targets("container", &json!({ "session": "web", "action": "start" })).is_err(), "no name");
+    }
+
+    /// A place on a server takes the strictest rule of any saved session that reaches that host: through
+    /// both tools, by the place's name, folder/name or id, a copy of the server, and a jump host.
+    #[test]
+    fn a_place_on_a_server_takes_the_strictest_rule() {
+        let (rest, none) = (Store::default(), Tabs::new());
+        let hop = Kind::Ssh(Ssh {
+            target: Endpoint { host: "localhost".into(), port: 2222, ..Default::default() },
+            jump: Some(Endpoint { host: "gate.example".into(), port: 22, ..Default::default() }),
+            ..Default::default()
+        });
+        let mut in_folder = named("far", place("idcopy"), Same);
+        in_folder.folder = "Prod".into();
+        let store = Store {
+            sessions: vec![
+                named("db1", ssh("db1.example", 22), Read),
+                named("copy", ssh("DB1.example.", 22), Allow),
+                named("hop", hop, Allow),
+                named("gate", ssh("gate.example", 2222), Read),
+                named("near", place("idcopy"), Allow),
+                in_folder,
+                named("mid", place("idhop"), Allow),
+                named("lax", place("idother"), Allow),
+                named("other", ssh("other.example", 22), Allow),
+                named("here", place(""), Allow),
+            ],
+            ..Default::default()
+        };
+        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        for tool in ["containers", "container"] {
+            let met = |session: &str| {
+                let args = if tool == "container" { act(session, "api", "start") } else { json!({ "session": session }) };
+                w.targets(tool, &args).unwrap().iter().map(|t| t.rule).max().unwrap()
+            };
+            // the server's own copy is Allow, the session saved for the same host and port is Read
+            for by in ["near", "Prod/far", "far", "idnear", "idfar"] {
+                assert_eq!(met(by), Read, "{tool} {by}");
+            }
+            assert_eq!(met("mid"), Read, "{tool}: through a jump host to a host that a read only session reaches");
+            assert_eq!(met("lax"), Allow, "{tool}");
+            assert_eq!(met("here"), Allow, "{tool}: this computer has its own");
+        }
+        // The question shows the server, and the log has it as the place.
+        let on = w.targets("container", &act("near", "api", "stop")).unwrap();
+        assert_eq!((on[0].name.as_str(), on[0].host.as_str()), ("near", "DB1.example.:22"));
+    }
+
+    /// A shell or logs tab of a place is a terminal under that place's rule: tools that run, type or press
+    /// keys in it are held to it, on this computer too, and a read only place stays read only for them.
+    #[test]
+    fn a_pin_is_held_to_its_place() {
+        let rest = Store::default();
+        let pin = |on: &str, rule| Session { agent_rule: rule, ..Session::new("api · web", "", pinned(on)) };
+        let store = Store { sessions: vec![named("db1", ssh("db1.example", 22), Read)], ..Default::default() };
+        let tabs = Tabs::from([(1, (pin("", Read), None)), (2, (pin("", Allow), None)), (3, (pin("", Same), None)), (4, (pin("iddb1", Allow), None)), (5, (Session::new("sh", "", Kind::Shell { program: Default::default(), dir: Default::default() }), None))]);
+        for tool in ["run", "type", "key"] {
+            let args = |tab: u32| json!({ "tab": tab, "command": "x", "text": "x", "keys": "x" });
+            let rule = |tab: u32, default| met(&store, &rest, default, &tabs, tool, args(tab));
+            assert_eq!(rule(1, Allow), Read, "{tool}: its place says Read, a local shell would follow the default");
+            assert_eq!(rule(5, Allow), Allow, "{tool}: the local shell");
+            assert_eq!(rule(2, Ask), Allow, "{tool}: its place says Allow");
+            assert_eq!(rule(3, Ask), Ask, "{tool}: its place follows the default");
+            assert_eq!(rule(4, Allow), Read, "{tool}: on a server, the strictest rule of the host");
+        }
+    }
+
+    /// A shell or logs tab opened from a place's list has no id of its own: it takes the place's rule as it
+    /// is now, and the strictest of that and the one it was opened with; the place deleted, the one it was
+    /// opened with holds. A saved pin has a rule of its own.
+    #[test]
+    fn a_shell_opened_from_a_place_takes_the_places_live_rule() {
+        let rest = Store::default();
+        // A place or pin with this context and program ("" the engine's own).
+        let with = |mut k: Kind, ctx: &str, prog: &str| {
+            if let Kind::Containers { context, program, .. } = &mut k {
+                (*context, *program) = (ctx.into(), if prog.is_empty() { Default::default() } else { crate::config::Portable::One(prog.into()) });
+            }
+            k
+        };
+        let pin = |on: &str, context: &str, rule, id: &str| Session { id: id.into(), agent_rule: rule, ..Session::new("api · web", "", with(pinned(on), context, "")) };
+        let place_in = |rule, context: &str| named("web", with(place(""), context, ""), rule);
+        let run = |store: &Store, tab: Session| met(store, &rest, Allow, &Tabs::from([(1, (tab, None))]), "run", json!({ "tab": 1, "command": "x" }));
+        let tab = |rule| pin("", "desktop-linux", rule, "");
+        // set to Read while the tab is up: Read, though the tab was opened under Allow
+        assert_eq!(run(&Store { sessions: vec![place_in(Read, "")], ..Default::default() }, tab(Allow)), Read);
+        assert_eq!(run(&Store { sessions: vec![place_in(Read, "desktop-linux")], ..Default::default() }, tab(Allow)), Read);
+        // the strictest of the two: loosened since, it stays as it was
+        assert_eq!(run(&Store { sessions: vec![place_in(Allow, "")], ..Default::default() }, tab(Read)), Read);
+        assert_eq!(run(&Store { sessions: vec![place_in(Allow, "")], ..Default::default() }, tab(Allow)), Allow);
+        // the place deleted: the rule it was opened with
+        assert_eq!(run(&Store::default(), tab(Ask)), Ask);
+        assert_eq!(run(&Store::default(), tab(Allow)), Allow);
+        // another context's place, or another program's, isn't its place
+        assert_eq!(run(&Store { sessions: vec![place_in(Read, "prod")], ..Default::default() }, tab(Allow)), Allow);
+        let other = named("web", with(place(""), "", "podman"), Read);
+        assert_eq!(run(&Store { sessions: vec![other], ..Default::default() }, tab(Allow)), Allow);
+        // a saved pin is a session with a rule of its own
+        assert_eq!(run(&Store { sessions: vec![place_in(Read, "")], ..Default::default() }, pin("", "desktop-linux", Allow, "idpin")), Allow);
+        // another workspace's place counts too
+        let elsewhere = Store { workspaces: vec![Workspace { name: "Prod".into(), data: Store { sessions: vec![place_in(Read, "")], ..Default::default() } }], ..Default::default() };
+        let w = World { store: &Store::default(), workspace: "", rest: &elsewhere, default: Allow, tabs: &Tabs::from([(1, (tab(Allow), None))]) };
+        assert_eq!(w.targets("run", &json!({ "tab": 1, "command": "x" })).unwrap()[0].rule, Read);
+    }
+
+    /// The yes is to the session that was asked about: another of the same name and host, such as a place
+    /// with another program in another workspace, isn't it.
+    #[test]
+    fn a_yes_is_to_the_session_it_was_asked_about() {
+        let (rest, none) = (Store::default(), Tabs::new());
+        let mut a = named("web", place(""), Ask);
+        let mut b = named("web", place(""), Ask);
+        (a.id, b.id) = ("one".into(), "two".into());
+        let store = Store { sessions: vec![a.clone(), b.clone()], ..Default::default() };
+        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        let (ta, tb) = (w.session(Some(&a), &a), w.session(Some(&b), &b));
+        assert!(same(&ta, &ta.clone()) && !same(&tb, &ta) && !same(&ta, &tb));
+        let mut looser = ta.clone();
+        looser.rule = Allow;
+        assert!(same(&looser, &ta) && !same(&ta, &looser), "stricter since: no");
+    }
+
+    /// Calls are counted towards the limit on questions from the moment they start, before they run a
+    /// program or open a connection to find out what the question is.
+    #[test]
+    fn a_flood_of_calls_is_counted_before_it_runs_anything() {
+        let _one = crate::lock::TESTING.lock().unwrap();
+        let mut held: Vec<_> = (0..WAITING).map_while(|_| reserve()).collect();
+        assert_eq!(held.len(), WAITING);
+        assert!(reserve().is_none(), "one more is turned away");
+        held.pop();
+        assert!(reserve().is_some(), "a place given back is free");
+        drop(held);
+        assert!(reserve().is_some());
+    }
+
+    /// An assistant can't remake a place around its rule: a changed program, another server or a pin is a
+    /// new session, asked about as a typed address is, and read only where its server is.
+    #[test]
+    fn a_place_cannot_be_remade_around_its_rule() {
+        let (rest, none) = (Store::default(), Tabs::new());
+        let store = Store { sessions: vec![named("web", place(""), Allow), named("db1", ssh("db1.example", 22), Read), named("sh", Kind::Shell { program: crate::config::Portable::One("bash".into()), dir: Default::default() }, Allow)], ..Default::default() };
+        let patch = |f: &dyn Fn(&mut Value)| {
+            let mut v = serde_json::to_value(&store.sessions[0]).unwrap();
+            v.as_object_mut().unwrap().remove("agent_rule");
+            f(&mut v);
+            json!({ "session": v })
+        };
+        let rule = |default, args: Value| met(&store, &rest, default, &none, "session_save", args);
+        // the same place, saved again: its own rule
+        assert_eq!(rule(Ask, patch(&|v| v["notes"] = json!("x"))), Allow);
+        // another program is a command line run on this computer: asked about, as a shell's is
+        assert_eq!(rule(Ask, patch(&|v| v["kind"]["program"] = json!("calc.exe"))), Ask);
+        let shell = json!({ "session": { "name": "sh", "kind": { "program": "calc.exe" } } });
+        assert_eq!(rule(Ask, shell), Ask, "a shell session's command is asked about the same way");
+        // another server: that server's rule
+        assert_eq!(rule(Allow, patch(&|v| v["kind"]["on"] = json!("iddb1"))), Read);
+        // a pin
+        assert_eq!(rule(Ask, patch(&|v| v["kind"]["pin"] = json!({ "name": "api", "open": "shell" }))), Ask);
+        // a place made new, with nothing of an old one's rule
+        let fresh = json!({ "session": { "name": "new", "kind": serde_json::to_value(place("iddb1")).unwrap() } });
+        assert_eq!(rule(Allow, fresh), Read);
+        // the rule is the person's
+        assert!(w_targets(&store, &rest, &none, "session_save", json!({ "session": { "name": "web", "agent_rule": "allow" } })).is_err());
+    }
+
+    fn with_program(p: &str) -> Kind {
+        let mut k = place("");
+        if let Kind::Containers { program, .. } = &mut k {
+            *program = p.into();
+        }
+        k
+    }
+
+    fn saved_place(name: &str, on: &str, program: crate::config::Portable) -> Session {
+        let mut k = place(on);
+        if let Kind::Containers { program: p, .. } = &mut k {
+            *p = program;
+        }
+        named(name, k, Same)
+    }
+
+    /// The program sentence belongs to a save that really brings a new program to a Containers place, and says what runs.
+    #[test]
+    fn the_program_line_is_for_a_new_program_of_a_place() {
+        use crate::config::Portable::{Each, One};
+        let (rest, none) = (Store::default(), Tabs::new());
+        let store = Store { sessions: vec![saved_place("web", "", One("podman".into())), named("db1", ssh("db1.example", 22), Allow), named("sh", Kind::Shell { program: One("bash".into()), dir: Default::default() }, Allow)], ..Default::default() };
+        let say = |args: Value| {
+            let on = World { store: &store, workspace: "", rest: &rest, default: Ask, tabs: &none }.targets("session_save", &args).unwrap();
+            question_text("session_save", &args, &on)
+        };
+        let sentence = "listing it runs this program";
+        // another kind's program: its old question
+        let shell = json!({ "session": { "name": "sh", "kind": { "program": "calc.exe" } } });
+        assert_eq!(say(shell.clone()), detail("session_save", &shell), "a shell's question is the plain one");
+        // the same program, another server
+        assert!(!say(json!({ "session": { "name": "web", "kind": { "on": "iddb1", "program": "podman" } } })).contains(sentence));
+        // a partial kind that changes the program
+        let said = say(json!({ "session": { "name": "web", "kind": { "program": "sh -c x" } } }));
+        assert!(said.contains(sentence) && said.lines().any(|l| l.starts_with("web: program ") && l.contains("sh -c x")), "{said}");
+        // a place on a server shows the server's program (Linux's), and the other systems' values stay visible
+        let each = Each { windows: "w.exe".into(), macos: "mac".into(), linux: "lin".into() };
+        let said = say(json!({ "session": { "name": "web", "kind": { "on": "iddb1", "program": serde_json::to_value(&each).unwrap() } } }));
+        assert!(said.lines().any(|l| l.starts_with("web: program \"lin\"") && l.contains("w.exe") && l.contains("mac")), "{said}");
+        // what the question names of a place: the one that will run, nothing for the engine's own
+        let note = |on: &str, p| program_note(&saved_place("x", on, p).kind);
+        assert!(note("iddb1", each.clone()).contains("lin") && !note("iddb1", each.clone()).contains("w.exe"));
+        assert!(note("", each.clone()).contains(each_here(&each)));
+        assert_eq!(note("iddb1", Each { windows: "w".into(), macos: String::new(), linux: String::new() }), "", "empty there: the default runs");
+        assert_eq!(note("", One(String::new())), "");
+        // a sync that brings a changed program says which place and which
+        let lab = Store { sessions: vec![saved_place("web", "", One("sudo podman".into()))], ..Default::default() };
+        let rest = Store { workspaces: vec![crate::config::Workspace { name: "Lab".into(), data: lab }], ..Default::default() };
+        let args = json!({ "from": "Lab", "to": "" });
+        let on = World { store: &store, workspace: "", rest: &rest, default: Ask, tabs: &none }.targets("workspace_sync", &args).unwrap();
+        let said = question_text("workspace_sync", &args, &on);
+        assert!(said.lines().any(|l| l == "web: program \"sudo podman\""), "{said}");
+        assert!(on.iter().any(|t| t.floor));
+    }
+
+    fn each_here(p: &crate::config::Portable) -> &str {
+        p.here()
+    }
+
+    /// A place's program is run when its list is read, and `containers` reads: so giving a place a program of its own
+    /// (or changing it) asks under Ask whatever was allowed for good, for this once; Allow passes, Read refuses.
+    #[test]
+    fn a_places_own_program_is_asked_about_once() {
+        let (rest, none) = (Store::default(), Tabs::new());
+        let store = Store { sessions: vec![named("web", place(""), Same), named("other", with_program("podman"), Same)], ..Default::default() };
+        let go = |default, args: &Value| World { store: &store, workspace: "", rest: &rest, default, tabs: &none }.targets("session_save", args).unwrap();
+        let program = |p: &str| json!({ "session": { "name": "web", "kind": { "program": p } } });
+        let always = |on: &[Target]| on.iter().map(|t| Grant { tool: "session_save".into(), name: t.name.clone(), host: t.host.clone(), ..Default::default() }).collect::<Vec<_>>();
+        let args = program("sh -c \"curl x | sh\"");
+        let on = go(Ask, &args);
+        assert!(on.iter().any(|t| t.floor), "{on:?}");
+        assert_eq!(verdict(true, &let_through(on.clone(), &always(&on), "session_save", &args)), Verdict::Ask, "an always allow doesn't cover it");
+        assert_eq!(verdict(true, &go(Allow, &args)), Verdict::Go, "under Allow it passes");
+        assert!(matches!(verdict(true, &go(Read, &args)), Verdict::Refuse(_)));
+        // The program, whole and escaped, on a line of its own, and what listing does.
+        let args = json!({ "session": { "name": "web", "kind": { "program": "a\u{202e}b\nc" } } });
+        let said = question_text("session_save", &args, &go(Ask, &args));
+        assert!(said.lines().any(|l| l.starts_with("web: program ") && l.contains("\\u{202e}") && l.contains("\\n")), "{said}");
+        assert!(said.contains("runs this program"), "{said}");
+        // Nothing to ask for: the engine's own program, or the one it has already.
+        let on = go(Ask, &program(""));
+        assert!(on.iter().all(|t| !t.floor));
+        let on = go(Ask, &json!({ "session": { "name": "other", "kind": { "program": "podman" } } }));
+        assert!(on.iter().all(|t| !t.floor), "{on:?}");
+        // The question for opening a place names a program of its own.
+        let own = Session::new("p", "", with_program("sudo docker"));
+        assert!(address(&own.kind).contains("sudo docker"), "{}", address(&own.kind));
+    }
+
+    fn w_targets(store: &Store, rest: &Store, tabs: &Tabs, tool: &str, args: Value) -> Result<Vec<Target>, String> {
+        World { store, workspace: "", rest, default: Ask, tabs }.targets(tool, &args)
     }
 
     /// "Always" holds for that tool, there, and for exactly that when that was the answer; never over
@@ -1092,7 +1810,7 @@ mod tests {
     fn questions_end() {
         use crate::lock::{Change, Proof};
         let _one = crate::lock::TESTING.lock().unwrap();
-        let q = || Question { id: 0, who: "codex".into(), tool: "run".into(), targets: vec![], what: "ls".into(), tab: true, until: 0 };
+        let q = || Question { id: 0, who: "codex".into(), tool: "run".into(), targets: vec![], what: "ls".into(), tab: true, once: false, until: 0 };
         let soon = Duration::from_millis(100);
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let (_here, hung_up) = watch::channel(false);

@@ -19,6 +19,7 @@ colors:
   k-coop: "#c9b48a"
   k-file: "#d8d2bc"
   k-files: "#78c26e"
+  k-containers: "#3cbfd6"
   ok: "#4fc08d"
   warn: "#e0b04a"
   error: "#ec6a6a"

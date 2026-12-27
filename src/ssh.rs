@@ -740,6 +740,68 @@ async fn said(h: &Handle<Client>, cmd: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The most of a command's output [`run_on`] keeps, of each stream: the rest is read and dropped.
+const RUN_CAP: usize = (4 << 20) + 1;
+
+/// A command given up on at its limit; what it had printed by then.
+#[derive(Debug)]
+pub struct TimedOut {
+    pub out: Vec<u8>,
+    pub err: Vec<u8>,
+}
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "the command took too long")
+    }
+}
+
+impl std::error::Error for TimedOut {}
+
+/// Runs `words` on the server, every word through `quoted` (so a POSIX shell takes each as one
+/// word), with its input closed from the start, on a channel of its own: its output, its error
+/// text and its exit code. After `limit` the channel is ended (the program is sent a KILL, which
+/// OpenSSH servers from 7.9 pass on; an older one ends it when it next writes) and [`TimedOut`]
+/// holds what was printed. At most 4 MiB of each stream is kept.
+///
+/// The server's shell has to be a POSIX one (sh, bash, dash, zsh): `quoted` is its quoting. Another
+/// shell (a Windows server's cmd.exe or PowerShell, csh) may read the quotes its own way: what
+/// happens then is the program's or the shell's own words, which the caller shows as they come
+/// (containers.rs `lacks` adds a note when the shell says it doesn't know the command).
+pub async fn run_on(conn: &Conn, words: &[String], limit: Duration) -> Result<(Vec<u8>, Vec<u8>, u32)> {
+    // `exec`: the shell is replaced by the program, so the signal at the limit reaches the program.
+    let line = format!("exec {}", words.iter().map(|w| quoted(w)).collect::<Vec<_>>().join(" "));
+    let mut ch = conn.handle.channel_open_session().await?;
+    ch.exec(true, line).await?;
+    ch.eof().await?;
+    let (mut out, mut err, mut code) = (vec![], vec![], None);
+    let read = async {
+        let keep = |to: &mut Vec<u8>, data: &[u8]| to.extend_from_slice(&data[..data.len().min(RUN_CAP.saturating_sub(to.len()))]);
+        loop {
+            match ch.wait().await {
+                Some(ChannelMsg::Data { data }) => keep(&mut out, &data),
+                Some(ChannelMsg::ExtendedData { data, .. }) => keep(&mut err, &data),
+                Some(ChannelMsg::ExitStatus { exit_status }) => code = Some(exit_status),
+                Some(ChannelMsg::ExitSignal { signal_name, .. }) => bail!("the program was ended by the signal {signal_name:?}"),
+                Some(ChannelMsg::Failure) => bail!("the server doesn't run commands for this account"),
+                Some(ChannelMsg::Close) => return Ok(()),
+                Some(_) => {}
+                None => return Err(Lost.into()),
+            }
+        }
+    };
+    let done: Result<()> = match tokio::time::timeout(limit, read).await {
+        Ok(r) => r,
+        Err(_) => {
+            let _ = ch.signal(russh::Sig::KILL).await;
+            let _ = ch.close().await;
+            return Err(TimedOut { out, err }.into());
+        }
+    };
+    done?;
+    Ok((out, err, code.ok_or_else(|| anyhow!("the server closed the channel without saying how the program ended"))?))
+}
+
 async fn open_sftp(h: &Handle<Client>) -> Result<russh_sftp::client::SftpSession> {
     let ch = h.channel_open_session().await?;
     ch.request_subsystem(true, "sftp").await?;
@@ -781,6 +843,81 @@ static CONNECTING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8)
 /// negotiated and the round trip, pinged every few seconds.
 pub async fn shell(
     ssh: &config::Ssh,
+    term: &str,
+    size: (u16, u16),
+    prompt: &Prompter,
+    link: Arc<Mutex<Link>>,
+    rx: UnboundedReceiver<Ctl>,
+    sink: impl FnMut(&[u8]),
+) -> Result<()> {
+    session(ssh, None, term, size, prompt, link, rx, sink).await
+}
+
+/// A program (`words`, each through `quoted`) run in a PTY on the server instead of a shell, on a
+/// connection of its own with `ssh`'s login, jump host and host key rules: a container's shell or
+/// logs. It ends when the program does, as `shell` does with its shell, and a program that ended
+/// with a code gives [`Ended`] (a shell's exit code isn't told).
+#[allow(clippy::too_many_arguments)]
+pub async fn exec_pty(
+    ssh: &config::Ssh,
+    words: &[String],
+    term: &str,
+    size: (u16, u16),
+    prompt: &Prompter,
+    link: Arc<Mutex<Link>>,
+    rx: UnboundedReceiver<Ctl>,
+    sink: impl FnMut(&[u8]),
+) -> Result<()> {
+    let line = words.iter().map(|w| quoted(w)).collect::<Vec<_>>().join(" ");
+    session(ssh, Some(Cmd::Line(line)), term, size, prompt, link, rx, sink).await
+}
+
+/// What a program to run is worked out from, once the connection is up: it is given the connection (to ask the server
+/// something first, on a channel of its own) and answers with the words to run.
+pub type Late = Box<dyn FnOnce(Arc<Conn>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<String>>> + Send>> + Send>;
+
+/// What a session runs in place of the shell.
+enum Cmd {
+    Line(String),
+    Late(Late),
+}
+
+/// [`exec_pty`] for a program that is chosen on the connection that runs it (a pod that is ready now): `late` is asked
+/// once the connection is up, so a person is asked for a password or a host key once, not twice. Its error is the tab's.
+#[allow(clippy::too_many_arguments)]
+pub async fn exec_pty_late(
+    ssh: &config::Ssh,
+    late: Late,
+    term: &str,
+    size: (u16, u16),
+    prompt: &Prompter,
+    link: Arc<Mutex<Link>>,
+    rx: UnboundedReceiver<Ctl>,
+    sink: impl FnMut(&[u8]),
+) -> Result<()> {
+    session(ssh, Some(Cmd::Late(late)), term, size, prompt, link, rx, sink).await
+}
+
+/// What a program run by [`exec_pty`] ended with when that wasn't 0, and the last of what it printed.
+#[derive(Debug)]
+pub struct Ended {
+    pub code: u32,
+    pub tail: String,
+}
+
+impl std::fmt::Display for Ended {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "the program exited with code {}", self.code)
+    }
+}
+
+impl std::error::Error for Ended {}
+
+/// The shell, or with `command` that program in its place, on a PTY.
+#[allow(clippy::too_many_arguments)]
+async fn session(
+    ssh: &config::Ssh,
+    command: Option<Cmd>,
     term: &str,
     size: (u16, u16),
     prompt: &Prompter,
@@ -827,14 +964,24 @@ pub async fn shell(
             }
         }))
     };
+    let command = match command {
+        Some(Cmd::Late(late)) => Some(late(conn.clone()).await?.iter().map(|w| quoted(w)).collect::<Vec<_>>().join(" ")),
+        Some(Cmd::Line(line)) => Some(line),
+        None => None,
+    };
     let ch = conn.handle.channel_open_session().await?;
     ch.request_pty(false, term, size.0 as u32, size.1 as u32, 0, 0, &[]).await?;
     if ssh.agent_forward {
         ch.agent_forward(false).await?;
     }
-    ch.request_shell(false).await?;
-    if !ssh.command.is_empty() {
-        ch.data_bytes(format!("{}\n", ssh.command)).await?;
+    match &command {
+        Some(line) => ch.exec(false, line.as_bytes()).await?,
+        None => {
+            ch.request_shell(false).await?;
+            if !ssh.command.is_empty() {
+                ch.data_bytes(format!("{}\n", ssh.command)).await?;
+            }
+        }
     }
     // Nothing may hold up the loop below: output it doesn't take fills the channel's queue, and russh
     // then stops reading the whole connection, the answer being waited for with it. So the typing
@@ -872,11 +1019,22 @@ pub async fn shell(
     early.into_iter().for_each(&control);
     // The shell ended (logout, Ctrl+D) rather than the connection dropping.
     let mut exited = false;
+    let (mut code, mut tail) = (None, Vec::<u8>::new());
     loop {
         tokio::select! {
             msg = output.wait() => match msg {
-                Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => sink(&data),
+                Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                    if command.is_some() {
+                        tail.extend_from_slice(&data);
+                        let over = tail.len().saturating_sub(2048);
+                        tail.drain(..over);
+                    }
+                    sink(&data)
+                }
                 Some(ChannelMsg::ExitStatus { .. } | ChannelMsg::ExitSignal { .. } | ChannelMsg::Close) => {
+                    if let Some(ChannelMsg::ExitStatus { exit_status }) = &msg {
+                        code = Some(*exit_status);
+                    }
                     exited = true;
                     if matches!(msg, Some(ChannelMsg::Close)) {
                         break;
@@ -899,7 +1057,10 @@ pub async fn shell(
     // Politely, but a server that doesn't answer gets dropped anyway.
     let bye = conn.handle.disconnect(russh::Disconnect::ByApplication, "", "en");
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), bye).await;
-    Ok(())
+    match code {
+        Some(code) if command.is_some() && code != 0 => Err(Ended { code, tail: String::from_utf8_lossy(&tail).into_owned() }.into()),
+        _ => Ok(()),
+    }
 }
 
 /// Live counters for one tunnel, read by the UI's flow diagram.
@@ -1318,6 +1479,51 @@ pub(crate) mod tests {
         }
     }
 
+    async fn exec_conn() -> (Arc<Conn>, config::Ssh) {
+        let _home = test_home();
+        let port = echo_server(russh::Preferred::DEFAULT).await;
+        let target = Endpoint { host: "127.0.0.1".into(), port, user: "tester".into(), key: Default::default(), ..Default::default() };
+        let conn = connect(&target, None, &Options::of(None), &yes_prompter(), None).await.unwrap();
+        (Arc::new(conn), config::Ssh { target, ..Default::default() })
+    }
+
+    /// A command's output, error text and exit code come back; every word is quoted for the server's shell,
+    /// one with a space and a quote too; the input is closed; a command that doesn't answer is ended at the limit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_on_returns_the_output_the_errors_and_the_code() {
+        let (conn, _) = exec_conn().await;
+        let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (out, err, code) = run_on(&conn, &words(&["docker", "ps", "a b", "it's", "$(id)", ""]), Duration::from_secs(10)).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&out), r#"ran: exec 'docker' 'ps' 'a b' 'it'\''s' '$(id)' ''"#);
+        assert_eq!((String::from_utf8_lossy(&err).as_ref(), code), ("warn", 0));
+        let (_, _, code) = run_on(&conn, &words(&["fail"]), Duration::from_secs(10)).await.unwrap();
+        assert_eq!(code, 3);
+        let t = std::time::Instant::now();
+        let e = run_on(&conn, &words(&["sleep"]), Duration::from_millis(400)).await.unwrap_err();
+        assert!(e.is::<TimedOut>(), "{e:#}");
+        assert!(t.elapsed() < Duration::from_secs(5));
+        // the connection is still good for the next one
+        assert_eq!(run_on(&conn, &words(&["fail"]), Duration::from_secs(10)).await.unwrap().2, 3);
+    }
+
+    /// A program run in a PTY feeds its output and returns when it ends; one that ended with a code says which.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exec_pty_feeds_the_output_and_ends_with_the_program() {
+        let (_conn, ssh) = exec_conn().await;
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let got = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let g = got.clone();
+        let words = vec!["docker".to_string(), "exec -it".to_string(), "web".to_string()];
+        exec_pty(&ssh, &words, "xterm", (80, 24), &yes_prompter(), Default::default(), rx, move |b| g.lock().unwrap().extend_from_slice(b)).await.unwrap();
+        let text = String::from_utf8_lossy(&got.lock().unwrap()).into_owned();
+        assert!(text.contains("ran: 'docker' 'exec -it' 'web'"), "{text}");
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let e = exec_pty(&ssh, &["fail".to_string()], "xterm", (80, 24), &yes_prompter(), Default::default(), rx, |_| {}).await.unwrap_err();
+        let ended = e.downcast_ref::<Ended>().unwrap();
+        assert_eq!(ended.code, 3);
+        assert!(ended.tail.contains("ran: 'fail'"), "{}", ended.tail);
+    }
+
     /// The status bar learns the negotiated cipher and key exchange, and a measured round trip.
     #[tokio::test(flavor = "multi_thread")]
     async fn reports_the_link() {
@@ -1621,6 +1827,12 @@ pub(crate) mod tests {
     }
 
     /// A client asked the echo server for agent forwarding.
+    /// The command lines the test server was asked to run.
+    static EXECED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    pub(crate) fn execed() -> Vec<String> {
+        EXECED.lock().unwrap().clone()
+    }
     static AGENT_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     /// The server may reach this computer's SSH agent only on a connection that asked for it.
@@ -1827,6 +2039,32 @@ pub(crate) mod tests {
                 }
                 _ => s.channel_failure(id)?,
             }
+            Ok(())
+        }
+        /// A command: answers with the command line it was given as its output, "warn" on standard
+        /// error and the exit code 0; one naming `'fail'` ends with code 3 and `'sleep'` never
+        /// answers. The line is kept in `EXECED`, for what a client's quoting came to.
+        async fn exec_request(&mut self, id: russh::ChannelId, cmd: &[u8], s: &mut russh::server::Session) -> Result<()> {
+            self.channels.remove(&id);
+            let line = String::from_utf8_lossy(cmd).into_owned();
+            EXECED.lock().unwrap().push(line.clone());
+            s.channel_success(id)?;
+            if line.contains("'sleep'") {
+                return Ok(());
+            }
+            // A program the server's shell doesn't have: its words and code 127.
+            if line.contains("'gone'") {
+                s.extended_data(id, 1, b"sh: 1: gone: not found\n".to_vec())?;
+                s.exit_status_request(id, 127)?;
+                s.eof(id)?;
+                s.close(id)?;
+                return Ok(());
+            }
+            s.data(id, format!("ran: {line}").into_bytes())?;
+            s.extended_data(id, 1, b"warn".to_vec())?;
+            s.exit_status_request(id, if line.contains("'fail'") { 3 } else { 0 })?;
+            s.eof(id)?;
+            s.close(id)?;
             Ok(())
         }
         /// A shell's data comes to `data`: its handle is dropped, as an unread one stalls the server.

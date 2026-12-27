@@ -26,7 +26,11 @@ export function menu(close: () => void, x?: number, y?: number): Attachment<HTML
       Object.assign(el.style, { left: `${x}px`, top: `${y}px` });
       const r = el.getBoundingClientRect();
       const m = 4; // clear of the window's edge
-      const dx = Math.max(0, r.right - innerWidth + m) - Math.max(0, m - r.left);
+      // Right to left, the menu opens leftwards of x (app.css moves it by its width). Whether that shift is in
+      // `r` depends on the entrance animation (it replaces the shift while it runs, and reduced motion has none),
+      // so the box is worked out from its layout width instead, which no animation touches.
+      const left = document.documentElement.dir === "rtl" ? x - el.offsetWidth : x;
+      const dx = Math.max(0, left + el.offsetWidth - innerWidth + m) - Math.max(0, m - left);
       const dy = Math.max(0, r.bottom - innerHeight + m) - Math.max(0, m - r.top);
       Object.assign(el.style, { left: `${x - dx}px`, top: `${y - dy}px` });
     }

@@ -37,6 +37,35 @@ impl Prompter {
         (Self { tx }, rx)
     }
 
+    /// A Prompter that asks through this one, until `closed` says true. Then the question on the
+    /// screen is taken away (the page sees its answer channel close, main.rs `prompt-gone`) and the
+    /// one waiting for the answer gets none, as when it is cancelled. A connection's own task may
+    /// wait on a question long after what started it was dropped (a tab closed while it asked for
+    /// a host key): this ends it.
+    pub fn until(&self, closed: tokio::sync::watch::Receiver<bool>) -> Prompter {
+        let (scoped, asked) = Self::new();
+        let through = self.clone();
+        std::thread::spawn(move || {
+            for mut req in asked {
+                let (reply, answer) = oneshot::channel();
+                let mut original = req.reply;
+                req.reply = reply;
+                if through.tx.send(req).is_err() {
+                    continue;
+                }
+                let mut closed = closed.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::select! {
+                        a = answer => drop(original.send(a.ok().flatten())),
+                        _ = closed.wait_for(|c| *c) => {}
+                        _ = original.closed() => {}
+                    }
+                });
+            }
+        });
+        scoped
+    }
+
     async fn send(&self, title: &str, text: String, input: Option<bool>, extra: Extra) -> Option<(String, bool)> {
         let (reply, rx) = oneshot::channel();
         self.tx.send(Request { title: title.into(), text, input, extra, reply }).ok()?;

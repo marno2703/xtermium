@@ -464,6 +464,8 @@ struct Inner {
     /// The connection dropped (ssh::Lost): the UI may reconnect by itself.
     lost: bool,
     refused: bool,
+    /// Where the program's current run began on the screen: an earlier attempt's text stays above it.
+    run_from: StableRowIndex,
     closed: bool,
     look: Look,
     size: (usize, usize),
@@ -574,6 +576,8 @@ fn log_path(template: &str, session: &Session, now: chrono::DateTime<chrono::Loc
         Kind::Shell { .. } | Kind::Serial { .. } | Kind::Agent { .. } | Kind::Browser { .. } | Kind::File { .. } => "local".into(),
         // A Files tab has no terminal, so it never writes a log.
         Kind::Files { .. } => unreachable!("a Files tab has no log"),
+        // A container's shell or logs: named after the server it runs on, else this computer.
+        Kind::Containers { via, .. } => via.as_ref().map_or_else(|| "local".into(), |v| v.target.host.clone()),
     };
     // A value never adds a level, but the folder's own.
     let one = |s: &str| crate::clean::file_name(s);
@@ -670,6 +674,7 @@ fn target(k: &Kind) -> String {
         Kind::Browser { url, .. } => url.clone(),
         Kind::File { path, .. } => path.clone(),
         Kind::Files { target, .. } => format!("files {}", target.label()),
+        Kind::Containers { engine, pin, .. } => format!("{engine:?} {}", pin.as_ref().map_or("", |p| p.name.split('@').next().unwrap_or_default())).trim().to_lowercase(),
         Kind::Telnet { host, port } => format!("telnet {host}:{port}"),
         Kind::Winrm { host, port, .. } => format!("winrm {host}:{port}"),
         Kind::Vnc { host, port, .. } => format!("vnc {host}:{port}"),
@@ -805,6 +810,18 @@ fn redact(row: &mut String, in_key: &mut bool, own: &[regex::Regex]) {
     for re in own {
         leave_out(row, re);
     }
+}
+
+/// `text` with what a log would leave out left out (`redact`), line by line.
+pub fn redacted(text: &str) -> String {
+    let mut in_key = false;
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let mut row = line.to_string();
+        redact(&mut row, &mut in_key, &[]);
+        out.push_str(&row);
+    }
+    out
 }
 
 /// The first line of `text`, from 1, that holds what a log would leave out (`redact`).
@@ -1132,6 +1149,7 @@ impl Inner {
             ended: false,
             lost: false,
             refused: false,
+            run_from: 0,
             find: None,
             finding: 0,
             seen: true,
@@ -1157,6 +1175,60 @@ impl Inner {
     }
 }
 
+impl Inner {
+    /// A run of the program starts here: what it prints begins at the cursor's row (`stopped` reads from it).
+    fn begin_run(&mut self) {
+        self.run_from = self.term.screen().visible_row_to_stable_row(self.term.cursor_pos().y);
+    }
+
+    /// The tab's program ended, well or with `r`'s error: says why and what keys there are (Return,
+    /// Esc, Backspace and Ctrl+C are the UI's, R is `Tab::key`'s, O the UI's: opening a pinned
+    /// container's place). A pinned container whose program ended tells in its own words
+    /// (`containers::ending`): one that isn't there, or logs that ended.
+    fn stopped(&mut self, r: anyhow::Result<()>, pin: Option<&crate::containers::Pinned>) {
+        let failed = r.is_err();
+        let code = r.as_ref().err().and_then(|e| e.downcast_ref::<Exited>().map(|x| x.0).or_else(|| e.downcast_ref::<ssh::Ended>().map(|x| x.code)));
+        let mut ended = r.is_ok();
+        let lost = r.as_ref().err().is_some_and(|e| e.is::<ssh::Lost>());
+        let mut refused = r.as_ref().err().is_some_and(ssh::refused);
+        let mut why = match r {
+            Ok(()) => String::new(),
+            Err(e) => format!("\r\n\x1b[31m{e:#}\x1b[0m"),
+        };
+        if let Some(pin) = pin {
+            // Only what this run printed counts (the screen keeps an earlier attempt's), and its exit code if known.
+            let screen = self.term.screen();
+            let start = screen.stable_row_to_phys(self.run_from).unwrap_or(0);
+            let e = crate::containers::ending(pin, failed, code, &rows_text(screen, start, 20));
+            if !e.said.is_empty() {
+                why = format!("\r\n\x1b[31m{}\x1b[0m", e.said);
+                (ended, refused) = (e.ended, e.refused);
+            }
+        }
+        self.ended = ended;
+        self.lost = lost;
+        self.refused = refused;
+        // The keys are handled by the UI (Return, Esc, Backspace, Ctrl+C, S, O) and by key() below (R).
+        let place = if pin.is_some() { "\x20   - Press \x1b[1mO\x1b[0m to open the place\r\n" } else { "" };
+        self.term.advance_bytes(format!(
+            "{why}\r\n\r\n\x1b[31mSession stopped\x1b[0m\r\n\
+             \x20   - Press \x1b[35m<Return>\x1b[0m, \x1b[35m<Esc>\x1b[0m, \x1b[35m<Backspace>\x1b[0m or \x1b[35m<Ctrl+C>\x1b[0m to exit tab\r\n\
+             \x20   - Press \x1b[1mR\x1b[0m to restart session\r\n{place}\
+             \x20   - Press \x1b[1mS\x1b[0m to save terminal output to file\r\n"
+        ));
+        self.alive = false;
+        self.log_lines(true);
+    }
+}
+
+/// The server a pinned container's session runs on, if it names one.
+fn kind_server(kind: &Kind) -> Option<crate::config::Ssh> {
+    match kind {
+        Kind::Containers { via, .. } => via.as_deref().cloned(),
+        _ => None,
+    }
+}
+
 impl Tab {
     pub fn open(session: Session, look: Look, prompt: Prompter, out: Channel) -> Self {
         let (tx, rx) = unbounded_channel();
@@ -1168,6 +1240,7 @@ impl Tab {
             // Said where it's seen: nothing else tells that this tab isn't being saved.
             inner.term.advance_bytes("\x1b[2m── logging is on, but the log file couldn't be made: see Settings › Terminal › Logging ──\x1b[0m\r\n");
         }
+        inner.begin_run();
         let tab = Self {
             session,
             inner: Arc::new(Mutex::new(inner)),
@@ -1202,29 +1275,11 @@ impl Tab {
         };
         let done = {
             let (inner, notify) = (self.inner.clone(), self.notify.clone());
+            let pin = crate::containers::pin_of(&self.session.kind);
             move |r: anyhow::Result<()>| {
-                let ended = r.is_ok();
-                let lost = r.as_ref().err().is_some_and(|e| e.is::<ssh::Lost>());
-                let refused = r.as_ref().err().is_some_and(ssh::refused);
-                let why = match r {
-                    Ok(()) => String::new(),
-                    Err(e) => format!("\r\n\x1b[31m{e:#}\x1b[0m"),
-                };
                 let mut i = inner.lock().unwrap();
                 if i.generation == generation {
-                    i.ended = ended;
-                    i.lost = lost;
-                    i.refused = refused;
-                    // The keys are handled by the UI (Return, Esc, Backspace, Ctrl+C, S) and by
-                    // key() below (R).
-                    i.term.advance_bytes(format!(
-                        "{why}\r\n\r\n\x1b[31mSession stopped\x1b[0m\r\n\
-                         \x20   - Press \x1b[35m<Return>\x1b[0m, \x1b[35m<Esc>\x1b[0m, \x1b[35m<Backspace>\x1b[0m or \x1b[35m<Ctrl+C>\x1b[0m to exit tab\r\n\
-                         \x20   - Press \x1b[1mR\x1b[0m to restart session\r\n\
-                         \x20   - Press \x1b[1mS\x1b[0m to save terminal output to file\r\n"
-                    ));
-                    i.alive = false;
-                    i.log_lines(true);
+                    i.stopped(r, pin.as_ref());
                 }
                 drop(i);
                 notify.notify_one();
@@ -1293,6 +1348,68 @@ impl Tab {
             Kind::Rdp { .. } | Kind::Vnc { .. } | Kind::Browser { .. } | Kind::Kvm { .. } | Kind::File { .. } | Kind::Files { .. } => {
                 unreachable!("remote desktops are rdp::RdpTab, vnc::VncTab; websites and consoles are web.rs views; a file is the page's own (TextFile.svelte), and so is a Files tab")
             }
+            // A pinned container: its shell or its logs, run as the argv of `containers::argv`, here or on the server `via` names.
+            // A place has no terminal: the page opens it with `containers_tab`.
+            Kind::Containers { pin: None, .. } => unreachable!("a place is the page's own list (containers_tab), not a terminal"),
+            // A pinned pod or owner: which pod is ready now is asked first, at every start and every Reconnect, on the same
+            // connection that then runs its shell.
+            kind @ Kind::Containers { .. } if crate::containers::kube_pin(&kind) => {
+                let program = crate::containers::place_of(&kind).map(|(p, _)| p.program[0].clone()).unwrap_or_default();
+                match kind_server(&kind) {
+                    Some(ssh) => {
+                        let (prompt, link) = (self.prompt.clone(), self.link.clone());
+                        tauri::async_runtime::spawn(async move {
+                            let host = ssh.target.host.clone();
+                            let late: ssh::Late = Box::new(move |conn| {
+                                Box::pin(async move { crate::containers::resolve(&kind, |w| crate::containers::on_conn(&conn, w, &host)).await.map_err(|e| anyhow::anyhow!(e)) })
+                            });
+                            let r = ssh::exec_pty_late(&ssh, late, &style_term, size, &prompt, link, rx, feed).await;
+                            done(r.map_err(|e| crate::containers::there_ended(e, &program, &ssh.target.host)))
+                        });
+                    }
+                    None => {
+                        std::thread::spawn(move || {
+                            let runner = crate::containers::Runner::here();
+                            let argv = match tauri::async_runtime::block_on(crate::containers::resolve(&kind, |w| runner.go(w))) {
+                                Ok(a) => a,
+                                Err(e) => return done(Err(anyhow::anyhow!(e))),
+                            };
+                            let path = std::env::var_os("PATH").unwrap_or_default();
+                            if let Err(e) = through_cmd_whole(argv.clone(), &path) {
+                                return done(Err(anyhow::anyhow!(e)));
+                            }
+                            let r = run_argv(argv, vec![], "", &style_term, size, rx, feed);
+                            done(r.map_err(|e| crate::containers::here_ended(e, &program)))
+                        });
+                    }
+                }
+            }
+            kind @ Kind::Containers { .. } => {
+                let ran = crate::containers::pinned(&kind);
+                let (argv, server, program) = match ran {
+                    Ok(r) => r,
+                    Err(e) => return done(Err(anyhow::anyhow!(e))),
+                };
+                match server {
+                    Some(ssh) => {
+                        let (prompt, link) = (self.prompt.clone(), self.link.clone());
+                        tauri::async_runtime::spawn(async move {
+                            let r = ssh::exec_pty(&ssh, &argv, &style_term, size, &prompt, link, rx, feed).await;
+                            done(r.map_err(|e| crate::containers::there_ended(e, &program, &ssh.target.host)))
+                        });
+                    }
+                    None => {
+                        std::thread::spawn(move || {
+                            let path = std::env::var_os("PATH").unwrap_or_default();
+                            if let Err(e) = through_cmd_whole(argv.clone(), &path) {
+                                return done(Err(anyhow::anyhow!(e)));
+                            }
+                            let r = run_argv(argv, vec![], "", &style_term, size, rx, feed);
+                            done(r.map_err(|e| crate::containers::here_ended(e, &program)))
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -1306,6 +1423,7 @@ impl Tab {
                 let _ = log.tx.send("\n[reconnecting]\n\n".into());
             }
             i.reconnecting(tx.clone());
+            i.begin_run();
             i.generation += 1;
             i.alive = true;
             i.ended = false;
@@ -2661,7 +2779,7 @@ fn say_utf8(cmd: &mut portable_pty::CommandBuilder) {
 /// that folder, to go first on the program's PATH (`run_argv`). Folders are read as
 /// `split_paths` reads them, one in quotes too. Anything else, and every other system, runs as
 /// it is.
-fn through_cmd(mut argv: Vec<String>, path: &std::ffi::OsStr) -> (Vec<String>, Option<std::path::PathBuf>) {
+pub(crate) fn through_cmd(mut argv: Vec<String>, path: &std::ffi::OsStr) -> (Vec<String>, Option<std::path::PathBuf>) {
     if !cfg!(windows) {
         return (argv, None);
     }
@@ -2677,6 +2795,29 @@ fn through_cmd(mut argv: Vec<String>, path: &std::ffi::OsStr) -> (Vec<String>, O
         }
     }
     (argv, None)
+}
+
+/// `through_cmd`, for a command line that must reach the program as it is written. cmd.exe reads
+/// `&`, `|`, `<`, `>`, `^` and `%` as its own where a word isn't in double quotes, and the line's
+/// own quotes can't carry a quote or a `%` (it expands those inside quotes too), so a program
+/// found as a `.cmd` or `.bat` is given a word only when it can be quoted whole: one with a quote,
+/// a `%` or a control character is refused with words, and one with a cmd character but no space
+/// (which nothing would quote) is too. A word with a space is quoted whole, `&&` and `>` inside.
+pub(crate) fn through_cmd_whole(argv: Vec<String>, path: &std::ffi::OsStr) -> Result<(Vec<String>, Option<std::path::PathBuf>), String> {
+    let first = argv.first().cloned();
+    let (out, beside) = through_cmd(argv, path);
+    if beside.is_some() {
+        let program = first.unwrap_or_default();
+        for w in out.iter().skip(2) {
+            let special = w.contains(['&', '|', '<', '>', '^', '(', ')']);
+            if w.contains(['"', '%']) || w.chars().any(char::is_control) || (special && !w.contains(char::is_whitespace)) {
+                return Err(format!(
+                    "{program} is a .cmd script here, and cmd.exe can't be given the word {w:?} whole: use the path of a {program}.exe as the session's program"
+                ));
+            }
+        }
+    }
+    Ok((out, beside))
 }
 
 /// Console programs started from the GUI must not flash a console window.
@@ -3189,6 +3330,389 @@ mod tests {
         let argv: &[&str] = if cfg!(windows) { &["cmd", "/c", "exit", "2"] } else { &["sh", "-c", "exit 2"] };
         let e = run_argv(argv.iter().map(|s| s.to_string()).collect(), vec![], "", "xterm-256color", (80, 24), rx, feed).unwrap_err();
         assert_eq!(e.downcast_ref::<Exited>().map(|e| e.0), Some(WINRM_REFUSED), "{e:#}");
+    }
+
+    /// A pinned container's tab runs the argv of `containers::argv` through the same path as a shell
+    /// does: a `docker.cmd` (found on the PATH, started by cmd.exe) gets the shell line whole, `&&`
+    /// and `>` in it, and the tab's own words are said when one can't be given whole.
+    #[cfg(windows)]
+    #[test]
+    fn a_pinned_containers_tab_gives_a_cmd_script_its_line_whole() {
+        use crate::config::{Engine, Kind, Pin, PinOpen, Portable};
+        let dir = std::env::temp_dir().join(format!("xtm-ct3-term-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("docker.cmd"), "@echo ARGS %*\r\n").unwrap();
+        let kind = |shell: &str| Kind::Containers {
+            engine: Engine::Docker,
+            on: String::new(),
+            context: String::new(),
+            namespace: String::new(),
+            program: Portable::default(),
+            shell: shell.into(),
+            pin: Some(Pin { name: "web".into(), container: String::new(), open: PinOpen::Shell }),
+            via: None,
+        };
+        let (argv, server, program) = crate::containers::pinned(&kind("")).unwrap();
+        assert!(server.is_none() && program == "docker");
+        let path = std::env::join_paths(std::iter::once(dir.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+        let (_, beside) = through_cmd_whole(argv.clone(), &path).unwrap();
+        assert!(beside.is_some(), "found as a .cmd");
+        let (tx, rx) = unbounded_channel();
+        let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let o = out.clone();
+        let feed = move |b: &[u8]| {
+            if b.windows(4).any(|w| w == b"\x1b[6n") {
+                let _ = tx.send(Ctl::Input(b"\x1b[1;1R".to_vec()));
+            }
+            o.lock().unwrap().extend_from_slice(b);
+        };
+        run_argv(argv, vec![("PATH".into(), path.to_string_lossy().into_owned())], "", "xterm-256color", (200, 24), rx, feed).unwrap();
+        let text = String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
+        assert!(text.contains("ARGS exec -it web sh -c \"command -v bash >/dev/null 2>&1 && exec bash || exec sh\""), "{text:?}");
+        // a shell of the session that cmd.exe could take as its own is refused, with words
+        let (argv, ..) = crate::containers::pinned(&kind("sh -c a|b")).unwrap();
+        let e = through_cmd_whole(argv, &path).unwrap_err();
+        assert!(e.contains(".cmd script"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A pinned container that isn't there ends its tab with one plain sentence, one way to try again
+    /// (R, which only a key press does) and one to open the place (O); no retry on its own.
+    #[test]
+    fn a_pin_that_leads_nowhere_says_so() {
+        use crate::containers::Pinned;
+        let pin = |logs| Pinned { name: "api".into(), place: "web1".into(), logs };
+        let screen = |i: &Inner| rows_text(i.term.screen(), 0, 40);
+        let mut i = inner(120, 40, None);
+        i.begin_run();
+        i.output(b"Error response from daemon: No such container: api\r\n");
+        i.stopped(Err(Exited(1).into()), Some(&pin(false)));
+        let text = screen(&i);
+        assert!(text.contains("There is no container named api on web1."), "{text}");
+        assert!(!text.contains("exited with code"), "the sentence says it, not the code: {text}");
+        assert_eq!(text.matches("to restart session").count(), 1, "one Reconnect: {text}");
+        assert!(text.contains("Press O to open the place"), "{text}");
+        assert!(!i.alive && !i.ended && !i.lost, "it stays open, and isn't a lost connection");
+        assert!(i.refused, "so the page doesn't try again by itself");
+
+        // The same over a server: the program's code comes in the error of the connection
+        let mut i = inner(120, 40, None);
+        i.begin_run();
+        i.output(b"Error response from daemon: No such container: api\r\n");
+        i.stopped(Err(ssh::Ended { code: 1, tail: String::new() }.into()), Some(&pin(false)));
+        assert!(screen(&i).contains("There is no container named api on web1.") && i.refused);
+
+        // What an earlier attempt left on the screen is not this run's: a shell that worked and ended with 1
+        let mut i = inner(120, 40, None);
+        i.output(b"Error response from daemon: No such container: api\r\n");
+        i.begin_run();
+        i.output(b"root@x:/# exit 1\r\n");
+        i.stopped(Err(Exited(1).into()), Some(&pin(false)));
+        let text = screen(&i);
+        assert!(text.contains("exited with code 1") && !i.refused, "{text}");
+        assert!(!text.contains("There is no container named"), "{text}");
+        // a shell whose own output holds the words, and a message about another container
+        for printed in ["root@x:/# echo No such container: api\r\nNo such container: api\r\nroot@x:/# exit 1\r\n", "Error response from daemon: No such container: other\r\n"] {
+            let mut i = inner(120, 40, None);
+            i.begin_run();
+            i.output(printed.as_bytes());
+            i.stopped(Err(Exited(1).into()), Some(&pin(false)));
+            assert!(!screen(&i).contains("There is no container named") && !i.refused, "{printed}");
+        }
+
+        // Docker's own words stay for a container that is there but not running
+        let mut i = inner(120, 40, None);
+        i.begin_run();
+        i.output(b"Error response from daemon: container 5f2 is not running\r\n");
+        i.stopped(Err(Exited(1).into()), Some(&pin(false)));
+        let text = screen(&i);
+        assert!(text.contains("is not running") && text.contains("exited with code 1") && !text.contains("There is no container"), "{text}");
+
+        // Logs that end keep their tab; a shell that was left closes it
+        let mut i = inner(120, 40, None);
+        i.stopped(Ok(()), Some(&pin(true)));
+        assert!(!i.ended && screen(&i).contains("The logs of api on web1 ended."));
+        let mut i = inner(120, 40, None);
+        i.stopped(Ok(()), Some(&pin(false)));
+        assert!(i.ended);
+
+        // No place to open from a tab that isn't a pin's
+        let mut i = inner(120, 40, None);
+        i.stopped(Err(Exited(1).into()), None);
+        assert!(!screen(&i).contains("open the place"));
+    }
+
+    /// The same through a program: a fake `docker.cmd` that answers as Docker 29 does.
+    #[cfg(windows)]
+    #[test]
+    fn a_pin_that_leads_nowhere_says_so_through_a_program() {
+        let dir = std::env::temp_dir().join(format!("xtm-ct5-term-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("docker.cmd"), "@echo Error response from daemon: No such container: api\r\n@exit /b 1\r\n").unwrap();
+        let path = std::env::join_paths(std::iter::once(dir.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+        let (tx, rx) = unbounded_channel();
+        let i = Arc::new(Mutex::new(inner(120, 40, None)));
+        let fed = i.clone();
+        let feed = move |b: &[u8]| {
+            if b.windows(4).any(|w| w == b"\x1b[6n") {
+                let _ = tx.send(Ctl::Input(b"\x1b[1;1R".to_vec()));
+            }
+            fed.lock().unwrap().output(b);
+        };
+        let argv = vec!["docker".to_string(), "exec".into(), "-it".into(), "api".into(), "sh".into()];
+        let r = run_argv(argv, vec![("PATH".into(), path.to_string_lossy().into_owned())], "", "xterm-256color", (120, 40), rx, feed);
+        let pin = crate::containers::Pinned { name: "api".into(), place: "web1".into(), logs: false };
+        let mut i = i.lock().unwrap();
+        i.stopped(r, Some(&pin));
+        let text = rows_text(i.term.screen(), 0, 40);
+        assert!(text.contains("There is no container named api on web1.") && i.refused, "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Docker on this computer: the list, a shell, the logs, start, stop and details, on containers
+    /// the test makes itself (`xtm-ct3-…`, from images already here, ports on 127.0.0.1 only) and
+    /// removes with their volumes. Never touches another container.
+    /// `cargo test live_docker_here -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs Docker, and the images nginx:alpine and debian:12"]
+    fn live_docker_here() {
+        use crate::containers::{ItemKind, PlaceTab, Runner, Target};
+        let docker = |args: &[&str]| {
+            let o = std::process::Command::new("docker").args(args).output().unwrap();
+            (o.status.success(), String::from_utf8_lossy(&o.stdout).trim().to_string())
+        };
+        struct Clean;
+        impl Drop for Clean {
+            fn drop(&mut self) {
+                for n in ["xtm-ct3-web", "xtm-ct3-env", "xtm-ct3-done"] {
+                    let _ = std::process::Command::new("docker").args(["rm", "-f", "-v", n]).output();
+                }
+            }
+        }
+        let _clean = Clean;
+        assert!(docker(&["run", "-d", "--name", "xtm-ct3-web", "-p", "127.0.0.1:18383:80", "nginx:alpine"]).0);
+        assert!(docker(&["run", "-d", "--name", "xtm-ct3-env", "-e", "POSTGRES_PASSWORD=abc", "debian:12", "sleep", "300"]).0);
+        assert!(docker(&["run", "--name", "xtm-ct3-done", "debian:12", "echo", "xtm-logged-line"]).0);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (place, _) = crate::containers::place_of(&Kind::Containers {
+            engine: crate::config::Engine::Docker,
+            on: String::new(),
+            context: String::new(),
+            namespace: String::new(),
+            program: Default::default(),
+            shell: String::new(),
+            pin: None,
+            via: None,
+        })
+        .unwrap();
+        let tab = PlaceTab::new(place, Runner::here());
+        let t = |n: &str| Target { kind: ItemKind::Container, name: n.into(), container: String::new(), namespace: String::new(), id: String::new(), elsewhere: String::new(), owner: String::new() };
+        let listed = rt.block_on(tab.list()).unwrap();
+        println!("context {:?}, {} containers, said {:?}", listed.context, listed.items.len(), listed.said);
+        let web = listed.items.iter().find(|i| i.name == "xtm-ct3-web").unwrap();
+        assert!(web.running && web.ports == "18383→80", "{web:?}");
+        assert!(!listed.context.is_empty());
+        // stop, start: through the program, in the context the list came with
+        assert_eq!(rt.block_on(tab.act(&t("xtm-ct3-web"), "stop", &listed.context)).unwrap(), "xtm-ct3-web");
+        let after = rt.block_on(tab.list()).unwrap();
+        assert!(!after.items.iter().find(|i| i.name == "xtm-ct3-web").unwrap().running, "the list after an action is fresh");
+        assert_eq!(rt.block_on(tab.act(&t("xtm-ct3-web"), "start", &listed.context)).unwrap(), "xtm-ct3-web");
+        // details: the engine's text, the password's value left out
+        let d = rt.block_on(tab.act(&t("xtm-ct3-env"), "details", &listed.context)).unwrap();
+        assert!(d.contains("POSTGRES_PASSWORD=[left out]") && !d.contains("=abc"), "{d}");
+        assert!(d.contains("\"Image\": \"debian:12\"") || d.contains("debian:12"), "the rest stays");
+        // a shell and the logs, as the tabs run them (a pseudo console, the terminal answering its first question)
+        let run = |argv: Vec<String>, typed: &str| {
+            let (tx, rx) = unbounded_channel();
+            let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let o = out.clone();
+            let (feed_tx, typed) = (tx.clone(), typed.to_string());
+            let sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let feed = move |b: &[u8]| {
+                if b.windows(4).any(|w| w == b"\x1b[6n") {
+                    let _ = feed_tx.send(Ctl::Input(b"\x1b[1;1R".to_vec()));
+                }
+                o.lock().unwrap().extend_from_slice(b);
+                if !typed.is_empty() && !sent.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    let (tx, typed) = (feed_tx.clone(), typed.clone());
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        let _ = tx.send(Ctl::Input(typed.into_bytes()));
+                    });
+                }
+            };
+            let r = run_argv(argv, vec![], "", "xterm-256color", (200, 24), rx, feed);
+            drop(tx);
+            (r, String::from_utf8_lossy(&out.lock().unwrap()).into_owned())
+        };
+        let pin = |name: &str, open| {
+            crate::containers::pinned(&Kind::Containers {
+                engine: crate::config::Engine::Docker,
+                on: String::new(),
+                context: listed.context.clone(),
+                namespace: String::new(),
+                program: Default::default(),
+                shell: String::new(),
+                pin: Some(crate::config::Pin { name: name.into(), container: String::new(), open }),
+                via: None,
+            })
+            .unwrap()
+            .0
+        };
+        let (r, text) = run(pin("xtm-ct3-done", crate::config::PinOpen::Logs), "");
+        r.unwrap();
+        assert!(text.contains("xtm-logged-line"), "{text:?}");
+        let (r, text) = run(pin("xtm-ct3-env", crate::config::PinOpen::Shell), "echo shell-says-$((6*7)) && exit\r");
+        r.unwrap();
+        assert!(text.contains("shell-says-42"), "{text:?}");
+        // a container that isn't there ends the tab with docker's words and a code
+        let (r, text) = run(pin("xtm-ct3-nothing", crate::config::PinOpen::Shell), "");
+        assert!(r.is_err() && text.contains("No such container"), "{r:?} {text:?}");
+    }
+
+    /// Docker over SSH: a throwaway server on this computer (XTERMIUM_TEST_SSHD_PORT, user sotiris, password pw, commands run by Git Bash
+    /// with a `docker-slow` that sleeps on its PATH) in front of this computer's Docker. List, an action, a shell, logs, a program that
+    /// isn't there and one that takes too long, on containers of the test's own (`xtm-ct3-…`).
+    #[test]
+    #[ignore = "needs Docker and the throwaway server of the containers live test"]
+    fn live_docker_over_ssh() {
+        use crate::containers::{ItemKind, PlaceTab, Runner, Target};
+        let port: u16 = std::env::var("XTERMIUM_TEST_SSHD_PORT").unwrap().parse().unwrap();
+        let _home = ssh::tests::test_home();
+        struct Clean;
+        impl Drop for Clean {
+            fn drop(&mut self) {
+                for n in ["xtm-ct3-web", "xtm-ct3-env", "xtm-ct3-done"] {
+                    let _ = std::process::Command::new("docker").args(["rm", "-f", "-v", n]).output();
+                }
+            }
+        }
+        let _clean = Clean;
+        let docker = |args: &[&str]| assert!(std::process::Command::new("docker").args(args).output().unwrap().status.success());
+        docker(&["run", "-d", "--name", "xtm-ct3-web", "-p", "127.0.0.1:18384:80", "nginx:alpine"]);
+        docker(&["run", "-d", "--name", "xtm-ct3-env", "-e", "POSTGRES_PASSWORD=abc", "debian:12", "sleep", "300"]);
+        docker(&["run", "--name", "xtm-ct3-done", "debian:12", "echo", "xtm-logged-line"]);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let endpoint = crate::config::Endpoint { host: "127.0.0.1".into(), port, user: "sotiris".into(), ..Default::default() };
+        let login = crate::config::Ssh { target: endpoint, ..Default::default() };
+        let place = |program: &[&str]| crate::containers::Place {
+            engine: crate::config::Engine::Docker,
+            program: program.iter().map(|s| s.to_string()).collect(),
+            context: String::new(),
+            namespace: String::new(),
+        };
+        let t = |n: &str| Target { kind: ItemKind::Container, name: n.into(), container: String::new(), namespace: String::new(), id: String::new(), elsewhere: String::new(), owner: String::new() };
+        let tab = PlaceTab::new(place(&[]), Runner::on(login.clone(), ssh::tests::yes_prompter()));
+        let listed = rt.block_on(tab.list()).unwrap();
+        println!("over ssh: context {:?}, {} containers", listed.context, listed.items.len());
+        assert!(listed.items.iter().any(|i| i.name == "xtm-ct3-web" && i.running));
+        assert_eq!(rt.block_on(tab.act(&t("xtm-ct3-web"), "stop", &listed.context)).unwrap(), "xtm-ct3-web");
+        assert!(!rt.block_on(tab.list()).unwrap().items.iter().find(|i| i.name == "xtm-ct3-web").unwrap().running);
+        assert_eq!(rt.block_on(tab.act(&t("xtm-ct3-web"), "start", &listed.context)).unwrap(), "xtm-ct3-web");
+        let d = rt.block_on(tab.act(&t("xtm-ct3-env"), "details", &listed.context)).unwrap();
+        assert!(d.contains("POSTGRES_PASSWORD=[left out]") && !d.contains("=abc"), "{d}");
+        // a program that isn't there, on the server
+        let e = rt.block_on(Runner::on(login.clone(), ssh::tests::yes_prompter()).run(vec!["xtm-ct3-nothing".into(), "ps".into()])).unwrap_err();
+        println!("missing: {e}");
+        assert!(e.contains("xtm-ct3-nothing isn't installed or isn't on the PATH of 127.0.0.1"), "{e}");
+        // one that takes too long is ended there: no sleep left on the server's side
+        let slow = PlaceTab::new(place(&["docker-slow"]), Runner::on(login.clone(), ssh::tests::yes_prompter()).with_limit(std::time::Duration::from_secs(2)));
+        let started = std::time::Instant::now();
+        let e = rt.block_on(slow.list()).unwrap_err();
+        println!("slow: {e} after {:?}", started.elapsed());
+        assert!(e.contains("took longer than 2 seconds"), "{e}");
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let left = std::process::Command::new("powershell").args(["-NoProfile", "-Command", "@(Get-Process sleep -ErrorAction SilentlyContinue).Count"]).output().unwrap();
+        println!("sleep processes left: {}", String::from_utf8_lossy(&left.stdout).trim());
+        // Said, not asserted: whether the program dies is the server's doing (OpenSSH ends it on the KILL and the closed channel); the
+        // stand-in's own tree kill can't reach the children of an MSYS shell. The stand-in's log says the channel was closed on it.
+        // logs and a shell as tabs: a program in a PTY on the server
+        let run = |argv: Vec<String>, typed: &str| {
+            let (tx, rx) = unbounded_channel();
+            let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let (o, typed) = (out.clone(), typed.to_string());
+            let sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let feed = move |b: &[u8]| {
+                o.lock().unwrap().extend_from_slice(b);
+                if !typed.is_empty() && !sent.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    let (tx, typed) = (tx.clone(), typed.clone());
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(3));
+                        let _ = tx.send(Ctl::Input(typed.into_bytes()));
+                    });
+                }
+            };
+            let r = rt.block_on(ssh::exec_pty(&login, &argv, "xterm-256color", (200, 24), &ssh::tests::yes_prompter(), Default::default(), rx, feed));
+            (r, String::from_utf8_lossy(&out.lock().unwrap()).into_owned())
+        };
+        let pin = |name: &str, open| {
+            crate::containers::pinned(&Kind::Containers {
+                engine: crate::config::Engine::Docker,
+                on: "x".into(),
+                context: listed.context.clone(),
+                namespace: String::new(),
+                program: Default::default(),
+                shell: String::new(),
+                pin: Some(crate::config::Pin { name: name.into(), container: String::new(), open }),
+                via: Some(Box::new(login.clone())),
+            })
+            .unwrap()
+            .0
+        };
+        let (r, text) = run(pin("xtm-ct3-done", crate::config::PinOpen::Logs), "");
+        println!("logs: {r:?} {text:?}");
+        r.unwrap();
+        assert!(text.contains("xtm-logged-line"), "{text:?}");
+        let (r, text) = run(pin("xtm-ct3-env", crate::config::PinOpen::Shell), "echo shell-says-$((6*7)) && exit\r");
+        // Said, not asserted: Docker wants a real terminal, and the stand-in server (Windows, pipes) has none to give it ("stdin is not a tty").
+        println!("shell: {r:?} {text:?}");
+    }
+
+    /// Kubernetes over SSH: the same throwaway server (its environment names a kubeconfig of a throwaway cluster) in front of
+    /// this computer's `kubectl`. The list (its jsonpath reaches the server's shell quoted), the pickers, Details, and a pinned owner's
+    /// logs, whose pod is chosen on the connection that then runs them (`ssh::exec_pty_late`).
+    #[test]
+    #[ignore = "needs the throwaway server of the containers live test and a cluster its KUBECONFIG names"]
+    fn live_kubernetes_over_ssh() {
+        use crate::containers::{PlaceTab, Runner, target_of};
+        let port: u16 = std::env::var("XTERMIUM_TEST_SSHD_PORT").unwrap().parse().unwrap();
+        let _home = ssh::tests::test_home();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let endpoint = crate::config::Endpoint { host: "127.0.0.1".into(), port, user: "sotiris".into(), ..Default::default() };
+        let login = crate::config::Ssh { target: endpoint, ..Default::default() };
+        let place = crate::containers::Place { engine: crate::config::Engine::Kubernetes, program: vec!["kubectl".into()], context: String::new(), namespace: String::new() };
+        let tab = PlaceTab::new(place, Runner::on(login.clone(), ssh::tests::yes_prompter()));
+        let started = std::time::Instant::now();
+        let listed = rt.block_on(tab.list()).unwrap();
+        println!("over ssh: context {:?}, {} pods in {:?}, said {:?}", listed.context, listed.items.len(), started.elapsed(), listed.said);
+        let pair = listed.items.iter().find(|i| i.name == "pair" && i.namespace == "shop").expect("the demo cluster's pod");
+        assert_eq!((pair.ready.as_str(), pair.containers.len()), ("2/2", 2));
+        tab.pick(None, Some("shop")).unwrap();
+        let shop = rt.block_on(tab.list()).unwrap();
+        assert!(shop.items.iter().all(|i| i.namespace == "shop") && shop.namespace == "shop");
+        println!("namespaces: {:?}", rt.block_on(tab.namespaces("")).unwrap());
+        let d = rt.block_on(tab.act(&target_of(pair), "details", &listed.context)).unwrap();
+        assert!(d.contains("Name:") && d.contains("Command:") && !d.contains("sleep 30"), "{d}");
+        // a pinned owner's logs: a Job's pod that ended
+        let kind = Kind::Containers {
+            engine: crate::config::Engine::Kubernetes,
+            on: "x".into(),
+            context: listed.context.clone(),
+            namespace: "shop".into(),
+            program: Default::default(),
+            shell: String::new(),
+            pin: Some(crate::config::Pin { name: "job/migrate".into(), container: String::new(), open: crate::config::PinOpen::Logs }),
+            via: Some(Box::new(login.clone())),
+        };
+        let late: ssh::Late = Box::new(move |conn| Box::pin(async move { crate::containers::resolve(&kind, |w| crate::containers::on_conn(&conn, w, "127.0.0.1")).await.map_err(|e| anyhow::anyhow!(e)) }));
+        let (_tx, rx) = unbounded_channel();
+        let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let o = out.clone();
+        let r = rt.block_on(ssh::exec_pty_late(&login, late, "xterm-256color", (200, 24), &ssh::tests::yes_prompter(), Default::default(), rx, move |b: &[u8]| o.lock().unwrap().extend_from_slice(b)));
+        let text = String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
+        println!("logs of job/migrate: {r:?} {text:?}");
+        r.unwrap();
+        assert!(text.contains("migrated 12 tables"), "{text:?}");
     }
 
     /// A program that isn't there, or a folder that isn't, says so plainly.

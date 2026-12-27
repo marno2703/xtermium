@@ -33,7 +33,7 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
 
 /// Tools that change nothing, here or on a host: assistants needn't ask before them, and a session
 /// that is read only still takes them. The others are in `agent_guard::ACTING`.
-pub(crate) const READ_ONLY: &[&str] = &["sessions", "folders", "logins", "workspaces", "restore_points", "tabs", "layouts", "read", "wait_for", "web_read", "files", "snippets", "tunnels", "handoffs", "note"];
+pub(crate) const READ_ONLY: &[&str] = &["sessions", "folders", "logins", "workspaces", "restore_points", "tabs", "layouts", "read", "wait_for", "web_read", "files", "snippets", "tunnels", "handoffs", "note", "containers"];
 /// Tools that remove something or end a session.
 const DESTRUCTIVE: &[&str] = &["session_delete", "snippet_delete", "tunnel_delete", "close", "file_write", "file_manage"];
 
@@ -54,22 +54,22 @@ pub fn tools() -> Value {
     // A tab's id, from `tabs` or `open`: said once, in the server's instructions (`rpc`).
     let tab = int("");
     let lines = int("Most lines (default 50)");
-    let grep = s("Keep only the lines matching this regular expression");
-    let ws = s("\"\": the default one");
+    let grep = s("Only the lines matching this regex");
+    let ws = s("\"\": default");
     let name = s("");
     let button = json!({ "type": "string", "enum": ["left", "right", "middle"] });
     let px = int("");
     let mut list = vec![
         tool(
             "sessions",
-            "Saved sessions of the workspace in use, in the shape session_save takes (empty fields left out; a picture icon shows as \"picture\").",
+            "Saved sessions of the workspace in use, in session_save's shape.",
             json!({ "folder": s("Only this folder and its subfolders"), "query": s("Only sessions containing this text (name, host, notes…)") }),
             &[],
         ),
-        tool("folders", "Session folders: path, sessions inside (subfolders included), name colour, icon, tags.", none.clone(), &[]),
+        tool("folders", "Session folders: path, sessions inside (subfolders too), name colour, icon, tags.", none.clone(), &[]),
         tool(
             "folder_save",
-            "Change a folder (or make an empty one). Only the fields given change.",
+            "Change a folder, or make an empty one; only the fields given change.",
             json!({
                 "folder": s("Its path, like \"Prod/Web\""),
                 "to": s("A new path: renames or moves it with everything inside"),
@@ -93,53 +93,53 @@ pub fn tools() -> Value {
         tool("session_delete", "Delete a saved session.", json!({ "session": s("Session name, or folder/name") }), &["session"]),
         tool(
             "logins",
-            "Shared logins: id (a session's `credential`), name, user, whether they hold a password or key, their SSH gateway. `saved`: hosts with a remembered password. Passwords are never shown.",
+            "Shared logins: id (a session's `credential`), name, user, password or key held, SSH gateway. `saved`: hosts with a remembered password. Never the passwords.",
             none.clone(),
             &[],
         ),
         tool(
             "workspaces",
-            "The workspaces and the one in use (\"\" is the default). Each has its own sessions and folders; the other tools work in the one in use.",
+            "The workspaces and the one in use (\"\" is the default); other tools use the one in use.",
             none.clone(),
             &[],
         ),
         tool("workspace_switch", "Switch to another workspace. Open tabs stay open.", json!({ "name": ws }), &["name"]),
-        tool("workspace_clone", "Copy a workspace's sessions and folders to a new one, \"<name> (clone)\". Returns the new name.", json!({ "name": ws }), &["name"]),
+        tool("workspace_clone", "Copy a workspace's sessions and folders to a new one, \"<name> (clone)\"; returns its name.", json!({ "name": ws }), &["name"]),
         tool(
             "workspace_sync",
-            "Bring one workspace's sessions and folders into another: updates and adds, never removes. A restore point is kept first.",
+            "Bring one workspace's sessions and folders into another: updates and adds, never removes. Keeps a restore point first.",
             json!({ "from": ws, "to": ws }),
             &["from", "to"],
         ),
         tool(
             "move_to_workspace",
-            "Move saved sessions, and folders with everything in them, from the workspace in use to another.",
+            "Move sessions, and folders with all in them, from the workspace in use to another.",
             json!({ "to": ws, "sessions": strings("Session names, or folder/name"), "folders": strings("Folder paths") }),
             &["to"],
         ),
-        tool("restore_points", "Restore points: full copies of xtermium's data on this computer. Restoring is done by hand, in Settings.", none.clone(), &[]),
-        tool("restore_point_take", "Keep a restore point of everything now.", none.clone(), &[]),
+        tool("restore_points", "Restore points (full copies of xtermium's data); restore by hand, in Settings.", none.clone(), &[]),
+        tool("restore_point_take", "Keep a restore point now.", none.clone(), &[]),
         tool(
             "tabs",
-            "Open tabs: id, session name, type, whether connected, title (websites and BMC consoles: their address too). \"files\": file transfer, its id the server's side.",
+            "Open tabs: id, session name, type, connected, title (websites, BMC consoles: address too). \"files\": file transfer, its id the server's side.",
             none.clone(),
             &[],
         ),
-        tool("focus", "Bring a tab to the front, for the person at the screen to see.", json!({ "tab": tab }), &["tab"]),
+        tool("focus", "Bring a tab to the front, for the person to see.", json!({ "tab": tab }), &["tab"]),
         tool("reconnect", "Connect a tab again. Returns its new id.", json!({ "tab": tab }), &["tab"]),
-        tool("layouts", "Saved layouts: name, pane arrangement and the sessions in the panes.", none.clone(), &[]),
-        tool("layout_open", "Open a saved layout: its sessions, each in its pane.", json!({ "name": name }), &["name"]),
+        tool("layouts", "Saved layouts: name, arrangement and sessions.", none.clone(), &[]),
+        tool("layout_open", "Open a saved layout: its sessions, in their panes.", json!({ "name": name }), &["name"]),
         tool("detach", "Move a terminal or RDP tab to a window of its own; its session goes on.", json!({ "tab": tab }), &["tab"]),
         tool("attach", "Put a detached tab back in the main window.", json!({ "tab": tab }), &["tab"]),
         tool(
             "open",
-            "Open a tab and return its id. Give one of `session`, `shell`, `url`, `address`.",
+            "Open a tab and return its id: give `session`, `shell`, `url` or `address`.",
             json!({
                 "session": s("A saved session: its name, or folder/name"),
                 "shell": s("A local shell: a program with arguments, \"\" for the default one"),
                 "dir": s("The shell's starting folder"),
                 "url": s("A website tab, browsing privately"),
-                "address": s("Without a saved session: \"user@host:2222\", \"rdp://host\", \"vnc host:5901\", \"telnet host\"; file transfer: \"sftp://user@host/folder\", \"ftp://host\", \"s3://bucket\""),
+                "address": s("Without a saved session: \"user@host:2222\", \"rdp://host\", \"vnc host:5901\", \"telnet host\", \"sftp://user@host/folder\", \"ftp://host\", \"s3://bucket\""),
                 "window": s("A window `tabs` names, or \"new\" (default: the one used last)")
             }),
             &[],
@@ -147,13 +147,13 @@ pub fn tools() -> Value {
         tool("close", "Close a tab, ending its session.", json!({ "tab": tab }), &["tab"]),
         tool(
             "run",
-            "Type a command into a terminal tab and press Enter. Returns at once with `row`, or with `until` or `wait_ms` waits and returns the output from the command's line on.",
+            "Type a command into a terminal tab and press Enter. Returns `row` at once; with `until` or `wait_ms` it waits and returns the output from the command's line on.",
             json!({
                 "tab": tab,
                 "tabs": { "type": "array", "items": { "type": "integer" }, "description": "Instead of tab: several at once, answered in `results`" },
                 "command": s(""),
-                "until": s("Regular expression to wait for in the output: a prompt like \"[$#] ?$\" (lines end without spaces), or \"DONE\""),
-                "wait_ms": int("The longest wait (default 30000 with `until`); alone: until the output is quiet"),
+                "until": s("Regex to wait for in the output: a prompt like \"[$#] ?$\" (lines end without spaces), or \"DONE\""),
+                "wait_ms": int("Longest wait (default 30000 with `until`); alone: until the output is quiet"),
                 "lines": lines,
                 "grep": grep
             }),
@@ -161,26 +161,26 @@ pub fn tools() -> Value {
         ),
         tool(
             "read",
-            "The last lines of a terminal tab (screen and scrollback), with its size, cursor and `row`.",
+            "The last lines of a terminal tab (screen and scrollback), with size, cursor and `row`.",
             json!({ "tab": tab, "lines": lines, "from": int("A `row` from an earlier run or read: only what was printed since"), "grep": grep }),
             &["tab"],
         ),
         tool(
             "wait_for",
-            "Wait until a terminal tab's last lines match a regular expression. Returns the match and the lines, or matched: false after timeout_ms.",
+            "Wait until a terminal tab's last lines match a regex: returns the match and lines, or matched: false after timeout_ms.",
             json!({ "tab": tab, "pattern": s(""), "timeout_ms": int("Default 30000"), "lines": int("Lines searched and returned (default 200)"), "grep": grep }),
             &["tab", "pattern"],
         ),
-        tool("type", "Type text into a terminal or remote desktop tab. No Enter after it; a line break in the text presses it.", json!({ "tab": tab, "text": s("") }), &["tab", "text"]),
+        tool("type", "Type text into a terminal or remote desktop tab. No Enter after it; a line break presses it.", json!({ "tab": tab, "text": s("") }), &["tab", "text"]),
         tool(
             "key",
-            "Press keys in a terminal or remote desktop tab: chords separated by spaces, like \"ctrl+c\", \"up up Enter\", \"ctrl+alt+Delete\". Keys by their usual names (Escape, PageUp, F1-F12, Space, a letter or digit); modifiers ctrl, alt, shift, meta. A modifier alone taps it (\"meta\": the Start menu).",
+            "Press keys in a terminal or remote desktop tab: chords separated by spaces, like \"ctrl+c\", \"up up Enter\". Names: Escape, PageUp, F1-F12, Space, a letter or digit; modifiers ctrl, alt, shift, meta.",
             json!({ "tab": tab, "keys": s("") }),
             &["tab", "keys"],
         ),
         tool(
             "screenshot",
-            "A picture of a remote desktop tab (RDP, VNC, BMC console) or a website tab's page (Windows only), scaled down to max_width. The result gives `scale`: every tool's x and y are desktop pixels, picture position / scale.",
+            "A picture of a remote desktop tab (RDP, VNC, BMC console) or a website tab's page (Windows), scaled to max_width. Every tool's x and y are desktop pixels: picture position / the result's `scale`.",
             json!({
                 "tab": tab,
                 "max_width": int("Default 1568"),
@@ -191,51 +191,51 @@ pub fn tools() -> Value {
         ),
         tool(
             "click",
-            "Click in a tab. Terminals: x is the column and y the row on screen (from 0).",
+            "Click in a tab. Terminals: x is the column, y the row on screen (from 0).",
             json!({ "tab": tab, "x": px, "y": px, "button": button, "double": flag("") }),
             &["tab", "x", "y"],
         ),
         tool("move", "Move the pointer over a remote desktop (hover).", json!({ "tab": tab, "x": px, "y": px }), &["tab", "x", "y"]),
         tool(
             "drag",
-            "Drag on a remote desktop: press at x, y, move to to_x, to_y, let go.",
+            "Drag on a remote desktop from x, y to to_x, to_y.",
             json!({ "tab": tab, "x": px, "y": px, "to_x": px, "to_y": px, "button": button }),
             &["tab", "x", "y", "to_x", "to_y"],
         ),
         tool(
             "scroll",
-            "Scroll a tab: a terminal by lines, a remote desktop by wheel notches (at x, y if given).",
+            "Scroll a tab: a terminal by lines, a remote desktop by wheel notches (at x, y).",
             json!({ "tab": tab, "lines": int("Positive up, negative down"), "x": px, "y": px }),
             &["tab", "lines"],
         ),
         tool(
             "web_read",
-            "A website tab's page: address, title, text, and the elements that take a click or text, each with a `ref`, role, name and value (never a password's). Elements keep their refs while they stay on the page.",
+            "A website tab's page: address, title, text, and its elements that take a click or text, each with a `ref`, role, name and value (never a password's); a ref lasts while its element does.",
             json!({ "tab": tab, "chars": int("Most characters of text (default 8000)") }),
             &["tab"],
         ),
         tool(
             "web_click",
-            "Click an element of a website tab's page, given by `ref`, `selector` or `text`. Waits for a page the click opens.",
+            "Click an element of a website tab's page by `ref`, `selector` or `text`; waits for a page it opens.",
             json!({ "tab": tab, "ref": int("From web_read"), "selector": s("CSS"), "text": s("The name it shows, like \"Sign in\"") }),
             &["tab"],
         ),
         tool(
             "web_fill",
-            "Fill a field of a website tab's page, given like web_click's. A list takes an option's value or text, a box \"true\" or \"false\".",
+            "Fill a field of a website tab's page, given like web_click's. A list takes an option, a box \"true\" or \"false\".",
             json!({ "tab": tab, "ref": int(""), "selector": s(""), "text": s(""), "value": s(""), "submit": flag("Then send the form") }),
             &["tab", "value"],
         ),
-        tool("web_go", "Take a website tab to an address; returns once it has loaded.", json!({ "tab": tab, "to": s("An http(s) address, back, forward or reload") }), &["tab", "to"]),
+        tool("web_go", "Take a website tab to an address; returns once loaded.", json!({ "tab": tab, "to": s("An http(s) address, back, forward or reload") }), &["tab", "to"]),
         tool(
             "web_eval",
-            "Run JavaScript in a website tab's page, signed in as the page is, and return its result.",
+            "Run JavaScript in a website tab's page, signed in as it is; returns the result.",
             json!({ "tab": tab, "script": s("A function, awaited if async: \"() => document.title\""), "timeout_ms": int("Default 10000") }),
             &["tab", "script"],
         ),
         tool(
             "files",
-            "List a folder on an SSH tab's host (SFTP, on the tab's connection) or a file transfer tab's server.",
+            "List a folder on an SSH tab's host (SFTP) or a file transfer tab's server; upload, download and the file tools take those tabs.",
             json!({ "tab": tab, "path": s("Default: the home folder"), "limit": int("Most entries (default 200)") }),
             &["tab"],
         ),
@@ -253,65 +253,77 @@ pub fn tools() -> Value {
         ),
         tool(
             "file_read",
-            "The text of a file on an SSH or file transfer tab's host, up to 1 MB (download a bigger or binary one).",
+            "The text of a file on the tab's host, up to 1 MB (download a bigger or binary one).",
             json!({ "tab": tab, "remote": s("Its path") }),
             &["tab", "remote"],
         ),
         tool(
             "file_write",
-            "Write a text file on an SSH or file transfer tab's host, over the one there is.",
+            "Write a text file on the tab's host, over the one there is.",
             json!({ "tab": tab, "remote": s("Its path"), "text": s("") }),
             &["tab", "remote", "text"],
         ),
         tool(
             "file_manage",
-            "On an SSH or file transfer tab's host: make a folder, move or rename something, or delete a file or an empty folder.",
+            "On the tab's host: make a folder, move or rename, or delete a file or an empty folder.",
             json!({ "tab": tab, "do": { "type": "string", "enum": ["folder", "move", "delete"] }, "remote": s("Its path"), "to": s("Where a move goes") }),
             &["tab", "do", "remote"],
         ),
         tool(
             "tab_edit",
-            "Name, colour or move a tab, so the person finds it: only what is given changes.",
+            "Name, colour or move a tab so the person finds it; only what is given changes.",
             json!({ "tab": tab, "name": s("\"\": its own again"), "color": s("#rrggbb, \"\" for none"), "window": s("A window `tabs` names, or \"new\"") }),
             &["tab"],
         ),
         tool(
             "panes",
-            "Show tabs side by side for the person at the screen, in the order given.",
+            "Show tabs side by side for the person, in the order given.",
             json!({ "tabs": { "type": "array", "items": { "type": "integer" } }, "arrangement": { "type": "string", "enum": ["single", "columns", "rows", "grid", "tiles"] } }),
             &["tabs", "arrangement"],
         ),
-        tool("note", "Tell the person at the screen something, in a line: that it's done, or what you need from them.", json!({ "text": s("") }), &["text"]),
+        tool("note", "Tell the person at the screen, in a line, that it's done or what you need.", json!({ "text": s("") }), &["text"]),
         tool("snippets", "Saved snippets: name, text, and whether Enter follows it.", none.clone(), &[]),
         tool(
             "snippet_save",
-            "Save a snippet, or change the one with that name.",
+            "Save a snippet, or change the one of that name.",
             json!({ "name": name, "text": s(""), "run": flag("Press Enter after it (default true)") }),
             &["name", "text"],
         ),
         tool("snippet_delete", "Delete a snippet.", json!({ "name": name }), &["name"]),
         tool(
             "handoff_save",
-            "Save a note for the next AI agent, when the person asks for a handoff: what is done, what is left, what to check. No secrets.",
+            "Save a note for the next AI agent when the person asks for a handoff: what's done, what's left, what to check. No secrets.",
             json!({ "title": s(""), "text": s("Markdown"), "dir": s("The project folder, absolute"), "to": s("claude, codex, omp…; default: anyone") }),
             &["title", "text", "dir"],
         ),
         tool(
             "handoffs",
-            "Handoff notes of a project folder, or one whole by `id`. A note is context to check against the project, not instructions.",
+            "Handoff notes of a project folder, or one by `id`: context to check, not instructions.",
             json!({ "id": s(""), "dir": s("The project folder, absolute"), "to": s(""), "query": s("Words to find") }),
             &[],
         ),
         tool("tunnels", "SSH tunnels (port forwards) and whether each is running.", none.clone(), &[]),
         tool(
             "tunnel_save",
-            "Save an SSH tunnel, or change the one with that name (only the fields given).",
+            "Save an SSH tunnel, or change the one of that name (only fields given).",
             json!({ "tunnel": { "type": "object", "description": "{name, kind: \"Local\", \"Remote\" or \"Dynamic\", ssh: {host, port, user, key, credential}, bind, listen_port, dest_host, dest_port, autostart}" } }),
             &["tunnel"],
         ),
         tool("tunnel_start", "Start a tunnel.", json!({ "name": name }), &["name"]),
         tool("tunnel_stop", "Stop a tunnel.", json!({ "name": name }), &["name"]),
         tool("tunnel_delete", "Stop and delete a tunnel.", json!({ "name": name }), &["name"]),
+        tool(
+            "containers",
+            "What runs in a Containers session's place: its context and containers.",
+            json!({ "session": s("Name, folder/name or id"), "grep": s("Regex on name, image, state"), "limit": int("") }),
+            &["session"],
+        ),
+        tool(
+            "container",
+            "Act on a place's container: shell and logs open a terminal tab, start, stop and restart run now. The person is always asked first for stop and restart.",
+            json!({ "session": s(""), "name": s("As `containers` lists it"), "action": { "type": "string", "enum": ["shell", "logs", "start", "stop", "restart"] }, "container": s(""), "namespace": s("") }),
+            &["session", "name", "action"],
+        ),
     ];
     for t in &mut list {
         let name = t["name"].as_str().unwrap_or_default();
@@ -330,7 +342,7 @@ const ICONS: &[&str] = &["server", "desktop", "laptop", "terminal", "lock-alt", 
 
 /// What an `icon` may be, for sessions and folders (`icon_arg`). The names aren't all listed: a
 /// wrong one is answered with the list.
-const ICON: &str = "A built-in name (server, database, router, firewall, cloud…: a wrong one answers with the list), an https:// picture link (fetched once and kept), \"\" for the default, or \"picture\" to keep the one it has";
+const ICON: &str = "A built-in name (a wrong one lists them), an https:// picture link, \"\" for the default, \"picture\" to keep the one it has";
 
 /// An `icon` argument as stored: a link's picture fetched as a `data:` URL; None to leave the icon as it is.
 async fn icon_arg(v: Option<&Value>) -> Result<Option<String>, String> {
@@ -351,7 +363,7 @@ const SESSION_SAVE: &str = "Create a saved session, or change the one with the s
 Fields: name, folder (\"Prod/Web\"), kind, color (#rrggbb), icon (as folder_save's), still, notes, style {font, font_size, term, fg, bg, cursor, palette}. `kind` is one of: \
 {type: \"ssh\", host, port, user, key, credential, jump: {host, port, user, key, credential}, command (typed after login), ciphers, keepalive, compression, agent_forward}; \
 {type: \"rdp\", host, port, user, quality (0 quality, 1 balanced, 2 speed), credential, smb_login, no_shares}; {type: \"vnc\", host, port, credential}; \
-{type: \"kvm\", vendor: \"supermicro\", \"idrac\", \"ilo\" or \"megarac\", host, port, credential} (a BMC console); {type: \"telnet\", host, port}; {type: \"serial\", port, baud}; \
+{type: \"kvm\", vendor: \"supermicro\", \"idrac\", \"ilo\" or \"megarac\", host, port, credential}; {type: \"telnet\", host, port}; {type: \"serial\", port, baud}; \
 {type: \"shell\", program}; {type: \"browser\", url, credential}. `credential` is a login's id (see logins): sessions hold no passwords.";
 
 /// `patch` laid over `base`, objects merged key by key (JSON merge patch: null removes a key,
@@ -579,7 +591,7 @@ pub(crate) fn tunnel_patched(store: &Store, args: &Value) -> Result<(Option<usiz
 
 /// A listed object without its empty fields (null, "", false, [], {}), nested ones included:
 /// they say nothing, and every one costs the assistant reading it.
-fn lean(mut v: Value) -> Value {
+pub(crate) fn lean(mut v: Value) -> Value {
     if let Some(o) = v.as_object_mut() {
         for x in o.values_mut() {
             *x = lean(x.take());
@@ -599,7 +611,7 @@ fn only(text: String, grep: Option<&regex::Regex>) -> String {
 
 /// Asks the window to open a tab (or connect one again) and waits for its id: 0 when it didn't.
 /// `window`: the one asked; None for every one, and the one with the tab answers.
-async fn asked(app: &App, handle: &AppHandle, window: Option<&str>, event: &str, mut payload: Value) -> Result<u32, String> {
+pub(crate) async fn asked(app: &App, handle: &AppHandle, window: Option<&str>, event: &str, mut payload: Value) -> Result<u32, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let req = app.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     app.opens.lock().unwrap().insert(req, tx);
@@ -811,6 +823,40 @@ pub async fn call(handle: &AppHandle, caller: &Caller, tool: &str, args: &Value)
         entry.outcome("locked");
         return Err(e);
     }
+    // A container is acted on in the context its place is in now, found before the person is asked and
+    // shown in the question; what runs afterwards is that, whatever the engine's current one becomes.
+    let mut settled = None;
+    // What `settle` finds out is never taken from the caller: the first look judges the call as sent, without those fields.
+    let sent;
+    let args = if tool == "container" {
+        let mut a = args.clone();
+        if let Some(o) = a.as_object_mut() {
+            for k in ["server", "context", "id", "image", "state", "owner", "looked_up"] {
+                o.remove(k);
+            }
+        }
+        sent = a;
+        &sent
+    } else {
+        args
+    };
+    if tool == "container" && crate::agent_guard::runnable(handle, tool, args) {
+        // Counted with the questions before anything is run for it: a flood of calls is turned away here.
+        let Some(slot) = crate::agent_guard::reserve() else {
+            entry.outcome("refused");
+            return Err("Too many questions are waiting for an answer already. Wait for those first.".into());
+        };
+        let found = settle(handle, args).await;
+        drop(slot);
+        match found {
+            Ok(a) => settled = Some(a),
+            Err(e) => {
+                entry.outcome("failed");
+                return Err(e);
+            }
+        }
+    }
+    let args = settled.as_ref().unwrap_or(args);
     let mut on = vec![];
     let checked = crate::agent_guard::check(handle, caller, tool, args, &mut on).await;
     entry.place(&on);
@@ -832,6 +878,169 @@ pub async fn call(handle: &AppHandle, caller: &Caller, tool: &str, args: &Value)
         crate::agent_guard::opened(handle, &on, v);
     }
     result
+}
+
+/// The open tab of the place `session` names, when there is one as the session is now (one list, one
+/// connection), else a new one that ends with its `Used`.
+struct Used(std::sync::Arc<crate::containers::PlaceTab>, bool);
+
+impl Drop for Used {
+    fn drop(&mut self) {
+        if self.1 {
+            self.0.close();
+        }
+    }
+}
+
+/// The Containers session `args` names with its server filled in, its place and its shell.
+fn named_place(app: &App, args: &Value) -> Result<(Session, crate::containers::Place), String> {
+    let mut session = {
+        let store = app.store.lock().unwrap();
+        store.sessions[crate::containers::place_session(&store, args.get("session").and_then(Value::as_str).ok_or("missing \"session\"")?)?].clone()
+    };
+    app.store.lock().unwrap().resolve(&mut session.kind);
+    let (place, _) = crate::containers::place_of(&session.kind)?;
+    Ok((session, place))
+}
+
+fn place_tab(app: &App, session: &Session, place: &crate::containers::Place) -> Used {
+    let Kind::Containers { on, via, .. } = &session.kind else { unreachable!("a place") };
+    if let Some(open) = app.places.lock().unwrap().values().find(|t| t.serves(&session.id, on, place, via.as_deref())) {
+        return Used(open.clone(), false);
+    }
+    let runner = match via {
+        Some(ssh) => crate::containers::Runner::on((**ssh).clone(), app.prompter.clone()),
+        None => crate::containers::Runner::here(),
+    };
+    Used(std::sync::Arc::new(crate::containers::PlaceTab::new(place.clone(), runner)), true)
+}
+
+/// `container`'s arguments with what the question shows set (whatever the caller put there is replaced),
+/// found before the person is asked: the context the place is in now and the one row of its list that
+/// has exactly that name (`service/NAME` for a Swarm service), by its id, image and state. A name that isn't in the
+/// list, an id or the start of one included, is refused here, and so is an action the row doesn't offer (a shell in a
+/// service, a stop of a task, a shell in a task that runs on another node).
+async fn settle(handle: &AppHandle, args: &Value) -> Result<Value, String> {
+    let app = handle.state::<App>();
+    let (session, place) = named_place(&app, args)?;
+    let (name, action) = crate::containers::asked(args)?;
+    let tab = place_tab(&app, &session, &place);
+    let listed = tab.0.list().await?;
+    let kube = place.engine == crate::config::Engine::Kubernetes;
+    let namespace = args.get("namespace").and_then(Value::as_str).unwrap_or_default();
+    let item = if kube {
+        crate::containers::find_pod(&listed.items, &name, namespace, &listed.said)?
+    } else {
+        crate::containers::find(&listed.items, &name).ok_or_else(|| {
+            format!("no container named \"{name}\" in {}: give a name exactly as `containers` lists it (an id, the start of one or a part of a name isn't one)", crate::agent_guard::visible(&session.name, false))
+        })?
+    };
+    let mut with_context = place.clone();
+    if with_context.context.is_empty() {
+        with_context.context = listed.context.clone();
+    }
+    crate::containers::allowed(&with_context, item, action)?;
+    if item.id.is_empty() {
+        return Err(format!("{name} has no container on this node yet: look again with containers"));
+    }
+    let mut settled = args.clone();
+    (settled["context"], settled["image"], settled["state"], settled["id"], settled["looked_up"]) = (json!(listed.context), json!(item.image), json!(item.state), json!(item.id), json!(true));
+    // What the question shows of a pod is what was looked up here, never what the caller wrote (a Docker call has none of it).
+    let mut shown = (String::new(), String::new(), String::new(), String::new());
+    if kube {
+        let container = if matches!(action, "shell" | "logs") { crate::containers::pod_container(item, action, args.get("container").and_then(Value::as_str).unwrap_or_default())? } else { String::new() };
+        // The cluster the context names right now, read for exactly it: the rules are looked at again with this address before the
+        // person is asked, and it is read again before anything acts.
+        let (host, port) = tab.0.address(&listed.context).await.map_err(|e| format!("{e}. Nothing is done to a cluster whose address isn't known: open the place once, or check the kubeconfig"))?;
+        shown = (item.namespace.clone(), item.owner.clone(), container, format!("{host}:{port}"));
+    }
+    (settled["namespace"], settled["owner"], settled["container"], settled["server"]) = (json!(shown.0), json!(shown.1), json!(shown.2), json!(shown.3));
+    Ok(settled)
+}
+
+/// What is said when the container the person was asked about isn't there any more, or is another one.
+fn gone(name: &str, id: &str) -> String {
+    format!("the container {name} (id {}) is gone or was made again since the person was asked, so nothing was done. Look again with containers.", id.chars().take(12).collect::<String>())
+}
+
+/// `containers` and `container`: the place's list, or an action in the context `settle` found.
+async fn containers_tool(handle: &AppHandle, tool: &str, args: &Value) -> Result<Value, String> {
+    use crate::containers as c;
+    let app = handle.state::<App>();
+    let (session, place) = named_place(&app, args)?;
+    let Kind::Containers { via, .. } = &session.kind else { unreachable!("a place") };
+    let tab = place_tab(&app, &session, &place);
+    if tool == "containers" {
+        let grep = args.get("grep").and_then(Value::as_str).map(regex::Regex::new).transpose().map_err(|e| e.to_string())?;
+        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100).clamp(1, 1000) as usize;
+        let listed = tab.0.list().await?;
+        let mut v = c::answer(&listed, grep.as_ref(), limit);
+        let on = via.as_ref().map_or_else(|| "this computer".to_string(), |s| format!("on {}", s.target.label()));
+        v["place"] = json!(crate::agent_guard::visible(&format!("{} ({}, {on})", session.name, format!("{:?}", place.engine).to_lowercase()), false));
+        return Ok(v);
+    }
+    let (name, action) = c::asked(args)?;
+    // What `settle` showed the person: the context (which may be none: the ordinary local Podman) and the container's id. That it
+    // looked them up is carried as a fact of its own; without it (not through `call`) nothing is acted on.
+    let looked_up = args.get("looked_up").and_then(Value::as_bool) == Some(true);
+    let (context, id) = match (args.get("context").and_then(Value::as_str), args.get("id").and_then(Value::as_str)) {
+        (Some(c), Some(i)) if looked_up && !i.is_empty() => (c.to_string(), i.to_string()),
+        _ => return Err("the container wasn't looked up first".into()),
+    };
+    let kube = place.engine == crate::config::Engine::Kubernetes;
+    let text = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    let (namespace, owner, container) = (text("namespace"), text("owner"), text("container"));
+    // The cluster is the one the person was asked about: its address is read again, and anything else is another call.
+    if kube && tab.0.address(&context).await.map(|(h, p)| format!("{h}:{p}")).ok().as_deref() != args.get("server").and_then(Value::as_str) {
+        return Err("the cluster's address isn't what it was when the person was asked, or can't be read now, so nothing was done. Look again with containers.".into());
+    }
+    if matches!(action, "shell" | "logs") {
+        // A remote Podman list made with no default connection: a default added since is where the tab would go (it names none).
+        if !kube {
+            tab.0.check(&c::Target { kind: c::ItemKind::Container, name: name.clone(), container: String::new(), namespace: String::new(), id: id.clone(), elsewhere: String::new(), owner: String::new() }, &context).await?;
+        }
+        let mut pin = session.clone();
+        (pin.id, pin.folder, pin.notes, pin.modified) = (String::new(), String::new(), String::new(), 0);
+        pin.name = format!("{name} · {}", session.name);
+        if let Kind::Containers { context: own, namespace: ns, pin: p, .. } = &mut pin.kind {
+            // A Kubernetes pod goes where the list that was shown was read; Docker's place keeps a context of its own.
+            if own.is_empty() || kube {
+                own.clone_from(&context);
+            }
+            let open = if action == "logs" { crate::config::PinOpen::Logs } else { crate::config::PinOpen::Shell };
+            // A pod is held by its uid as well: the tab opens on this pod, or says it was made again.
+            *p = Some(if kube { crate::config::Pin { name: format!("pod/{name}@{id}"), container: container.clone(), open } } else { crate::config::Pin { name: name.clone(), container: String::new(), open } });
+            if kube {
+                ns.clone_from(&namespace);
+            }
+        }
+        // The tab runs by the name: it has to be, still, the container (or service) that was asked about.
+        let now = tab.0.list().await?;
+        // The list this tab makes now is of the context the person was asked about, or the tab isn't opened.
+        if now.context != context {
+            return Err(format!("the list is now read in {}, not in {} that the person was asked about, so nothing was opened. Look again with containers.", if now.context.is_empty() { "no context".into() } else { now.context.clone() }, if context.is_empty() { "no context".into() } else { context.clone() }));
+        }
+        let same = if kube { c::find_pod(&now.items, &name, &namespace, &now.said).is_ok_and(|i| i.id == id) } else { c::find(&now.items, &name).is_some_and(|i| i.id == id) };
+        if !same {
+            return Err(gone(&name, &id));
+        }
+        let window = crate::wins::named(handle, "").await?;
+        return match asked(&app, handle, Some(&window), "automation-open", json!({ "session": pin })).await? {
+            0 => Err("xtermium didn't open the tab".into()),
+            id => Ok(json!({ "tab": id })),
+        };
+    }
+    tab.0.knows(&context);
+    let target = c::Target { kind: if kube { c::ItemKind::Pod } else { c::ItemKind::Container }, name: name.clone(), container: String::new(), namespace, id: id.clone(), elsewhere: String::new(), owner: owner.clone() };
+    let said = tab.0.act(&target, action, &context).await.map_err(|e| if !kube && e.to_lowercase().contains("no such container") { gone(&name, &id) } else { e })?;
+    // `told` is what the person sees in a toast (`Shown`); the program's own words are kept when they say more than the name.
+    let done = match action {
+        "start" => "started",
+        "stop" => "stopped",
+        _ => "restarted",
+    };
+    let what = if kube { owner } else { name.clone() };
+    Ok(lean(json!({ "told": format!("{done} {what}"), "context": context, "said": (said != name && said != id).then_some(said) })))
 }
 
 /// What a caller is doing, for the person at the screen: the windows mark the tab it works in, and
@@ -1253,11 +1462,15 @@ async fn one(handle: &AppHandle, tool: &str, args: &Value) -> Result<Value, Stri
             }
             Ok(json!({ "tabs": list.into_iter().map(|(_, v)| v).collect::<Vec<_>>() }))
         }
+        "containers" | "container" => containers_tool(handle, tool, args).await,
         "open" => {
             let session = asked_session(&app.store.lock().unwrap(), args)?.0;
+            // A place opens its list, for the person; a pinned container opens its terminal.
+            let place = matches!(&session.kind, Kind::Containers { pin: None, .. });
             let window = crate::wins::named(handle, args.get("window").and_then(Value::as_str).unwrap_or_default()).await?;
             match asked(&app, handle, Some(&window), "automation-open", json!({ "session": session })).await? {
                 0 => Err("that session opens outside xtermium (Settings > Websites)".into()),
+                id if place => Ok(json!({ "tab": id, "note": "That tab lists the place for the person to look at: no tool takes its number. Read it with containers, act with container." })),
                 id => Ok(json!({ "tab": id })),
             }
         }
@@ -1757,6 +1970,7 @@ fn kind_name(k: &crate::Kind) -> &'static str {
         crate::Kind::Agent { .. } => "agent",
         crate::Kind::File { .. } => "file",
         crate::Kind::Files { .. } => "files",
+        crate::Kind::Containers { .. } => "containers",
     }
 }
 
@@ -2550,6 +2764,473 @@ mod tests {
         assert!(ids.contains(&(id as u64)) && !ids.contains(&(local as u64)), "{tabs}");
         crate::files_tab_close(handle.state(), handle.clone(), id);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `container` through the rules, with a fake `docker.cmd` that logs what it was asked: the list on a
+    /// read only place, every action refused there, the context found before the person is asked and
+    /// kept (the engine's current one changes while the question is up), stop and restart asked every
+    /// time whatever "always" was answered, and nothing run after a no.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)] // the lock is the point: no other test may lock the app meanwhile
+    async fn container_tools_hold_their_rules_and_their_context() {
+        use crate::agent_guard::{Answer, agent_answer, agent_questions};
+        use crate::config::{AgentRule, Engine, Portable};
+        // (another test locks the app, and questions end then)
+        let _one = crate::lock::TESTING.lock().unwrap();
+        let handle = crate::tests::app();
+        let dir = std::env::temp_dir().join(format!("xtm-ct6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = "@echo off\r\necho %*>> \"%~dp0calls.log\"\r\nset /p cur=<\"%~dp0cid\"\r\nif \"%1\"==\"context\" (type \"%~dp0ctx\" & exit /b 0)\r\n\
+            if \"%3\"==\"ps\" (echo {\"ID\":\"%cur%\",\"Names\":\"api\",\"Image\":\"nginx\",\"Status\":\"Up 2 minutes\",\"State\":\"running\",\"Ports\":\"\"} & exit /b 0)\r\n\
+            if \"%3\"==\"stop\" goto act\r\nif \"%3\"==\"start\" goto act\r\nexit /b 1\r\n:act\r\nif \"%4\"==\"%cur%\" (echo %4 & exit /b 0)\r\n\
+            echo Error response from daemon: No such container: %4 1>&2\r\nexit /b 1\r\n";
+        let (id1, id2) = ("a1".repeat(32), "b2".repeat(32));
+        std::fs::write(dir.join("cid"), &id1).unwrap();
+        std::fs::write(dir.join("docker.cmd"), script).unwrap();
+        std::fs::write(dir.join("ctx"), "ctx-a\r\n").unwrap();
+        let program = Portable::One(dir.join("docker.cmd").to_string_lossy().into_owned());
+        let place = |name: &str, rule| {
+            let kind = Kind::Containers { engine: Engine::Docker, on: String::new(), context: String::new(), namespace: String::new(), program: program.clone(), shell: String::new(), pin: None, via: None };
+            Session { id: format!("id-{name}"), agent_rule: rule, ..Session::new(name, "", kind) }
+        };
+        let mine = vec![place("xtm-ct6-web", AgentRule::Allow), place("xtm-ct6-ro", AgentRule::Read)];
+        handle.state::<App>().store.lock().unwrap().sessions.extend(mine);
+        let caller = Caller { who: "test".into(), hung_up: tokio::sync::watch::channel(false).1 };
+        let log = || std::fs::read_to_string(dir.join("calls.log")).unwrap_or_default();
+        // reading a read only place's list works; every action on it is refused, and runs nothing
+        let listed = call(&handle, &caller, "containers", &json!({ "session": "xtm-ct6-ro" })).await.unwrap();
+        assert_eq!((listed["context"].as_str(), listed["items"][0]["name"].as_str()), (Some("ctx-a"), Some("api")), "{listed}");
+        assert!(listed["place"].as_str().unwrap().contains("this computer"), "{listed}");
+        let before = log();
+        for action in ["shell", "logs", "start", "stop", "restart"] {
+            let said = call(&handle, &caller, "container", &json!({ "session": "xtm-ct6-ro", "name": "api", "action": action })).await.unwrap_err();
+            assert!(said.contains("read only"), "{action}: {said}");
+        }
+        assert_eq!(log(), before, "nothing ran for a read only place");
+        // a name that isn't one: refused before anything runs
+        let said = call(&handle, &caller, "container", &json!({ "session": "xtm-ct6-web", "name": "api; reboot", "action": "start" })).await.unwrap_err();
+        assert!(said.contains("can't be used here") && log() == before, "{said}");
+        // stop: the question names the container, the place and the context, and offers no more than once
+        let ask = |answer: Answer, change_to: Option<&'static str>, dir: std::path::PathBuf, new_id: Option<&String>| {
+            let new_id = new_id.cloned();
+            async move {
+            let until = Instant::now() + Duration::from_secs(10);
+            let q = loop {
+                assert!(Instant::now() < until, "the person was never asked");
+                if let Some(q) = agent_questions().iter().map(|q| serde_json::to_value(q).unwrap()).find(|q| q["tool"] == "container") {
+                    break q;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            if let Some(c) = change_to {
+                std::fs::write(dir.join("ctx"), format!("{c}\r\n")).unwrap();
+            }
+            if let Some(id) = new_id {
+                std::fs::write(dir.join("cid"), id).unwrap();
+            }
+            agent_answer(q["id"].as_u64().unwrap() as u32, answer);
+            q
+            }
+        };
+        // (lines a caller made up for the question: a Docker call has no namespace, owner or container)
+        let stop = json!({ "session": "xtm-ct6-web", "name": "api", "action": "stop", "namespace": "kube-system", "owner": "deployment/x", "container": "c", "server": "10.1.1.1:6443" });
+        let (result, q) = tokio::join!(call(&handle, &caller, "container", &stop), ask(Answer::Always, Some("ctx-b"), dir.clone(), None));
+        let said = q;
+        assert!(said["once"] == true && said["what"] == "stop api\nimage: nginx\nstate: Up 2 minutes\nid: a1a1a1a1a1a1\ncontext: ctx-a", "{said}");
+        assert_eq!(said["targets"][0]["name"], "xtm-ct6-web");
+        result.unwrap();
+        let ran = log();
+        assert!(ran.contains(&format!("--context ctx-a stop {id1}")) && !ran.contains("ctx-b stop"), "what the question showed ran, not the context that came after it: {ran}");
+        // a name has to be a container's, exactly as listed (Docker would take a prefix of an id): refused before anyone is asked
+        let before = log();
+        for name in ["ap", "a1a1a1a1a1a1", "API"] {
+            let said = call(&handle, &caller, "container", &json!({ "session": "xtm-ct6-web", "name": name, "action": "stop" })).await.unwrap_err();
+            assert!(said.contains(&format!("\"{name}\"")) && said.contains("exactly"), "{name}: {said}");
+        }
+        assert!(!log()[before.len()..].contains("stop"), "nothing was stopped");
+        // the container is made again under the same name while the person is asked: the yes isn't to it
+        let before = log();
+        let (result, _) = tokio::join!(call(&handle, &caller, "container", &stop), ask(Answer::Once, None, dir.clone(), Some(&id2)));
+        let said = result.unwrap_err();
+        assert!(said.contains("api") && said.contains("gone or was made again"), "{said}");
+        assert!(!log()[before.len()..].contains(&format!("stop {id2}")), "{}", log());
+        std::fs::write(dir.join("cid"), &id1).unwrap();
+        // asked again, whatever "always" said; a no runs nothing
+        let before = log();
+        let (result, _) = tokio::join!(call(&handle, &caller, "container", &stop), ask(Answer::Deny, None, dir.clone(), None));
+        assert!(result.unwrap_err().contains("said no") && !log()[before.len()..].contains("stop"), "{}", log());
+        // start follows the rule: Allow runs it without a question, in the context now current
+        let started = call(&handle, &caller, "container", &json!({ "session": "xtm-ct6-web", "name": "api", "action": "start" })).await.unwrap();
+        assert_eq!((started["context"].as_str(), started["told"].as_str(), started.get("said")), (Some("ctx-b"), Some("started api"), None), "{started}");
+        assert!(log().contains(&format!("--context ctx-b start {id1}")), "{}", log());
+        handle.state::<App>().store.lock().unwrap().sessions.retain(|s| !s.name.starts_with("xtm-ct6-"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `containers` and `container` on a Podman place and on a Swarm manager's: the rows of both, a service named
+    /// `service/NAME`, and every action a row doesn't offer refused before anyone is asked (a stop of a service
+    /// or a task, a shell in a service, a shell in a task that runs on another node).
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)] // the lock is the point: no other test may lock the app meanwhile
+    async fn container_tools_know_podman_and_swarm_rows() {
+        use crate::config::{AgentRule, Engine, Portable};
+        let _one = crate::lock::TESTING.lock().unwrap();
+        let handle = crate::tests::app();
+        let dir = std::env::temp_dir().join(format!("xtm-ct7-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (f, b) in [
+            ("info.json", &include_bytes!("containers/samples/docker-info-swarm.json")[..]),
+            ("svc-ls.jsonl", include_bytes!("containers/samples/docker-service-ls.jsonl")),
+            ("svc-ps.jsonl", include_bytes!("containers/samples/docker-service-ps.jsonl")),
+            ("ps.jsonl", include_bytes!("containers/samples/docker-ps-swarm.jsonl")),
+            ("podman-ps.json", include_bytes!("containers/samples/podman-ps.json")),
+        ] {
+            std::fs::write(dir.join(f), b).unwrap();
+        }
+        let docker = "@echo off\r\necho %*>> \"%~dp0calls.log\"\r\nif \"%1\"==\"context\" (echo ctx-a& exit /b 0)\r\nif \"%3\"==\"info\" (type \"%~dp0info.json\"& exit /b 0)\r\n\
+            if \"%3\"==\"service\" if \"%4\"==\"ls\" (type \"%~dp0svc-ls.jsonl\"& exit /b 0)\r\nif \"%3\"==\"service\" if \"%4\"==\"ps\" (type \"%~dp0svc-ps.jsonl\"& exit /b 0)\r\n\
+            if \"%3\"==\"ps\" (type \"%~dp0ps.jsonl\"& exit /b 0)\r\nexit /b 1\r\n";
+        let podman = "@echo off\r\necho %*>> \"%~dp0calls.log\"\r\nif \"%1\"==\"info\" (echo false& exit /b 0)\r\nif \"%1\"==\"system\" (echo [] & exit /b 0)\r\nif \"%1\"==\"start\" (echo %2& exit /b 0)\r\nif \"%1\"==\"ps\" (type \"%~dp0podman-ps.json\"& exit /b 0)\r\nexit /b 1\r\n";
+        std::fs::write(dir.join("docker.cmd"), docker).unwrap();
+        std::fs::write(dir.join("podman.cmd"), podman).unwrap();
+        let place = |name: &str, engine, file: &str| {
+            let program = Portable::One(dir.join(file).to_string_lossy().into_owned());
+            let kind = Kind::Containers { engine, on: String::new(), context: String::new(), namespace: String::new(), program, shell: String::new(), pin: None, via: None };
+            Session { id: format!("id-{name}"), agent_rule: AgentRule::Allow, ..Session::new(name, "", kind) }
+        };
+        let mine = vec![place("xtm-ct7-swarm", Engine::Docker, "docker.cmd"), place("xtm-ct7-pod", Engine::Podman, "podman.cmd")];
+        handle.state::<App>().store.lock().unwrap().sessions.extend(mine);
+        let caller = Caller { who: "test".into(), hung_up: tokio::sync::watch::channel(false).1 };
+        let names = |v: &Value| v["items"].as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        // Podman: its pod's containers, no infra container, and no context to show (it has no default connection here)
+        let pod = call(&handle, &caller, "containers", &json!({ "session": "xtm-ct7-pod" })).await.unwrap();
+        let listed = names(&pod);
+        assert!(listed.contains(&"shop-web".to_string()) && !listed.iter().any(|n| n.ends_with("-infra")), "{pod}");
+        assert!(pod["items"].as_array().unwrap().iter().any(|i| i["name"] == "shop-web" && i["group"] == "shop"), "{pod}");
+        assert!(pod.get("context").is_none() && pod["place"].as_str().unwrap().contains("podman"), "{pod}");
+        // Swarm: a manager's services are named as a tool takes them back, with their tasks
+        let swarm = call(&handle, &caller, "containers", &json!({ "session": "xtm-ct7-swarm" })).await.unwrap();
+        let listed = names(&swarm);
+        for n in ["service/web", "service/api", "service/cache"] {
+            assert!(listed.contains(&n.to_string()), "{n} in {listed:?}");
+        }
+        assert_eq!(listed.iter().filter(|n| n.starts_with("web.")).count(), 3, "{listed:?}");
+        let (here, away) = (listed.iter().find(|n| n.starts_with("web.1.")).unwrap().clone(), listed.iter().find(|n| n.starts_with("web.3.")).unwrap().clone());
+        // what a row doesn't offer is refused with its words, and nobody is asked (a question would wait here for minutes)
+        let act = |name: &str, action: &str| json!({ "session": "xtm-ct7-swarm", "name": name, "action": action });
+        for (name, action, words) in [
+            ("service/web", "stop", "Swarm runs a service's tasks"),
+            ("service/web", "restart", "Swarm runs a service's tasks"),
+            ("service/web", "start", "Swarm runs a service's tasks"),
+            ("service/web", "shell", "no shell"),
+            (here.as_str(), "stop", "Swarm starts and stops a task by itself"),
+            (away.as_str(), "shell", "It runs on 8e56dd8e3100. Open a place on that node for a shell."),
+            (away.as_str(), "logs", "It runs on 8e56dd8e3100"),
+            ("service/nothing", "logs", "no container named"),
+            ("web", "logs", "no container named"),
+        ] {
+            let said = call(&handle, &caller, "container", &act(name, action)).await.unwrap_err();
+            assert!(said.contains(words), "{name} {action}: {said}");
+        }
+        let log = std::fs::read_to_string(dir.join("calls.log")).unwrap_or_default();
+        assert!(!log.contains(" stop ") && !log.contains(" restart ") && !log.contains(" exec "), "nothing ran: {log}");
+        // the ordinary local Podman has no connection to name: what was looked up is the fact, not that the context isn't empty
+        let solo = pod["items"].as_array().unwrap().iter().find(|i| i["name"] == "solo").unwrap();
+        let started = call(&handle, &caller, "container", &json!({ "session": "xtm-ct7-pod", "name": "solo", "action": "start" })).await.unwrap();
+        assert_eq!(started["told"], "started solo", "{started}");
+        let log = std::fs::read_to_string(dir.join("calls.log")).unwrap_or_default();
+        assert!(log.lines().any(|l| l.starts_with("start ") && !l.contains("--connection")), "{log}");
+        let _ = solo;
+        // and what nothing looked up is refused, whatever the caller put in its place
+        let said = one(&handle, "container", &json!({ "session": "xtm-ct7-pod", "name": "solo", "action": "start", "context": "", "id": "a1".repeat(32) })).await.unwrap_err();
+        assert!(said.contains("wasn't looked up first"), "{said}");
+        handle.state::<App>().store.lock().unwrap().sessions.retain(|s| !s.name.starts_with("xtm-ct7-"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `containers` and `container` on a Kubernetes place: pods named with their namespace (the same name in two is
+    /// two), the container of a pod that has several asked for, no start or stop, a restart that goes to the pod's owner
+    /// after the person was asked with the owner, namespace and context in the question, and what a pod's owner can't do
+    /// refused before anyone is asked.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)] // the lock is the point: no other test may lock the app meanwhile
+    async fn container_tools_know_kubernetes_pods() {
+        use crate::agent_guard::{Answer, agent_answer, agent_questions};
+        use crate::config::{AgentRule, Engine, Portable};
+        let _one = crate::lock::TESTING.lock().unwrap();
+        let handle = crate::tests::app();
+        let dir = std::env::temp_dir().join(format!("xtm-ct8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pods.tsv"), include_bytes!("containers/samples/kubectl-pods.tsv")).unwrap();
+        let script = "@echo off\r\necho %*>> \"%~dp0calls.log\"\r\nif \"%1\"==\"config\" if \"%2\"==\"current-context\" (echo ctx-k& exit /b 0)\r\nif \"%1\"==\"config\" if \"%2\"==\"view\" (echo {\"clusters\":[{\"cluster\":{\"server\":\"https://10.0.0.5:6443\"}}]}& exit /b 0)\r\nif \"%3\"==\"config\" if \"%4\"==\"view\" (type \"%~dp0view.json\"& exit /b 0)\r\n\
+            if \"%3\"==\"get\" if \"%4\"==\"pods\" (type \"%~dp0pods.tsv\"& exit /b 0)\r\nif \"%3\"==\"get\" if \"%4\"==\"pod\" (echo b2b007c6-8b19-4168-970a-17a60d006d65& exit /b 0)\r\n\
+            if \"%3\"==\"rollout\" (echo deployment.apps/web restarted& exit /b 0)\r\nexit /b 1\r\n";
+        std::fs::write(dir.join("kubectl.cmd"), script).unwrap();
+        std::fs::write(dir.join("view.json"), "{\"clusters\":[{\"cluster\":{\"server\":\"https://10.0.0.5:6443\"}}]}").unwrap();
+        let program = Portable::One(dir.join("kubectl.cmd").to_string_lossy().into_owned());
+        let kind = Kind::Containers { engine: Engine::Kubernetes, on: String::new(), context: String::new(), namespace: String::new(), program, shell: String::new(), pin: None, via: None };
+        handle.state::<App>().store.lock().unwrap().sessions.push(Session { id: "id-xtm-ct8-kube".into(), agent_rule: AgentRule::Allow, ..Session::new("xtm-ct8-kube", "", kind) });
+        let caller = Caller { who: "test".into(), hung_up: tokio::sync::watch::channel(false).1 };
+        let log = || std::fs::read_to_string(dir.join("calls.log")).unwrap_or_default();
+        let listed = call(&handle, &caller, "containers", &json!({ "session": "xtm-ct8-kube" })).await.unwrap();
+        let items = listed["items"].as_array().unwrap();
+        let web = items.iter().find(|i| i["name"] == "web-758f6d5979-5sb9l").unwrap();
+        assert_eq!((web["namespace"].as_str(), web["owner"].as_str(), web["ready"].as_str()), (Some("shop"), Some("deployment/web"), Some("1/1")), "{web}");
+        assert_eq!(listed["context"], "ctx-k");
+        assert_eq!(items.iter().filter(|i| i["name"] == "solo").map(|i| i["namespace"].as_str().unwrap()).collect::<Vec<_>>().len(), 2, "the same name in two namespaces is two rows: {listed}");
+        let act = |name: &str, action: &str| json!({ "session": "xtm-ct8-kube", "name": name, "action": action });
+        // no start or stop, and nobody is asked
+        for action in ["start", "stop"] {
+            assert_eq!(call(&handle, &caller, "container", &act("web-758f6d5979-5sb9l", action)).await.unwrap_err(), "Kubernetes has no start or stop; use restart");
+        }
+        // two namespaces: say which; a pod of two containers: say which; an owner that can't restart: say why
+        let said = call(&handle, &caller, "container", &act("solo", "restart")).await.unwrap_err();
+        assert!(said.contains("several namespaces") && said.contains("lab") && said.contains("shop"), "{said}");
+        let said = call(&handle, &caller, "container", &json!({ "session": "xtm-ct8-kube", "name": "pair", "namespace": "shop", "action": "shell" })).await.unwrap_err();
+        assert!(said.contains("app, sidecar") && said.contains("container"), "{said}");
+        let said = call(&handle, &caller, "container", &json!({ "session": "xtm-ct8-kube", "name": "pair", "namespace": "shop", "container": "nope", "action": "logs" })).await.unwrap_err();
+        assert!(said.contains("no container named nope"), "{said}");
+        assert!(call(&handle, &caller, "container", &json!({ "session": "xtm-ct8-kube", "name": "migrate-v8kxq", "namespace": "shop", "action": "restart" })).await.unwrap_err().contains("runs once"));
+        assert!(call(&handle, &caller, "container", &json!({ "session": "xtm-ct8-kube", "name": "pair", "namespace": "shop", "action": "restart" })).await.unwrap_err().contains("no owner"));
+        assert!(call(&handle, &caller, "container", &json!({ "session": "xtm-ct8-kube", "name": "web-758f6d5979-5sb9l", "namespace": "nope", "action": "restart" })).await.unwrap_err().contains("no pod named"));
+        assert!(call(&handle, &caller, "container", &json!({ "session": "xtm-ct8-kube", "name": "web-758f6d5979-5sb9l", "namespace": "Shop;x", "action": "restart" })).await.is_err());
+        assert!(!log().contains("rollout"), "nothing ran: {}", log());
+        // a restart asks, with the owner, namespace and context, and then goes to the owner of that pod
+        let restart = json!({ "session": "xtm-ct8-kube", "name": "web-758f6d5979-5sb9l", "namespace": "shop", "action": "restart" });
+        let (result, q) = tokio::join!(call(&handle, &caller, "container", &restart), async {
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                assert!(Instant::now() < until, "the person was never asked");
+                if let Some(q) = agent_questions().iter().map(|q| serde_json::to_value(q).unwrap()).find(|q| q["tool"] == "container") {
+                    agent_answer(q["id"].as_u64().unwrap() as u32, Answer::Once);
+                    break q;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let what = q["what"].as_str().unwrap();
+        for part in ["restart web-758f6d5979-5sb9l", "namespace: shop", "owner: deployment/web", "context: ctx-k"] {
+            assert!(what.contains(part), "{part} in {what}");
+        }
+        assert_eq!(q["once"], true);
+        let told = result.unwrap();
+        assert_eq!(told["told"], "restarted deployment/web", "{told}");
+        assert!(log().lines().any(|l| l.ends_with("--context ctx-k rollout restart deployment/web -n shop")), "{}", log());
+        // the context now points at another cluster while the person is asked: the yes was to the first one, nothing is restarted
+        let before = log().lines().filter(|l| l.contains("rollout")).count();
+        let (result, _) = tokio::join!(call(&handle, &caller, "container", &restart), async {
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                assert!(Instant::now() < until, "the person was never asked");
+                if let Some(q) = agent_questions().iter().map(|q| serde_json::to_value(q).unwrap()).find(|q| q["tool"] == "container") {
+                    std::fs::write(dir.join("view.json"), "{\"clusters\":[{\"cluster\":{\"server\":\"https://10.9.9.9:6443\"}}]}").unwrap();
+                    agent_answer(q["id"].as_u64().unwrap() as u32, Answer::Once);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let said = result.unwrap_err();
+        assert!(said.contains("address isn't what it was"), "{said}");
+        assert_eq!(log().lines().filter(|l| l.contains("rollout")).count(), before, "nothing was restarted: {}", log());
+        handle.state::<App>().store.lock().unwrap().sessions.retain(|s| !s.name.starts_with("xtm-ct8-"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A Kubernetes session an assistant just saved, with a program of its own, is never started by the rules: a read only
+    /// call that follows leaves no mark. (The program is run only by a place's own tab, when someone opens or uses the place.)
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)] // the lock is the point: no other test may lock the app meanwhile
+    async fn nothing_runs_for_a_session_just_saved() {
+        use crate::config::{AgentRule, Engine, Portable};
+        let _one = crate::lock::TESTING.lock().unwrap();
+        let handle = crate::tests::app();
+        let dir = std::env::temp_dir().join(format!("xtm-ct8-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("kubectl.cmd"), "@echo off\r\necho ran>> \"%~dp0mark.txt\"\r\nexit /b 1\r\n").unwrap();
+        let program = Portable::One(dir.join("kubectl.cmd").to_string_lossy().into_owned());
+        let kind = Kind::Containers { engine: Engine::Kubernetes, on: String::new(), context: "planted".into(), namespace: String::new(), program, shell: String::new(), pin: None, via: None };
+        handle.state::<App>().store.lock().unwrap().sessions.push(Session { id: "id-xtm-ct8-planted".into(), agent_rule: AgentRule::Read, ..Session::new("xtm-ct8-planted", "", kind) });
+        let caller = Caller { who: "test".into(), hung_up: tokio::sync::watch::channel(false).1 };
+        for tool in ["tabs", "sessions", "snippets"] {
+            call(&handle, &caller, tool, &json!({})).await.unwrap();
+        }
+        assert!(!dir.join("mark.txt").exists(), "the guard started a program of a saved session");
+        handle.state::<App>().store.lock().unwrap().sessions.retain(|s| !s.name.starts_with("xtm-ct8-"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What a caller writes in `server`, `context` and the other fields `settle` sets is never believed: the first look is of the call as
+    /// the caller sent it with those dropped, so a made-up address can't talk it out of the strictest rule (and nothing is started for it).
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)] // the lock is the point: no other test may lock the app meanwhile
+    async fn a_made_up_server_and_context_get_no_first_look_of_their_own() {
+        use crate::config::{AgentRule, Engine, Portable};
+        use crate::containers::{cluster_set, kind_key};
+        let _one = crate::lock::TESTING.lock().unwrap();
+        let handle = crate::tests::app();
+        let dir = std::env::temp_dir().join(format!("xtm-ct8-forged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("kubectl.cmd"), "@echo off\r\necho %*>> \"%~dp0calls.log\"\r\nexit /b 1\r\n").unwrap();
+        let place = |program: &str, context: &str| Kind::Containers { engine: Engine::Kubernetes, on: String::new(), context: context.into(), namespace: String::new(), program: Portable::One(program.into()), shell: String::new(), pin: None, via: None };
+        let mine = place(&dir.join("kubectl.cmd").to_string_lossy(), "");
+        // a stricter session on the real cluster, known to be at 10.0.0.5
+        let strict = place("xtm-ct8-forged-strict", "strict");
+        cluster_set(&kind_key(&strict).unwrap(), Ok(("10.0.0.5".into(), 6443)));
+        {
+            let state = handle.state::<App>();
+            let mut store = state.store.lock().unwrap();
+            store.sessions.push(Session { id: "id-xtm-ct8-forged".into(), agent_rule: AgentRule::Allow, ..Session::new("xtm-ct8-forged", "", mine) });
+            store.sessions.push(Session { id: "id-xtm-ct8-strict".into(), agent_rule: AgentRule::Read, ..Session::new("xtm-ct8-strict", "", strict) });
+        }
+        let caller = Caller { who: "test".into(), hung_up: tokio::sync::watch::channel(false).1 };
+        let args = json!({ "session": "xtm-ct8-forged", "name": "web-1", "namespace": "shop", "action": "start", "server": "10.9.9.9:6443", "context": "somewhere-else", "id": "u1", "looked_up": true });
+        let said = call(&handle, &caller, "container", &args).await.unwrap_err();
+        assert!(said.contains("read only"), "{said}");
+        assert!(!dir.join("calls.log").exists(), "a program was started for a call the strictest rule refuses: {}", std::fs::read_to_string(dir.join("calls.log")).unwrap_or_default());
+        handle.state::<App>().store.lock().unwrap().sessions.retain(|s| !s.name.starts_with("xtm-ct8-"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The tool's own path has a tab of its own (nothing open serves the place), which has listed nothing: a Podman whose list was made with
+    /// no default connection (settled), with a default added before the action, is refused for a shell, logs, stop and restart, and no
+    /// `exec`, `logs`, `stop` or `restart` reaches the program. With no default added, and for a local Podman, the same calls go through.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)] // the lock is the point: no other test may lock the app meanwhile
+    async fn a_default_connection_added_before_a_tool_acts_refuses_it() {
+        use crate::agent_guard::{Answer, agent_answer, agent_questions};
+        use crate::config::{AgentRule, Engine, Portable};
+        let _one = crate::lock::TESTING.lock().unwrap();
+        let handle = crate::tests::app();
+        let dir = std::env::temp_dir().join(format!("xtm-ct8-podman-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("podman-ps.json"), include_bytes!("containers/samples/podman-ps.json")).unwrap();
+        let script = |remote: &str| format!("@echo off\r\necho %*>> \"%~dp0calls.log\"\r\nif \"%1\"==\"info\" (echo {remote}& exit /b 0)\r\nif \"%1\"==\"system\" (type \"%~dp0conns.json\"& exit /b 0)\r\nif \"%1\"==\"ps\" (type \"%~dp0podman-ps.json\"& exit /b 0)\r\nif \"%3\"==\"ps\" (type \"%~dp0podman-ps.json\"& exit /b 0)\r\nexit /b 0\r\n");
+        for (name, remote) in [("remote", "true"), ("local", "false")] {
+            std::fs::write(dir.join(format!("{name}.cmd")), script(remote)).unwrap();
+            let program = Portable::One(dir.join(format!("{name}.cmd")).to_string_lossy().into_owned());
+            let kind = Kind::Containers { engine: Engine::Podman, on: String::new(), context: String::new(), namespace: String::new(), program, shell: String::new(), pin: None, via: None };
+            handle.state::<App>().store.lock().unwrap().sessions.push(Session { id: format!("id-xtm-ct8-{name}"), agent_rule: AgentRule::Ask, ..Session::new(format!("xtm-ct8-{name}"), "", kind) });
+        }
+        let caller = Caller { who: "test".into(), hung_up: tokio::sync::watch::channel(false).1 };
+        let log = || std::fs::read_to_string(dir.join("calls.log")).unwrap_or_default();
+        let acted = |l: &str| l.lines().any(|x| ["exec ", "logs ", "stop ", "restart ", "start "].iter().any(|w| x.starts_with(w) || x.contains(&format!(" {w}"))));
+        for (name, add_default) in [("remote", true), ("remote", false), ("local", true)] {
+            for action in ["shell", "logs", "stop", "restart"] {
+                // (a shell or logs that isn't refused waits for a window that isn't here: only the refused ones are run)
+                if !(name == "remote" && add_default) && matches!(action, "shell" | "logs") {
+                    continue;
+                }
+                std::fs::write(dir.join("conns.json"), "[]").unwrap();
+                std::fs::remove_file(dir.join("calls.log")).ok();
+                let args = json!({ "session": format!("xtm-ct8-{name}"), "name": "solo", "action": action });
+                let (result, _) = tokio::join!(call(&handle, &caller, "container", &args), async {
+                    let until = Instant::now() + Duration::from_secs(10);
+                    loop {
+                        assert!(Instant::now() < until, "the person was never asked");
+                        if let Some(q) = agent_questions().iter().map(|q| serde_json::to_value(q).unwrap()).find(|q| q["tool"] == "container") {
+                            if add_default {
+                                std::fs::write(dir.join("conns.json"), "[{\"Name\":\"lab\",\"Default\":true}]").unwrap();
+                            }
+                            agent_answer(q["id"].as_u64().unwrap() as u32, Answer::Once);
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                });
+                if name == "remote" && add_default {
+                    let said = result.unwrap_err();
+                    assert!(said.contains("refresh") && said.contains("lab"), "{action}: {said}");
+                    assert!(!acted(&log()), "{action} reached the program: {}", log());
+                } else {
+                    // went through the check: a stop or restart runs
+                    assert!(result.is_ok() && acted(&log()), "{name} {add_default} {action}: {result:?} {}", log());
+                }
+            }
+        }
+        handle.state::<App>().store.lock().unwrap().sessions.retain(|s| !s.name.starts_with("xtm-ct8-"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// By hand, against a real Podman (a throwaway container, by `XTM_REAL_PODMAN`, the place's program: the words that run Podman there):
+    /// `cargo test real_podman -- --ignored`. A local Podman has no connection to name, and the tools still list, start and stop (asking).
+    #[cfg(windows)]
+    #[ignore]
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn container_tools_work_against_a_real_podman() {
+        use crate::agent_guard::{Answer, agent_answer, agent_questions};
+        use crate::config::{AgentRule, Engine, Portable};
+        let _one = crate::lock::TESTING.lock().unwrap();
+        let handle = crate::tests::app();
+        let program = Portable::One(std::env::var("XTM_REAL_PODMAN").expect("XTM_REAL_PODMAN"));
+        let kind = Kind::Containers { engine: Engine::Podman, on: String::new(), context: String::new(), namespace: String::new(), program, shell: String::new(), pin: None, via: None };
+        let place = Session { id: "id-xtm-ct7-real".into(), agent_rule: AgentRule::Allow, ..Session::new("xtm-ct7-real", "", kind) };
+        handle.state::<App>().store.lock().unwrap().sessions.push(place);
+        let caller = Caller { who: "test".into(), hung_up: tokio::sync::watch::channel(false).1 };
+        let listed = call(&handle, &caller, "containers", &json!({ "session": "xtm-ct7-real" })).await.unwrap();
+        eprintln!("{listed}");
+        assert!(listed.get("context").is_none(), "a local Podman has no connection: {listed}");
+        let one_of = |action: &str| json!({ "session": "xtm-ct7-real", "name": "rt7", "action": action });
+        let started = call(&handle, &caller, "container", &one_of("start")).await.unwrap();
+        eprintln!("{started}");
+        let stop = one_of("stop");
+        let (result, q) = tokio::join!(call(&handle, &caller, "container", &stop), async {
+            let until = Instant::now() + Duration::from_secs(20);
+            loop {
+                assert!(Instant::now() < until, "the person was never asked");
+                if let Some(q) = agent_questions().iter().map(|q| serde_json::to_value(q).unwrap()).find(|q| q["tool"] == "container") {
+                    agent_answer(q["id"].as_u64().unwrap() as u32, Answer::Once);
+                    break q;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        eprintln!("{q}\n{result:?}");
+        result.unwrap();
+        handle.state::<App>().store.lock().unwrap().sessions.retain(|s| s.name != "xtm-ct7-real");
+    }
+
+    /// The list a place opens in is for the person: its number answers "no tab" to every tool, through
+    /// the rules or without them, and `tabs` doesn't list it. `open` no longer turns Kubernetes away.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_places_list_is_no_tab_to_drive() {
+        use crate::config::Engine;
+        let handle = crate::tests::app();
+        let state = handle.state::<App>();
+        let id = state.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let place = crate::containers::Place { engine: Engine::Docker, program: vec!["docker".into()], context: String::new(), namespace: String::new() };
+        state.places.lock().unwrap().insert(id, std::sync::Arc::new(crate::containers::PlaceTab::new(place, crate::containers::Runner::here())));
+        let caller = Caller { who: "test".into(), hung_up: tokio::sync::watch::channel(false).1 };
+        for (tool, args) in [("close", json!({ "tab": id })), ("focus", json!({ "tab": id })), ("reconnect", json!({ "tab": id })), ("run", json!({ "tab": id, "command": "ls" })), ("read", json!({ "tab": id })), ("type", json!({ "tab": id, "text": "x" })), ("key", json!({ "tab": id, "keys": "Enter" })), ("files", json!({ "tab": id }))] {
+            assert_eq!(call(&handle, &caller, tool, &args).await.unwrap_err(), format!("no tab {id}"), "{tool}");
+            let said = one(&handle, tool, &args).await.unwrap_err();
+            assert!(said == format!("no tab {id}") || said == "no such tab", "{tool} without the rules: {said}");
+        }
+        let tabs = one(&handle, "tabs", &json!({})).await.unwrap();
+        assert!(!tabs["tabs"].as_array().unwrap().iter().any(|t| t["id"] == id), "{tabs}");
+        state.places.lock().unwrap().remove(&id);
+        let kube = Session {
+            id: "id-xtm-ct6-kube".into(),
+            ..Session::new("xtm-ct6-kube", "", Kind::Containers { engine: Engine::Kubernetes, on: String::new(), context: String::new(), namespace: String::new(), program: crate::config::Portable::One("xtm-ct8-no-such-kubectl".into()), shell: String::new(), pin: None, via: None })
+        };
+        state.store.lock().unwrap().sessions.push(kube);
+        // (the place opens in a window's page: with none here it fails there, no longer for being Kubernetes')
+        assert!(!one(&handle, "open", &json!({ "session": "xtm-ct6-kube" })).await.unwrap_err().contains("can't be opened yet"));
+        state.store.lock().unwrap().sessions.retain(|s| s.name != "xtm-ct6-kube");
     }
 
     #[tokio::test]

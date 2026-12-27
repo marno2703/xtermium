@@ -11,6 +11,7 @@
   import { backgroundOf } from "./backdrop";
   import { seeThrough, shape, type Boot, type Session, type Settings } from "./api";
   import { _, setLanguage } from "./i18n.svelte";
+  import Containers from "./Containers.svelte";
   import FilesTab from "./FilesTab.svelte";
   import Icon from "./Icon.svelte";
   import Keys from "./Keys.svelte";
@@ -30,13 +31,15 @@
   /** The window's name, in its title bar and on the taskbar: the terminal's title once it has one. */
   let title = $state(tab.title);
   $effect(() => void getCurrentWindow().setTitle(title).catch(() => {}));
-  let view = $state<Terminal | Rdp | FilesTab>();
+  let view = $state<Terminal | Rdp | FilesTab | Containers>();
   const desktop = tab.session.kind.type === "rdp";
   /** A File transfer tab: two columns of files, no terminal. */
   const transfer = tab.session.kind.type === "files";
+  /** A Containers place: its list, with no terminal. A shell it opens goes to the main window. */
+  const place = tab.session.kind.type === "containers";
   /** A remote desktop's window says once how to reach the menu. */
-  let hint = $state(desktop || transfer);
-  if (desktop || transfer) setTimeout(() => (hint = false), 5000);
+  let hint = $state(desktop || transfer || place);
+  if (desktop || transfer || place) setTimeout(() => (hint = false), 5000);
   let ctx = $state<{ x: number; y: number } | null>(null);
   let systemDark = $state(matchMedia("(prefers-color-scheme: dark)").matches);
   matchMedia("(prefers-color-scheme: dark)").addEventListener("change", (e) => (systemDark = e.matches));
@@ -87,7 +90,7 @@
   // Only the font zoom shortcuts act here; everything else is the terminal's.
   const keymap = $derived(bindings(app.settings?.shortcuts ?? {}));
   function keydown(e: KeyboardEvent) {
-    if (desktop || transfer || lock.locked) return; // a remote desktop takes every key, and files have no font
+    if (desktop || transfer || place || lock.locked) return; // a remote desktop takes every key, and files have no font
     const id = keymap.get(chord(e));
     const by = { "font-bigger": 1, "font-smaller": -1, "font-reset": 0 }[id ?? ""];
     if (by === undefined) return;
@@ -100,7 +103,7 @@
    *  on a remote desktop or a File transfer tab, Ctrl+right-click does, and the right button alone is
    *  the desktop's, or the file list's menu. */
   function pointer(e: PointerEvent) {
-    if (e.button !== 2 || ((desktop || transfer) && !e.ctrlKey)) return;
+    if (e.button !== 2 || ((desktop || transfer || place) && !e.ctrlKey)) return;
     hint = false;
     e.preventDefault();
     e.stopPropagation();
@@ -112,8 +115,20 @@
 
 {#if ready}
   <!-- (The list's menu opens on the contextmenu that follows a right button: the window's own menu has that one to itself.) -->
-  <div class="detached" onpointerdowncapture={pointer} onpointerupcapture={pointer} oncontextmenucapture={(e) => transfer && e.ctrlKey && (e.preventDefault(), e.stopPropagation())} role="presentation">
-    {#if transfer}
+  <div class="detached" onpointerdowncapture={pointer} onpointerupcapture={pointer} oncontextmenucapture={(e) => (transfer || place) && e.ctrlKey && (e.preventDefault(), e.stopPropagation())} role="presentation">
+    {#if place}
+      <!-- A shell or logs tab opens in the main window, beside the place's other tabs. -->
+      <Containers
+        bind:this={view}
+        session={tab.session}
+        attach={tab.id}
+        onid={() => {}}
+        onfocus={() => {}}
+        onopen={(s) => emitTo("main", "containers-open", s)}
+        ondetails={(title, text) => emitTo("main", "containers-details", { title, text })}
+        onpin={(session) => emitTo("main", "containers-pin", { session, workspace: app.store.id })}
+      />
+    {:else if transfer}
       <FilesTab bind:this={view} session={tab.session} attach={tab.id} active onid={() => {}} onfocus={() => {}} />
     {:else if desktop}
       <Rdp bind:this={view} session={tab.session} attach={tab.id} active onid={() => {}} onmeta={() => {}} onconnected={() => {}} onfocus={() => {}} onexit={close} />
@@ -129,15 +144,16 @@
         onmeta={(m) => (title = m.title || tab.title)}
         onfocus={() => {}}
         onexit={close}
+        onplace={tab.session.kind.type === "containers" && tab.session.kind.pin ? () => emitTo("main", "containers-place", tab.session) : undefined}
         onzoom={(scope, by) => (scope === "tab" ? (zoom = zoomed(zoom, by)) : emitTo("main", "font-step", by))}
       />
     {/if}
-    {#if hint}<div class="hint" role="status"><Keys bare text={transfer ? _("Ctrl+right-click for xtermium's menu: put back, close") : _("Ctrl+right-click for xtermium's menu: put back, paste, close")} /></div>{/if}
+    {#if hint}<div class="hint" role="status"><Keys bare text={transfer || place ? _("Ctrl+right-click for xtermium's menu: put back, close") : _("Ctrl+right-click for xtermium's menu: put back, paste, close")} /></div>{/if}
   </div>
   {#if ctx}
     <div class="menu" {@attach menu(() => (ctx = null), ctx.x, ctx.y)}>
       <button onclick={reattach}><Icon name="log-in" />{_("Put back in the main window")}</button>
-      {#if !transfer}<button onclick={paste}><Icon name="paste" />{_("Paste")}</button>{/if}
+      {#if !transfer && !place}<button onclick={paste}><Icon name="paste" />{_("Paste")}</button>{/if}
       <button onclick={close}><Icon name="x" />{_("Close tab")}</button>
     </div>
   {/if}

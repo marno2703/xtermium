@@ -1,0 +1,37 @@
+[
+  {
+    "Cgroup": "",
+    "Containers": [
+      {
+        "Id": "c8f4175f8ccb9f03d2a1fd8daf0920a7d101c5994cc8d1a3147c223b5652ddd4",
+        "Names": "0a496a993256-infra",
+        "Status": "running",
+        "RestartCount": 0
+      },
+      {
+        "Id": "0f2d1149e3b9c37fb20e553d5cb844ac15f1b8a730de09fdfb92467119a05e67",
+        "Names": "shop-web",
+        "Status": "running",
+        "RestartCount": 0
+      },
+      {
+        "Id": "f574ee014141e5626f30331f0be6fbf414736e4be081faad18c87edb33786767",
+        "Names": "shop-cache",
+        "Status": "running",
+        "RestartCount": 0
+      }
+    ],
+    "Created": "2026-12-27T03:34:41.735126993Z",
+    "Id": "0a496a9932565ac40d2462d9c54875865cfdede10947bb2370d8f318dc45b51d",
+    "InfraId": "c8f4175f8ccb9f03d2a1fd8daf0920a7d101c5994cc8d1a3147c223b5652ddd4",
+    "Name": "shop",
+    "Namespace": "",
+    "Networks": [
+      "podman"
+    ],
+    "Status": "Running",
+    "Labels": {
+      
+    }
+  }
+]

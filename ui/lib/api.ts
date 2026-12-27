@@ -72,18 +72,29 @@ export type Kind =
    *  `user`, `key`, `jump` and `credential` are an SSH session's, for SFTP and FTP; S3's access key id is `user`. A password or
    *  secret key is never stored: a shared login (`credential`) or a prompt gives it. `endpoint` "" is AWS, `region` "" us-east-1;
    *  `tls` is FTP's; `start` the folder the right column opens in, `local` the left column's. */
-  | ({ type: "files"; how: FilesHow; jump?: Endpoint | null; endpoint?: string; region?: string; bucket?: string; path_style?: boolean; tls?: FtpTls; start?: string; local?: Portable } & Endpoint);
+  | ({ type: "files"; how: FilesHow; jump?: Endpoint | null; endpoint?: string; region?: string; bucket?: string; path_style?: boolean; tls?: FtpTls; start?: string; local?: Portable } & Endpoint)
+  /** A place where containers run (src/config.rs `Kind::Containers`): `on` is "" for this computer, else a saved SSH session's id
+   *  in the workspace in use. `context` is Docker's or Kubernetes's, "" the current one; `namespace` Kubernetes's, "" all of them;
+   *  `program` "" the engine's own, `shell` "" tries bash, then sh. With a `pin`, one container opened as a session. */
+  | { type: "containers"; engine: Engine; on?: string; context?: string; namespace?: string; program?: Portable; shell?: string; pin?: Pin | null };
 /** What a Files session reaches its server by. */
 export type FilesHow = "sftp" | "s3" | "ftp";
 /** How an FTP connection is encrypted: TLS upgraded on the same port, TLS from the first byte, or none. */
 export type FtpTls = "explicit" | "implicit" | "none";
+/** A container pinned as a session, and what it opens (src/config.rs `Pin`). */
+export type Pin = { name: string; container?: string; open?: "shell" | "logs" };
 export type KindName = Kind["type"];
+/** What a Containers session talks to. */
+export type Engine = "docker" | "podman" | "kubernetes";
+export const ENGINES: [Engine, string][] = [["docker", "Docker"], ["podman", "Podman"], ["kubernetes", "Kubernetes"]];
+/** The program an engine runs when a session names none (src/config.rs `Engine`). */
+export const ENGINE_PROGRAM: Record<Engine, string> = { docker: "docker", podman: "podman", kubernetes: "kubectl" };
 /** Shown as a picture (Rdp.svelte), not a terminal. */
 export const isDesktop = (k: Kind) => k.type === "rdp" || k.type === "vnc";
 /** Terminal sessions: they get the terminal look and settings. */
-export const broadcasts = (k: Kind) => ["ssh", "shell", "serial", "telnet", "winrm", "agent"].includes(k.type);
+export const broadcasts = (k: Kind) => ["ssh", "shell", "serial", "telnet", "winrm", "agent"].includes(k.type) || (k.type === "containers" && !!k.pin);
 /** Sessions broadcast reaches: terminals, remote desktops and BMC consoles (src/broadcast.rs `joins`). */
-export const joinsBroadcast = (k: Kind) => k.type !== "browser" && k.type !== "coop" && k.type !== "file" && k.type !== "files";
+export const joinsBroadcast = (k: Kind) => k.type !== "browser" && k.type !== "coop" && k.type !== "file" && k.type !== "files" && (k.type !== "containers" || !!k.pin);
 /** BMC console vendors (src/config.rs `KVM_VENDORS`) and their names. */
 export const KVM_VENDORS: [string, string][] = [
   ["supermicro", "Supermicro"],
@@ -118,7 +129,7 @@ export type AgentRule = "" | "read" | "ask" | "allow";
 export const AGENT_RULES: [AgentRule, string][] = [["allow", N_("Allow")], ["ask", N_("Ask first")], ["read", N_("Read only")]];
 /** An assistant waiting for a yes (src/agent_guard.rs `Question`). `what`: all it would do, with what doesn't show
  *  written out; `tab`: it can be allowed for the tab; `until`: when it counts as denied, in ms since 1970. */
-export type AgentQuestion = { id: number; who: string; tool: string; targets: { name: string; host: string }[]; what: string; tab: boolean; until: number };
+export type AgentQuestion = { id: number; who: string; tool: string; targets: { name: string; host: string }[]; what: string; tab: boolean; /** The yes holds for this once and nothing longer is offered (stopping or restarting a container). */ once: boolean; until: number };
 /** `same` and `always` hold from now on: for exactly that call, or anything that tool does there. */
 export type AgentAnswer = "once" | "tab" | "same" | "always" | "deny";
 /** A call that was always allowed (src/agent_guard.rs `Grant`). `exactly`: the fingerprint of the one call, "" for any. */
@@ -166,6 +177,7 @@ export const AGENT_DOES: Record<string, string> = {
   tunnel_stop: N_("Stop a tunnel"),
   tunnel_delete: N_("Delete a tunnel"),
   handoff_save: N_("Save a handoff note"),
+  container: N_("Start a container, or open its shell or logs"),
 };
 /** A row of the activity log (src/agent_log.rs): `count` calls alike from `at` to `last`; `chars`: how long the text was that isn't kept. */
 export type AgentRow = { at: number; last: number; who: string; tool: string; place: string; what: string; chars?: number; outcome: string; count: number };
@@ -578,6 +590,8 @@ export function host(k: Kind): string {
       return k.path;
     case "files":
       return k.how === "s3" ? (k.bucket ? `s3://${k.bucket}` : `s3 ${k.endpoint || "amazonaws.com"}`) : `${k.how} ${k.user ? k.user + "@" : ""}${k.host}:${k.port}`;
+    case "containers":
+      return [k.engine, k.pin?.name, k.context].filter(Boolean).join(" ");
   }
 }
 
@@ -595,7 +609,12 @@ export const KIND_ICON: Record<KindName, string> = {
   coop: "group",
   file: "file",
   files: "files",
+  containers: "containers",
 };
+
+/** A session's own picture when it has none: its type's, except a pinned container, which is one box where a place is
+ *  a row of them. */
+export const kindIcon = (k: Kind) => (k.type === "containers" && k.pin ? "container" : KIND_ICON[k.type]);
 
 /** Cable colour per connection type (app.css). */
 export const KIND_COLOR: Record<KindName, string> = {
@@ -612,7 +631,14 @@ export const KIND_COLOR: Record<KindName, string> = {
   coop: "var(--k-coop)",
   file: "var(--k-file)",
   files: "var(--k-files)",
+  containers: "var(--k-containers)",
 };
+
+/** The saved SSH sessions a Containers session can be on, by name; where names repeat, with their folder. */
+export function sshSessions(sessions: Session[]): { id: string; label: string }[] {
+  const ssh = sessions.filter((s) => s.kind.type === "ssh");
+  return ssh.map((s) => ({ id: s.id, label: s.folder && ssh.filter((o) => o.name === s.name).length > 1 ? `${s.name} (${s.folder})` : s.name }));
+}
 
 export const newEndpoint = (): Endpoint => ({ host: "", port: 22, user: "", key: "" });
 export const newStyle = (): Style => ({
@@ -653,6 +679,8 @@ export function newKind(t: KindName): Kind {
       return { type: "file", path: "" };
     case "files":
       return { type: "files", how: "sftp", ...newEndpoint(), jump: null, endpoint: "", region: "", bucket: "", path_style: false, tls: "explicit", start: "", local: "" };
+    case "containers":
+      return { type: "containers", engine: "docker", on: "", context: "", namespace: "", program: "", shell: "" };
   }
 }
 
@@ -675,6 +703,9 @@ export function ago(ms: number): string {
 }
 
 export const openUrl = (url: string) => invoke("open_url", { url });
+
+/** The name of a copy: the first is "name (copy)", then "name (copy 2)" (`n` is 1 for the first). */
+export const copyName = (name: string, n: number) => (n === 1 ? _("{name} (copy)", { name }) : _("{name} (copy {n})", { name, n }));
 
 /** An id for something new (a session, a copy): 32 hex digits, as the backend makes them. */
 export const newId = () => crypto.randomUUID().replaceAll("-", "");

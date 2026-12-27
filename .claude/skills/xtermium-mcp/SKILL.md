@@ -7,7 +7,7 @@ description: Use when connecting an AI assistant or script to xtermium, turning 
 
 ## Overview
 
-xtermium has an MCP server and a command line that call the same tools: open sessions, run commands and read terminals, drive remote desktops and website tabs, start tunnels, switch workspaces, open layouts, detach tabs and keep restore points. The server is off until Settings › MCP turns it on; it listens on `http://127.0.0.1:8721/mcp` behind a token, or on the network over HTTPS with a self-signed certificate. Tools never reveal passwords, never see AI-agent tabs, and refuse while xtermium is locked. Sources: the wiki's AI agents page, `src/automation.rs` (the tools) and `src/cli.rs` (the CLI).
+xtermium has an MCP server and a command line that call the same tools: open sessions, run commands and read terminals, drive remote desktops and website tabs, list and act on containers, start tunnels, switch workspaces, open layouts, detach tabs and keep restore points. The server is off until Settings › MCP turns it on; it listens on `http://127.0.0.1:8721/mcp` behind a token, or on the network over HTTPS with a self-signed certificate. Tools never reveal passwords, never see AI-agent tabs, and refuse while xtermium is locked. Sources: the wiki's AI agents page, `src/automation.rs` (the tools) and `src/cli.rs` (the CLI).
 
 ## When to use
 
@@ -79,6 +79,7 @@ The page shows a ready command per assistant, with Copy and Run buttons (Run sta
 | Websites | `open` with `url`, `web_read`, `web_click`, `web_fill`, `web_go`, `web_eval`, `screenshot` (Windows), `close` | `web-read <tab> [--chars <n>]`, `web-click`, `web-fill [--submit]`, `web-go <address\|back\|forward\|reload>`, `web-eval <tab> <script>` |
 | Tunnels | `tunnels`, `tunnel_save`, `tunnel_start`, `tunnel_stop`, `tunnel_delete` | `tunnels`, `tunnel start\|stop <name>` |
 | Files (an SSH tab's host over SFTP, or a File transfer tab's server over SFTP, S3 or FTP: its right column; this computer's column is out of reach) | `files` (`path`, `limit`), `upload` (`local`, `remote`), `download` (`remote`, `local`) | `files <tab> [path] [--limit <n>]`, `upload <tab> <file> [remote]`, `download <tab> <remote> [file\|folder]` |
+| Containers (a Containers session's place: Docker so far) | `containers` (`session`, `grep`, `limit`: the context and the containers), `container` (`session`, `name`, `action`: `shell` or `logs` open a terminal tab and answer its id, `start`, `stop`, `restart` run now) | `containers <session> [--grep <regex>] [--limit <n>]`, `container <session> <name> shell\|logs\|start\|stop\|restart` |
 | Snippets | `snippets`, `snippet_save`, `snippet_delete` | `snippets` |
 | Workspaces | `workspaces`, `workspace_switch`, `workspace_clone`, `workspace_sync`, `move_to_workspace` | `workspaces`, `workspace <name>`, `clone-workspace <name>`, `sync-workspace <from> <to>`, `move-to <workspace> <session\|folder/>...` |
 | Layouts | `layouts`, `layout_open` | `layouts`, `layout <name>` |
@@ -93,6 +94,7 @@ The page shows a ready command per assistant, with Copy and Run buttons (Run sta
 - Website tabs are driven through the tab itself (no browser or DevTools of their own); elements are a number from `web_read`, a CSS selector, or `--text` and the name the element shows. Website screenshots work on Windows only.
 - `workspace_sync` updates and adds, never removes, and keeps a restore point first. `""` is the default workspace. `sessions`, `logins`, `tunnels`, `open` and `session_save` work in the workspace in use.
 - Restoring a restore point is done by hand in Settings › Import and export.
+- Containers: `session` is a Containers session's name, `folder/name` or id (a pinned container is opened with `open`). `containers` needs no open tab and answers `place`, `context` and `items` (name, image, state, ports…; `refused` marks a name the tools won't take); a place that is open in a tab is read through that tab. `container` acts in the context `containers` showed (the one the place is in when you call, found before the person is asked and the one that runs), names are letters, digits and `_ . : / @ -`, and a refused name is answered written out before anything runs. **`stop` and `restart` always ask the person**, whatever the session's rule, an earlier "always allow", or Settings › MCP says; only "this time" is offered. A place that is read only for assistants refuses every action, `shell` and `logs` too. `shell` and `logs` tabs are terminals under the place's rule (`run`, `type`, `key`, `read`); on a server the strictest rule of any session that reaches that host holds. `open` on a place shows its list to the person and answers a tab id that no tool takes. `details` is the person's, in the list. Changing a place's `program` or server through `session_save` is asked about like any new session.
 
 A script that opens a shell, runs a command, waits for its output and closes the tab:
 
@@ -149,6 +151,7 @@ $ xtermium close 2
 - Reading a "locked" answer as a broken server, or retrying the handshake in a loop.
 - Clicking at picture pixels on a scaled screenshot instead of desktop pixels.
 - Looking for an agent's tab in `tabs` (it is invisible on purpose).
+- Trying to stop a container without the person: `stop` and `restart` always ask. To do it unattended, run the engine's own command in a terminal tab.
 - Sharing the token in a command line others can read; it acts as you.
 
 ## Read next

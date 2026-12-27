@@ -5,7 +5,7 @@ import { keysOf, shown } from "./actions";
 import { listen, type EventCallback } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { memberColor } from "./coop";
-import { COLORS, KIND_COLOR, KIND_ICON, OWNER_COLOR, system, type Background, type CoopClick, type CoopControl, type CoopCursor, type CoopEvent, type CoopSelection, type CoopRemote, type CoopRing, type Session, type Scheme, type Settings, type Store, type WorkspaceInfo, type Workspaces } from "./api";
+import { COLORS, KIND_COLOR, kindIcon, OWNER_COLOR, system, type Background, type CoopClick, type CoopControl, type CoopCursor, type CoopEvent, type CoopSelection, type CoopRemote, type CoopRing, type Session, type Scheme, type Settings, type Store, type WorkspaceInfo, type Workspaces } from "./api";
 import type { TabGroup } from "./groups";
 import { _, setLanguage } from "./i18n.svelte";
 import { shrinkIcon } from "./images";
@@ -420,7 +420,7 @@ export function folderTags(path: string): string[] {
  *  cable colour says what kind of connection it is), and `tint`, the colour it or its folder is
  *  marked with ("" for none), which goes on its name and tab line instead. */
 export const lookOf = (s: Session) => ({
-  icon: s.icon || KIND_ICON[s.kind.type],
+  icon: s.icon || kindIcon(s.kind),
   color: KIND_COLOR[s.kind.type],
   tint: s.color || folderColor(s.folder),
   still: !!s.still,

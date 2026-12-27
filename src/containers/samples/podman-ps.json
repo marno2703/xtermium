@@ -1,0 +1,345 @@
+[
+  {
+    "AutoRemove": false,
+    "Command": [
+      "true"
+    ],
+    "CreatedAt": "About a minute ago",
+    "CIDFile": "",
+    "Exited": true,
+    "ExitedAt": 1798342390,
+    "ExitCode": 0,
+    "ExposedPorts": null,
+    "Id": "fc20a5a785829a0c376a20904e7e1dadbd5f47fd2c60a5a0796e9a0408975626",
+    "Image": "docker.io/library/alpine:latest",
+    "ImageID": "846446f1570e732233d3026bfa80b922f2b2dee4a2bc9f0bf57825171ef9bd49",
+    "IsInfra": false,
+    "Labels": null,
+    "Mounts": [],
+    "Names": [
+      "done"
+    ],
+    "Namespaces": {
+      
+    },
+    "Networks": [],
+    "Pid": 0,
+    "Pod": "",
+    "PodName": "",
+    "Ports": null,
+    "Restarts": 0,
+    "Size": null,
+    "StartedAt": 1798342390,
+    "State": "exited",
+    "Status": "Exited (0) About a minute ago",
+    "Created": 1798342390
+  },
+  {
+    "AutoRemove": false,
+    "Command": [
+      "sleep",
+      "5"
+    ],
+    "CreatedAt": "About a minute ago",
+    "CIDFile": "",
+    "Exited": false,
+    "ExitedAt": -62135596800,
+    "ExitCode": 0,
+    "ExposedPorts": null,
+    "Id": "96bc5aa919015c4f16d3035c5e29bd178cd4e3c5b9e58f06d6d54d2c2d8f30b6",
+    "Image": "docker.io/library/alpine:latest",
+    "ImageID": "846446f1570e732233d3026bfa80b922f2b2dee4a2bc9f0bf57825171ef9bd49",
+    "IsInfra": false,
+    "Labels": null,
+    "Mounts": [],
+    "Names": [
+      "made"
+    ],
+    "Namespaces": {
+      
+    },
+    "Networks": [],
+    "Pid": 0,
+    "Pod": "",
+    "PodName": "",
+    "Ports": null,
+    "Restarts": 0,
+    "Size": null,
+    "StartedAt": -62135596800,
+    "State": "created",
+    "Status": "Created",
+    "Created": 1798342390
+  },
+  {
+    "AutoRemove": false,
+    "Command": [
+      "sleep",
+      "3600"
+    ],
+    "CreatedAt": "About a minute ago",
+    "CIDFile": "",
+    "Exited": false,
+    "ExitedAt": -62135596800,
+    "ExitCode": 0,
+    "ExposedPorts": null,
+    "Id": "9ce838570a5f403b6c15736699bf46267137e009e7737833a5ef0e913c621c85",
+    "Image": "docker.io/library/alpine:latest",
+    "ImageID": "846446f1570e732233d3026bfa80b922f2b2dee4a2bc9f0bf57825171ef9bd49",
+    "IsInfra": false,
+    "Labels": null,
+    "Mounts": [],
+    "Names": [
+      "napper"
+    ],
+    "Namespaces": {
+      
+    },
+    "Networks": [],
+    "Pid": 500,
+    "Pod": "",
+    "PodName": "",
+    "Ports": null,
+    "Restarts": 0,
+    "Size": null,
+    "StartedAt": 1798342391,
+    "State": "running",
+    "Status": "Up About a minute",
+    "Created": 1798342391
+  },
+  {
+    "AutoRemove": false,
+    "Command": [
+      "sh",
+      "-c",
+      "exit 3"
+    ],
+    "CreatedAt": "About a minute ago",
+    "CIDFile": "",
+    "Exited": true,
+    "ExitedAt": 1798342392,
+    "ExitCode": 3,
+    "ExposedPorts": null,
+    "Id": "1f2aa4beaab6f91d10c0028e6b49ddbd782eb22132cb0c13663758e947c2b1a1",
+    "Image": "docker.io/library/alpine:latest",
+    "ImageID": "846446f1570e732233d3026bfa80b922f2b2dee4a2bc9f0bf57825171ef9bd49",
+    "IsInfra": false,
+    "Labels": null,
+    "Mounts": [],
+    "Names": [
+      "worker"
+    ],
+    "Namespaces": {
+      
+    },
+    "Networks": [],
+    "Pid": 0,
+    "Pod": "",
+    "PodName": "",
+    "Ports": null,
+    "Restarts": 0,
+    "Size": null,
+    "StartedAt": 1798342392,
+    "State": "exited",
+    "Status": "Exited (3) About a minute ago",
+    "Created": 1798342392
+  },
+  {
+    "AutoRemove": false,
+    "Command": null,
+    "CreatedAt": "2 seconds ago",
+    "CIDFile": "",
+    "Exited": false,
+    "ExitedAt": -62135596800,
+    "ExitCode": 0,
+    "ExposedPorts": null,
+    "Id": "c8f4175f8ccb9f03d2a1fd8daf0920a7d101c5994cc8d1a3147c223b5652ddd4",
+    "Image": "",
+    "ImageID": "",
+    "IsInfra": true,
+    "Labels": null,
+    "Mounts": [],
+    "Names": [
+      "0a496a993256-infra"
+    ],
+    "Namespaces": {
+      
+    },
+    "Networks": [
+      "podman"
+    ],
+    "Pid": 1658,
+    "Pod": "0a496a9932565ac40d2462d9c54875865cfdede10947bb2370d8f318dc45b51d",
+    "PodName": "shop",
+    "Ports": [
+      {
+        "host_ip": "127.0.0.1",
+        "container_port": 80,
+        "host_port": 18081,
+        "range": 1,
+        "protocol": "tcp"
+      }
+    ],
+    "Restarts": 0,
+    "Size": null,
+    "StartedAt": 1798342481,
+    "State": "running",
+    "Status": "Up 3 seconds",
+    "Created": 1798342481
+  },
+  {
+    "AutoRemove": false,
+    "Command": [
+      "nginx",
+      "-g",
+      "daemon off;"
+    ],
+    "CreatedAt": "2 seconds ago",
+    "CIDFile": "",
+    "Exited": false,
+    "ExitedAt": -62135596800,
+    "ExitCode": 0,
+    "ExposedPorts": {
+      "80": [
+  "tcp"
+]
+    },
+    "Id": "0f2d1149e3b9c37fb20e553d5cb844ac15f1b8a730de09fdfb92467119a05e67",
+    "Image": "docker.io/library/nginx:alpine",
+    "ImageID": "1ee6c31b82039c826580f846927c8a7150b5a7f828225f033abbef92b2e9c10a",
+    "IsInfra": false,
+    "Labels": {
+      "maintainer": "NGINX Docker Maintainers \u003cdocker-maint@nginx.com\u003e"
+    },
+    "Mounts": [],
+    "Names": [
+      "shop-web"
+    ],
+    "Namespaces": {
+      
+    },
+    "Networks": [],
+    "Pid": 1666,
+    "Pod": "0a496a9932565ac40d2462d9c54875865cfdede10947bb2370d8f318dc45b51d",
+    "PodName": "shop",
+    "Ports": [
+      {
+        "host_ip": "127.0.0.1",
+        "container_port": 80,
+        "host_port": 18081,
+        "range": 1,
+        "protocol": "tcp"
+      }
+    ],
+    "Restarts": 0,
+    "Size": null,
+    "StartedAt": 1798342481,
+    "State": "running",
+    "Status": "Up 3 seconds",
+    "Created": 1798342481
+  },
+  {
+    "AutoRemove": false,
+    "Command": [
+      "sleep",
+      "3600"
+    ],
+    "CreatedAt": "2 seconds ago",
+    "CIDFile": "",
+    "Exited": false,
+    "ExitedAt": -62135596800,
+    "ExitCode": 0,
+    "ExposedPorts": null,
+    "Id": "f574ee014141e5626f30331f0be6fbf414736e4be081faad18c87edb33786767",
+    "Image": "docker.io/library/alpine:latest",
+    "ImageID": "846446f1570e732233d3026bfa80b922f2b2dee4a2bc9f0bf57825171ef9bd49",
+    "IsInfra": false,
+    "Labels": null,
+    "Mounts": [],
+    "Names": [
+      "shop-cache"
+    ],
+    "Namespaces": {
+      
+    },
+    "Networks": [],
+    "Pid": 1736,
+    "Pod": "0a496a9932565ac40d2462d9c54875865cfdede10947bb2370d8f318dc45b51d",
+    "PodName": "shop",
+    "Ports": [
+      {
+        "host_ip": "127.0.0.1",
+        "container_port": 80,
+        "host_port": 18081,
+        "range": 1,
+        "protocol": "tcp"
+      }
+    ],
+    "Restarts": 0,
+    "Size": null,
+    "StartedAt": 1798342482,
+    "State": "running",
+    "Status": "Up 2 seconds",
+    "Created": 1798342481
+  },
+  {
+    "AutoRemove": false,
+    "Command": [
+      "nginx",
+      "-g",
+      "daemon off;"
+    ],
+    "CreatedAt": "2 seconds ago",
+    "CIDFile": "",
+    "Exited": false,
+    "ExitedAt": -62135596800,
+    "ExitCode": 0,
+    "ExposedPorts": {
+      "80": [
+  "tcp"
+]
+    },
+    "Id": "c2a24c301f345e0a3c5665185b6ef58117dc73bba66524507d1e80c4168e05ac",
+    "Image": "docker.io/library/nginx:alpine",
+    "ImageID": "1ee6c31b82039c826580f846927c8a7150b5a7f828225f033abbef92b2e9c10a",
+    "IsInfra": false,
+    "Labels": {
+      "maintainer": "NGINX Docker Maintainers \u003cdocker-maint@nginx.com\u003e",
+      "team": "blue"
+    },
+    "Mounts": [],
+    "Names": [
+      "solo"
+    ],
+    "Namespaces": {
+      
+    },
+    "Networks": [
+      "podman"
+    ],
+    "Pid": 1780,
+    "Pod": "",
+    "PodName": "",
+    "Ports": [
+      {
+        "host_ip": "127.0.0.1",
+        "container_port": 80,
+        "host_port": 18082,
+        "range": 1,
+        "protocol": "tcp"
+      },
+      {
+        "host_ip": "",
+        "container_port": 53,
+        "host_port": 5353,
+        "range": 1,
+        "protocol": "udp"
+      }
+    ],
+    "Restarts": 0,
+    "Size": null,
+    "StartedAt": 1798342482,
+    "State": "running",
+    "Status": "Up 2 seconds",
+    "Created": 1798342482
+  }
+]

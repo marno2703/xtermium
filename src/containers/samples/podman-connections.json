@@ -1,0 +1,9 @@
+[
+    {
+        "Name": "lab",
+        "URI": "ssh://root@127.0.0.1:22/run/podman/podman.sock",
+        "Identity": "/nonexistent",
+        "Default": true,
+        "ReadWrite": true
+    }
+]

@@ -1,0 +1,203 @@
+{
+    "apiVersion": "v1",
+    "items": [
+        {
+            "action": "Binding",
+            "apiVersion": "v1",
+            "eventTime": "2026-12-27T06:03:27.657835Z",
+            "firstTimestamp": null,
+            "involvedObject": {
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "name": "probe",
+                "namespace": "shop",
+                "resourceVersion": "547",
+                "uid": "1280b6f6-6f35-49f6-a9d2-61c26b9c50dc"
+            },
+            "kind": "Event",
+            "lastTimestamp": null,
+            "message": "Successfully assigned shop/probe to 4ad60e76e17c",
+            "metadata": {
+                "creationTimestamp": "2026-12-27T06:03:27Z",
+                "name": "probe.18f50713c2c4e7da",
+                "namespace": "shop",
+                "resourceVersion": "549",
+                "uid": "3038b657-dd12-4f7a-b397-17917018536d"
+            },
+            "reason": "Scheduled",
+            "reportingComponent": "default-scheduler",
+            "reportingInstance": "default-scheduler-4ad60e76e17c",
+            "source": {},
+            "type": "Normal"
+        },
+        {
+            "apiVersion": "v1",
+            "count": 1,
+            "eventTime": null,
+            "firstTimestamp": "2026-12-27T06:03:28Z",
+            "involvedObject": {
+                "apiVersion": "v1",
+                "fieldPath": "spec.containers{app}",
+                "kind": "Pod",
+                "name": "probe",
+                "namespace": "shop",
+                "resourceVersion": "548",
+                "uid": "1280b6f6-6f35-49f6-a9d2-61c26b9c50dc"
+            },
+            "kind": "Event",
+            "lastTimestamp": "2026-12-27T06:03:28Z",
+            "message": "Pulling image \"busybox:1.36\"",
+            "metadata": {
+                "creationTimestamp": "2026-12-27T06:03:28Z",
+                "name": "probe.18f50713dd03a708",
+                "namespace": "shop",
+                "resourceVersion": "551",
+                "uid": "687054af-837a-4ca1-9867-1ec45784091a"
+            },
+            "reason": "Pulling",
+            "reportingComponent": "kubelet",
+            "reportingInstance": "4ad60e76e17c",
+            "source": {
+                "component": "kubelet",
+                "host": "4ad60e76e17c"
+            },
+            "type": "Normal"
+        },
+        {
+            "apiVersion": "v1",
+            "count": 1,
+            "eventTime": null,
+            "firstTimestamp": "2026-12-27T06:03:30Z",
+            "involvedObject": {
+                "apiVersion": "v1",
+                "fieldPath": "spec.containers{app}",
+                "kind": "Pod",
+                "name": "probe",
+                "namespace": "shop",
+                "resourceVersion": "548",
+                "uid": "1280b6f6-6f35-49f6-a9d2-61c26b9c50dc"
+            },
+            "kind": "Event",
+            "lastTimestamp": "2026-12-27T06:03:30Z",
+            "message": "Successfully pulled image \"busybox:1.36\" in 2.831s (2.831s including waiting). Image size: 2217006 bytes.",
+            "metadata": {
+                "creationTimestamp": "2026-12-27T06:03:30Z",
+                "name": "probe.18f5071485c73092",
+                "namespace": "shop",
+                "resourceVersion": "553",
+                "uid": "89897d3b-e77d-46f2-9e1c-1fd4dc33e5ac"
+            },
+            "reason": "Pulled",
+            "reportingComponent": "kubelet",
+            "reportingInstance": "4ad60e76e17c",
+            "source": {
+                "component": "kubelet",
+                "host": "4ad60e76e17c"
+            },
+            "type": "Normal"
+        },
+        {
+            "apiVersion": "v1",
+            "count": 1,
+            "eventTime": null,
+            "firstTimestamp": "2026-12-27T06:03:30Z",
+            "involvedObject": {
+                "apiVersion": "v1",
+                "fieldPath": "spec.containers{app}",
+                "kind": "Pod",
+                "name": "probe",
+                "namespace": "shop",
+                "resourceVersion": "548",
+                "uid": "1280b6f6-6f35-49f6-a9d2-61c26b9c50dc"
+            },
+            "kind": "Event",
+            "lastTimestamp": "2026-12-27T06:03:30Z",
+            "message": "Container created",
+            "metadata": {
+                "creationTimestamp": "2026-12-27T06:03:30Z",
+                "name": "probe.18f5071486c1b211",
+                "namespace": "shop",
+                "resourceVersion": "554",
+                "uid": "29d7786b-1f2f-4f08-befb-94d4a368da6e"
+            },
+            "reason": "Created",
+            "reportingComponent": "kubelet",
+            "reportingInstance": "4ad60e76e17c",
+            "source": {
+                "component": "kubelet",
+                "host": "4ad60e76e17c"
+            },
+            "type": "Normal"
+        },
+        {
+            "apiVersion": "v1",
+            "count": 1,
+            "eventTime": null,
+            "firstTimestamp": "2026-12-27T06:03:30Z",
+            "involvedObject": {
+                "apiVersion": "v1",
+                "fieldPath": "spec.containers{app}",
+                "kind": "Pod",
+                "name": "probe",
+                "namespace": "shop",
+                "resourceVersion": "548",
+                "uid": "1280b6f6-6f35-49f6-a9d2-61c26b9c50dc"
+            },
+            "kind": "Event",
+            "lastTimestamp": "2026-12-27T06:03:30Z",
+            "message": "Container started",
+            "metadata": {
+                "creationTimestamp": "2026-12-27T06:03:31Z",
+                "name": "probe.18f5071489f9eec0",
+                "namespace": "shop",
+                "resourceVersion": "555",
+                "uid": "42d2faec-77ce-4a2e-92d8-7b73761603fa"
+            },
+            "reason": "Started",
+            "reportingComponent": "kubelet",
+            "reportingInstance": "4ad60e76e17c",
+            "source": {
+                "component": "kubelet",
+                "host": "4ad60e76e17c"
+            },
+            "type": "Normal"
+        },
+        {
+            "apiVersion": "v1",
+            "count": 11,
+            "eventTime": null,
+            "firstTimestamp": "2026-12-27T06:03:31Z",
+            "involvedObject": {
+                "apiVersion": "v1",
+                "fieldPath": "spec.containers{app}",
+                "kind": "Pod",
+                "name": "probe",
+                "namespace": "shop",
+                "resourceVersion": "548",
+                "uid": "1280b6f6-6f35-49f6-a9d2-61c26b9c50dc"
+            },
+            "kind": "Event",
+            "lastTimestamp": "2026-12-27T06:04:12Z",
+            "message": "Readiness probe failed: secret-output-xyz\n",
+            "metadata": {
+                "creationTimestamp": "2026-12-27T06:03:31Z",
+                "name": "probe.18f507148b0d6014",
+                "namespace": "shop",
+                "resourceVersion": "584",
+                "uid": "117934c3-67cb-4b86-9cc6-43b372febab6"
+            },
+            "reason": "Unhealthy",
+            "reportingComponent": "kubelet",
+            "reportingInstance": "4ad60e76e17c",
+            "source": {
+                "component": "kubelet",
+                "host": "4ad60e76e17c"
+            },
+            "type": "Warning"
+        }
+    ],
+    "kind": "List",
+    "metadata": {
+        "resourceVersion": ""
+    }
+}
