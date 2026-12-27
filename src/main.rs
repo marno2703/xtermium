@@ -2204,6 +2204,10 @@ async fn save_output(handle: AppHandle, window: tauri::Window, id: u32) -> Res<O
 
 #[tauri::command]
 fn close_tab(app: State<App>, handle: AppHandle, id: u32) {
+    // A Containers place (a tab in a window of its own is ended from here).
+    if let Some(p) = app.places.lock().unwrap().remove(&id) {
+        p.close();
+    }
     let (tab, column) = {
         let mut tabs = app.tabs.lock().unwrap();
         let tab = tabs.remove(&id);
@@ -2327,6 +2331,8 @@ fn tab_attach(app: State<App>, window: tauri::Window, id: u32, out: Channel) -> 
         Some(Tab::Vnc(t)) => t.attach(out),
         // Its columns speak through `files` events, which every window hears.
         Some(Tab::Files(_) | Tab::Local(_)) => {}
+        // A Containers place keeps no channel: the window only has to know it is still there.
+        None if app.places.lock().unwrap().contains_key(&id) => {}
         None => return false,
     }
     if wins::has_tabs(window.label())

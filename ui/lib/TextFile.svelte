@@ -26,6 +26,7 @@
     needs = "",
     onhost = () => {},
     remote = 0,
+    given,
     onid,
     onpath,
     onunsaved,
@@ -45,6 +46,8 @@
     /** Someone else's editor tab, shared in a Terminal Co-op ring (its number there): its text, to
      *  read, and to change once its owner gives you control. */
     remote?: number;
+    /** A text to read and not change, with no file behind it (a container's details): Save as… keeps a copy. */
+    given?: string;
     /** The number the tab took, as other tabs have one: what a ring shares it by. */
     onid: (id: number) => void;
     /** The file was chosen, or saved under another name: the session keeps it. */
@@ -78,7 +81,9 @@
   let binary = $state(false);
   /** What is shown is the strings found in a file that isn't text: to read, and to save elsewhere. */
   let strings = $state(false);
-  const unsaved = $derived(stamp !== 0 && !strings && (text !== kept || eol !== keptEol || gone));
+  /** The text is `given`: read only, from no file. */
+  const fixed = $derived(given !== undefined);
+  const unsaved = $derived(stamp !== 0 && !strings && !fixed && (text !== kept || eol !== keptEol || gone));
   $effect(() => onunsaved(unsaved));
   // The backend hears at once (not with the text, a moment later): closing the window asks by it.
   $effect(() => {
@@ -171,7 +176,7 @@
       return false;
     }
     // The strings found in a file are never written over that file.
-    if (!path || strings) return saveAs();
+    if (!path || strings || fixed) return saveAs();
     if (!over && !gone) {
       const now = await invoke<number | null>("text_stamp", { path, tab: on }).catch(() => null);
       if (now !== null && now !== stamp) {
@@ -184,18 +189,18 @@
 
   export async function saveAs() {
     // A server's file is saved as a copy on this computer, which the tab edits from then on.
-    const name = far ? (path.split("/").pop() ?? "") : path;
-    const to = await invoke<string | null>("pick_save", { start: strings ? `${name}.strings.txt` : name }).catch(() => null);
+    const name = fixed ? session.name : far ? (path.split("/").pop() ?? "") : path;
+    const to = await invoke<string | null>("pick_save", { start: strings ? `${name}.strings.txt` : fixed ? `${name}.txt` : name }).catch(() => null);
     if (!to || !(await write(to, null))) return false;
     // A list of strings is a copy to keep: the tab stays on the file it was read from.
-    if (strings) toast(_("Saved to {path}.", { path: to }));
+    if (strings || fixed) toast(_("Saved to {path}.", { path: to }));
     else onpath(to);
     return true;
   }
 
   /** Looks whether the file changed elsewhere: taken up at once when nothing was typed here. */
   async function look() {
-    if (!stamp || !path || busy || conflict || strings || document.hidden || (far && on === null)) return;
+    if (!stamp || !path || busy || conflict || strings || fixed || document.hidden || (far && on === null)) return;
     // A server that can't be asked just now says nothing about the file.
     const now = await invoke<number | null>("text_stamp", { path, tab: on }).catch(() => stamp);
     if (now === stamp) return;
@@ -260,7 +265,7 @@
   // it while the field's own letters are see-through. Only the lines on screen are made.
   /** Picked in the bar; null: the one the file's name or first line says. */
   let chosen = $state<Lang | null>(null);
-  const lang = $derived(chosen ?? (strings ? "" : langOf(path || session.name, text.slice(0, 200))));
+  const lang = $derived(chosen ?? (strings ? "" : fixed ? "json" : langOf(path || session.name, text.slice(0, 200))));
   const lines = $derived(text.split("\n"));
   /** How far the field is scrolled, how tall it is and how tall a line in it is. */
   let [top, left, tall, lineHeight] = $state([0, 0, 0, 18]);
@@ -407,7 +412,11 @@
   let gone2 = false;
   onMount(() => {
     if (remote) return watch();
-    if (!far) void load(path);
+    if (fixed) {
+      [text, kept, stamp] = [given!, given!, 1];
+      tick().then(() => field && (field.setSelectionRange(0, 0), (field.scrollTop = 0)));
+    }
+    else if (!far) void load(path);
     // A server is asked less often than the disk.
     timer = setInterval(look, far ? 5000 : 2000);
     invoke<number>("text_tab", { title: session.name || path.split(/[\\/]/).pop() || "" }).then((n) => {
@@ -454,11 +463,12 @@
     <!-- Words, not glyphs: the icon set has no disk, and "Save" is read faster than one is found. -->
     <button class="flat" title="Ctrl+S" disabled={!unsaved || busy} onclick={() => save()}>{_("Save")}</button>
     <button class="flat" title={far ? _("Save a copy on this computer and continue editing the copy") : _("Save under another name")} disabled={!stamp || busy} onclick={saveAs}>{_("Save as…")}</button>
-    {#if !far}<button class="flat" title={unsaved ? _("Save or reload first") : _("Open another file in this tab")} disabled={busy || unsaved} onclick={() => choose()}>{_("Open…")}</button>{/if}
-    <span class="path grow" title={path}>{#if far}<span class="where">{where || needs}</span>{/if}{path || _("No file chosen")}</span>
+    {#if !far && !fixed}<button class="flat" title={unsaved ? _("Save or reload first") : _("Open another file in this tab")} disabled={busy || unsaved} onclick={() => choose()}>{_("Open…")}</button>{/if}
+    <span class="path grow" title={path}>{#if far}<span class="where">{where || needs}</span>{/if}{fixed ? session.name : path || _("No file chosen")}</span>
     {#if unsaved}<span class="weak">{gone ? _("deleted on disk, not saved") : _("not saved")}</span>{/if}
     {#if strings}<span class="weak">{_("Text found in this file. You can't change it here.")}</span>{/if}
-    {#if stamp && !strings}
+    {#if fixed}<span class="weak">{_("You can't change this text here. Save as… keeps a copy.")}</span>{/if}
+    {#if stamp && !strings && !fixed}
       <select value={lang} title={_("Language for the colours")} aria-label={_("Language for the colours")} onchange={(e) => (chosen = e.currentTarget.value as Lang)}>
         <option value="">{_("Plain text")}</option>
         {#each LANGS as [value, name] (value)}<option {value}>{name}</option>{/each}
@@ -530,7 +540,7 @@
           class:painted={!!lang}
           tabindex="0"
           aria-label={_("The file's text")}
-          readonly={(!!remote && !mine) || strings}
+          readonly={(!!remote && !mine) || strings || fixed}
           oninput={() => remote && sendDoc()}
           onscroll={scrolled}
           spellcheck="false"

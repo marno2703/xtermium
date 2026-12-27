@@ -202,20 +202,16 @@ fn cut(s: &str, max: usize) -> String {
     }
 }
 
-/// `s` with what doesn't show written out (`\n`, `\u{1b}`, a right-to-left override); `lines`
-/// keeps line breaks and tabs, for a program's own words.
+/// `s` with what doesn't show written out (`\n`, `\u{1b}`, a right-to-left override), by the
+/// same rule as the question to the person (`agent_guard::hidden`); `lines` keeps line breaks and
+/// tabs, for a program's own words.
 fn shown(s: &str, lines: bool) -> String {
     let mut o = String::with_capacity(s.len());
     for c in s.chars() {
-        let hidden =
-            c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}');
         match c {
             '\n' | '\t' if lines => o.push(c),
             '\r' if lines => {}
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            '\t' => o.push_str("\\t"),
-            c if hidden => o.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c if crate::agent_guard::hidden(c) => o.extend(c.escape_default()),
             c => o.push(c),
         }
     }
@@ -1689,5 +1685,12 @@ mod tests {
         // a server that isn't there is said
         let e = pinned(&kind(PinOpen::Shell, "abc", false)).err().unwrap();
         assert!(e.contains("isn't in this workspace"), "{e}");
+    }
+
+    #[test]
+    fn what_the_question_to_the_person_hides_is_written_out_here_too() {
+        // A no-break space and a soft hyphen pass for a space or nothing: the shared rule names them.
+        assert_eq!(shown("a\u{a0}b\u{ad}c\u{202e}d\n", false), "a\\u{a0}b\\u{ad}c\\u{202e}d\\n");
+        assert_eq!(shown("a\r\nb\tc", true), "a\nb\tc");
     }
 }
