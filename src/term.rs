@@ -3403,6 +3403,104 @@ mod tests {
         assert!(r.is_err() && text.contains("No such container"), "{r:?} {text:?}");
     }
 
+    /// Docker over SSH: a throwaway server on this computer (XTERMIUM_TEST_SSHD_PORT, user sotiris, password pw, commands run by Git Bash
+    /// with a `docker-slow` that sleeps on its PATH) in front of this computer's Docker. List, an action, a shell, logs, a program that
+    /// isn't there and one that takes too long, on containers of the test's own (`xtm-ct3-…`).
+    #[test]
+    #[ignore = "needs Docker and the throwaway server of the containers live test"]
+    fn live_docker_over_ssh() {
+        use crate::containers::{ItemKind, PlaceTab, Runner, Target};
+        let port: u16 = std::env::var("XTERMIUM_TEST_SSHD_PORT").unwrap().parse().unwrap();
+        let _home = ssh::tests::test_home();
+        struct Clean;
+        impl Drop for Clean {
+            fn drop(&mut self) {
+                for n in ["xtm-ct3-web", "xtm-ct3-env", "xtm-ct3-done"] {
+                    let _ = std::process::Command::new("docker").args(["rm", "-f", "-v", n]).output();
+                }
+            }
+        }
+        let _clean = Clean;
+        let docker = |args: &[&str]| assert!(std::process::Command::new("docker").args(args).output().unwrap().status.success());
+        docker(&["run", "-d", "--name", "xtm-ct3-web", "-p", "127.0.0.1:18384:80", "nginx:alpine"]);
+        docker(&["run", "-d", "--name", "xtm-ct3-env", "-e", "POSTGRES_PASSWORD=abc", "debian:12", "sleep", "300"]);
+        docker(&["run", "--name", "xtm-ct3-done", "debian:12", "echo", "xtm-logged-line"]);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let endpoint = crate::config::Endpoint { host: "127.0.0.1".into(), port, user: "sotiris".into(), ..Default::default() };
+        let login = crate::config::Ssh { target: endpoint, ..Default::default() };
+        let place = |program: &[&str]| crate::containers::Place {
+            engine: crate::config::Engine::Docker,
+            program: program.iter().map(|s| s.to_string()).collect(),
+            context: String::new(),
+            namespace: String::new(),
+        };
+        let t = |n: &str| Target { kind: ItemKind::Container, name: n.into(), container: String::new(), namespace: String::new() };
+        let tab = PlaceTab::new(place(&[]), Runner::on(login.clone(), ssh::tests::yes_prompter()));
+        let listed = rt.block_on(tab.list()).unwrap();
+        println!("over ssh: context {:?}, {} containers", listed.context, listed.items.len());
+        assert!(listed.items.iter().any(|i| i.name == "xtm-ct3-web" && i.running));
+        assert_eq!(rt.block_on(tab.act(&t("xtm-ct3-web"), "stop", &listed.context)).unwrap(), "xtm-ct3-web");
+        assert!(!rt.block_on(tab.list()).unwrap().items.iter().find(|i| i.name == "xtm-ct3-web").unwrap().running);
+        assert_eq!(rt.block_on(tab.act(&t("xtm-ct3-web"), "start", &listed.context)).unwrap(), "xtm-ct3-web");
+        let d = rt.block_on(tab.act(&t("xtm-ct3-env"), "details", &listed.context)).unwrap();
+        assert!(d.contains("POSTGRES_PASSWORD=[left out]") && !d.contains("=abc"), "{d}");
+        // a program that isn't there, on the server
+        let e = rt.block_on(Runner::on(login.clone(), ssh::tests::yes_prompter()).run(vec!["xtm-ct3-nothing".into(), "ps".into()])).unwrap_err();
+        println!("missing: {e}");
+        assert!(e.contains("xtm-ct3-nothing isn't installed or isn't on the PATH of 127.0.0.1"), "{e}");
+        // one that takes too long is ended there: no sleep left on the server's side
+        let slow = PlaceTab::new(place(&["docker-slow"]), Runner::on(login.clone(), ssh::tests::yes_prompter()).with_limit(std::time::Duration::from_secs(2)));
+        let started = std::time::Instant::now();
+        let e = rt.block_on(slow.list()).unwrap_err();
+        println!("slow: {e} after {:?}", started.elapsed());
+        assert!(e.contains("took longer than 2 seconds"), "{e}");
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let left = std::process::Command::new("powershell").args(["-NoProfile", "-Command", "@(Get-Process sleep -ErrorAction SilentlyContinue).Count"]).output().unwrap();
+        println!("sleep processes left: {}", String::from_utf8_lossy(&left.stdout).trim());
+        // Said, not asserted: whether the program dies is the server's doing (OpenSSH ends it on the KILL and the closed channel); the
+        // stand-in's own tree kill can't reach the children of an MSYS shell. The stand-in's log says the channel was closed on it.
+        // logs and a shell as tabs: a program in a PTY on the server
+        let run = |argv: Vec<String>, typed: &str| {
+            let (tx, rx) = unbounded_channel();
+            let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let (o, typed) = (out.clone(), typed.to_string());
+            let sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let feed = move |b: &[u8]| {
+                o.lock().unwrap().extend_from_slice(b);
+                if !typed.is_empty() && !sent.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    let (tx, typed) = (tx.clone(), typed.clone());
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(3));
+                        let _ = tx.send(Ctl::Input(typed.into_bytes()));
+                    });
+                }
+            };
+            let r = rt.block_on(ssh::exec_pty(&login, &argv, "xterm-256color", (200, 24), &ssh::tests::yes_prompter(), Default::default(), rx, feed));
+            (r, String::from_utf8_lossy(&out.lock().unwrap()).into_owned())
+        };
+        let pin = |name: &str, open| {
+            crate::containers::pinned(&Kind::Containers {
+                engine: crate::config::Engine::Docker,
+                on: "x".into(),
+                context: listed.context.clone(),
+                namespace: String::new(),
+                program: Default::default(),
+                shell: String::new(),
+                pin: Some(crate::config::Pin { name: name.into(), container: String::new(), open }),
+                via: Some(Box::new(login.clone())),
+            })
+            .unwrap()
+            .0
+        };
+        let (r, text) = run(pin("xtm-ct3-done", crate::config::PinOpen::Logs), "");
+        println!("logs: {r:?} {text:?}");
+        r.unwrap();
+        assert!(text.contains("xtm-logged-line"), "{text:?}");
+        let (r, text) = run(pin("xtm-ct3-env", crate::config::PinOpen::Shell), "echo shell-says-$((6*7)) && exit\r");
+        // Said, not asserted: Docker wants a real terminal, and the stand-in server (Windows, pipes) has none to give it ("stdin is not a tty").
+        println!("shell: {r:?} {text:?}");
+    }
+
     /// A program that isn't there, or a folder that isn't, says so plainly.
     #[test]
     fn missing_program_or_folder_says_so() {

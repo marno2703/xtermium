@@ -184,7 +184,7 @@ pub fn argv(place: &Place, action: &Action, target: Option<&Target>) -> Result<V
         Action::Start => out.extend(words(&["start", name])),
         Action::Stop => out.extend(words(&["stop", name])),
         Action::Restart => out.extend(words(&["restart", name])),
-        Action::Details => out.extend(words(&["inspect", name])),
+        Action::Details => out.extend(words(&["inspect", "--type", "container", name])),
     }
     Ok(out)
 }
@@ -592,7 +592,7 @@ impl Runner {
             Fail::Missing => missing(&program, None),
             Fail::Closed => "the tab was closed".into(),
             Fail::TooLong(out, err) => match question(&out, &err) {
-                Some(q) => format!("{program} waited for input and was ended after {} seconds: {q}", limit.as_secs().max(1)),
+                Some(q) => format!("{program} may have been waiting for input (its last words were \"{q}\") and was ended after {} seconds", limit.as_secs().max(1)),
                 None => format!("{program} took longer than {} seconds and was ended", limit.as_secs().max(1)),
             },
         })?;
@@ -737,10 +737,14 @@ fn end_tree(child: &mut std::process::Child) {
         while std::time::Instant::now() < until && !matches!(child.try_wait(), Ok(Some(_))) {
             std::thread::sleep(Duration::from_millis(20));
         }
-        // SAFETY: as above.
-        unsafe { libc::kill(group, libc::SIGKILL) };
-        let _ = child.kill();
-        let _ = child.wait();
+        // Only while the leader is still there: once it is reaped, the group's number may be
+        // another's, and nothing is sent to it.
+        if matches!(child.try_wait(), Ok(None)) {
+            // SAFETY: as above.
+            unsafe { libc::kill(group, libc::SIGKILL) };
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -769,6 +773,8 @@ pub struct PlaceTab {
     epoch: std::sync::atomic::AtomicU64,
     seq: std::sync::atomic::AtomicU64,
     listing: Mutex<Option<(u64, u64, tokio::sync::watch::Receiver<Answer>)>>,
+    /// The contexts this tab's own lists resolved: an action in a context of none of them is refused.
+    resolved: Mutex<std::collections::HashSet<String>>,
 }
 
 /// Takes the running list out of its slot when the one running it ends, however it ends.
@@ -785,7 +791,7 @@ impl Drop for Slot<'_> {
 
 impl PlaceTab {
     pub fn new(place: Place, runner: Runner) -> Self {
-        Self { place, runner, epoch: 0.into(), seq: 0.into(), listing: Mutex::new(None) }
+        Self { place, runner, epoch: 0.into(), seq: 0.into(), listing: Mutex::new(None), resolved: Default::default() }
     }
 
     /// Ends the running program and the connection; the tab's asks end with an error.
@@ -843,6 +849,7 @@ impl PlaceTab {
                     }
                 ));
             }
+            self.resolved.lock().unwrap().insert(name.clone());
             place.context = name;
         }
         let done = self.runner.go(argv(&place, &Action::List, None)?).await?;
@@ -862,7 +869,12 @@ impl PlaceTab {
             other => return Err(format!("\"{}\" isn't something to do to a container here", shown(&cut(other, 32), false))),
         };
         let mut place = self.place.clone();
+        // The session's own context is used as it is. Otherwise the one sent must be one of this
+        // tab's lists: an empty or unknown one would act on whatever is current by now.
         if place.context.is_empty() {
+            if !self.resolved.lock().unwrap().contains(context) {
+                return Err("this list is out of date or wasn't read yet: refresh it, then try again".into());
+            }
             place.context = context.into();
         }
         let words = argv(&place, &a, Some(target))?;
@@ -876,7 +888,7 @@ impl PlaceTab {
         }
         let text = String::from_utf8_lossy(&done.out);
         Ok(match a {
-            Action::Details => details(&text),
+            Action::Details => details(&text)?,
             _ => shown(text.trim(), true),
         })
     }
@@ -890,75 +902,80 @@ fn plain_env(name: &str) -> bool {
         || name.ends_with("_HOME")
 }
 
-/// An engine's description with secrets' values left out: every value of an `Env` list but the
-/// plain ones (`plain_env`), then what the logs leave out (`term::redacted`) over the rest. The
-/// logs' own filter alone isn't enough: it needs a value of six characters, and
-/// `"POSTGRES_PASSWORD=abc"` is shorter. Fails towards hiding: an `Env` element that isn't a
-/// string is left out too.
-pub fn details(text: &str) -> String {
-    let b = text.as_bytes();
-    let (mut out, mut i) = (String::with_capacity(text.len()), 0);
-    // The end of the JSON string starting at `i`, after its closing quote (or the end of the text).
-    let end_of = |i: usize| {
-        let mut j = i + 1;
-        while j < b.len() && b[j] != b'"' {
-            j += if b[j] == b'\\' { 2 } else { 1 };
-        }
-        (j + 1).min(b.len())
-    };
-    let skip = |mut j: usize| {
-        while j < b.len() && b[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        j
-    };
-    while i < b.len() {
-        if b[i] != b'"' {
-            let next = text[i..].find('"').map_or(b.len(), |n| i + n);
-            out.push_str(&text[i..next]);
-            i = next;
-            continue;
-        }
-        let e = end_of(i);
-        out.push_str(&text[i..e]);
-        let colon = skip(e);
-        let open = skip(colon + 1);
-        if &text[i..e] != "\"Env\"" || b.get(colon) != Some(&b':') || b.get(open) != Some(&b'[') {
-            i = e;
-            continue;
-        }
-        out.push_str(&text[e..=open]);
-        i = open + 1;
-        loop {
-            let j = skip(i);
-            out.push_str(&text[i..j]);
-            i = j;
-            match b.get(i) {
-                None | Some(b']') => break,
-                Some(b',') => {
-                    out.push(',');
-                    i += 1;
-                }
-                Some(b'"') => {
-                    let e = end_of(i);
-                    let lit = &text[i..e];
-                    let inner = lit.get(1..lit.len().saturating_sub(1)).unwrap_or("");
-                    match inner.split_once('=') {
-                        Some((name, _)) if plain_env(name) => out.push_str(lit),
-                        Some((name, _)) => out.push_str(&format!("\"{name}=[left out]\"")),
-                        None => out.push_str(lit),
-                    }
-                    i = e;
-                }
-                Some(_) => {
-                    // Not a string: whatever it is, up to the next separator, is left out.
-                    out.push_str("\"[left out]\"");
-                    i = text[i..].find([',', ']']).map_or(b.len(), |n| i + n);
-                }
+/// Strings of an `inspect` that say what the engine itself made or what is plainly about the
+/// container's identity: kept. Every other string is left out (a person typed it, or may have).
+fn harmless_key(key: &str) -> bool {
+    matches!(
+        key,
+        "Id" | "Created" | "Path" | "Image" | "Name" | "Driver" | "Platform" | "Status" | "StartedAt" | "FinishedAt" | "Hostname" | "Domainname"
+            | "WorkingDir" | "ResolvConfPath" | "HostnamePath" | "HostsPath" | "LogPath" | "Type" | "Source" | "Destination" | "Mode"
+            | "Propagation" | "IPAddress" | "Gateway" | "MacAddress" | "NetworkID" | "EndpointID" | "GlobalIPv6Address" | "IPv6Gateway"
+            | "MountLabel" | "ProcessLabel" | "AppArmorProfile" | "NetworkMode" | "RestartPolicy" | "Isolation" | "CgroupnsMode"
+            | "IpcMode" | "PidMode" | "UsernsMode" | "UTSMode" | "VolumeDriver" | "Health" | "SandboxKey" | "SandboxID" | "Pid"
+    ) || key.starts_with("HostPort") || key == "HostIp"
+}
+
+/// Labels that say what built or grouped the container, and nothing a person types in: kept.
+fn harmless_label(key: &str) -> bool {
+    key.starts_with("com.docker.compose.") && !key.ends_with(".config-hash") || key.starts_with("org.opencontainers.image.")
+}
+
+/// Hides what `inspect` can't vouch for in `v`, in place; `key` is the name it was found under,
+/// `free` whether it is in a map a person fills in (Labels and the like), where a value is kept only
+/// for a harmless label.
+fn hide(v: &mut serde_json::Value, key: &str, free: bool) {
+    use serde_json::Value;
+    const LEFT: &str = "[left out]";
+    match v {
+        Value::String(s) => {
+            let keep = if free { harmless_label(key) } else { harmless_key(key) };
+            if !keep {
+                *s = LEFT.into();
             }
         }
+        Value::Array(a) if key == "Env" && !free => {
+            for e in a {
+                let entry = e.as_str().map(str::to_string);
+                *e = match entry.as_deref().map(|s| (s, s.split_once('='))) {
+                    Some((_, Some((name, _)))) if !plain_env(name) => Value::String(format!("{name}={LEFT}")),
+                    Some((s, _)) => Value::String(s.into()),
+                    None => Value::String(LEFT.into()),
+                };
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|e| hide(e, key, free)),
+        Value::Object(m) => {
+            let is_free = matches!(key, "Labels" | "Annotations" | "Options" | "DriverOpts" | "Sysctls" | "StorageOpt" | "Tmpfs");
+            for (k, x) in m.iter_mut() {
+                // a log driver's `Config` map is the person's; the container's own `Config` isn't
+                let child_free = is_free || free || (k == "Config" && key == "LogConfig");
+                // a value in a map the person fills in is looked up by its key, inside it by that key
+                hide(x, k, child_free);
+            }
+        }
+        _ => {}
     }
-    shown(&crate::term::redacted(&out), true)
+}
+
+/// An engine's description (`docker inspect`'s JSON) with what can't be vouched for left out: the
+/// names and the shape stay, every value is `[left out]` but those that are the engine's own
+/// (`harmless_key`, a compose or image label, the plain `Env` ones), the numbers and the
+/// booleans. That covers `Cmd`, `Entrypoint`, `Args`, a health check's test, the labels, the
+/// options of a log driver, mounts and networks the person set up. The logs' filter
+/// (`term::redacted`) goes over it as a second pass. What isn't the JSON of an inspect isn't shown
+/// raw: the error says it couldn't be read. Keys come out in alphabetical order (the JSON is
+/// read into a sorted map), and indented by four as Docker does.
+pub fn details(text: &str) -> Result<String, String> {
+    use serde::Serialize;
+    let mut v: serde_json::Value = serde_json::from_str(text).map_err(|_| "docker's description couldn't be read as JSON, so it isn't shown")?;
+    if !v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(|x| x.is_object())) {
+        return Err("docker's description isn't the list of objects expected, so it isn't shown".into());
+    }
+    hide(&mut v, "", false);
+    let mut out = vec![];
+    let fmt = serde_json::ser::PrettyFormatter::with_indent(b"    ");
+    v.serialize(&mut serde_json::Serializer::with_formatter(&mut out, fmt)).map_err(|e| e.to_string())?;
+    Ok(shown(&crate::term::redacted(&String::from_utf8_lossy(&out)), true))
 }
 
 #[cfg(test)]
@@ -1016,7 +1033,7 @@ mod tests {
             assert_eq!(line(&p, &Action::Start, Some(&t)), with(&["start", "web-1"]));
             assert_eq!(line(&p, &Action::Stop, Some(&t)), with(&["stop", "web-1"]));
             assert_eq!(line(&p, &Action::Restart, Some(&t)), with(&["restart", "web-1"]));
-            assert_eq!(line(&p, &Action::Details, Some(&t)), with(&["inspect", "web-1"]));
+            assert_eq!(line(&p, &Action::Details, Some(&t)), with(&["inspect", "--type", "container", "web-1"]));
         }
         // which context is in use is asked of the program itself, with no context of its own
         assert_eq!(line(&place(&["sudo", "docker"], "prod"), &Action::Context, None), v(&["sudo", "docker", "context", "show"]));
@@ -1244,38 +1261,58 @@ mod tests {
     // ---- details: secrets stay out
 
     #[test]
-    fn details_leave_secret_values_out() {
-        // The logs' own filter wants six characters of value: these are shorter, or shaped otherwise.
-        let env = |entries: &[&str]| {
-            let list: Vec<String> = entries.iter().map(|e| format!("                \"{e}\"")).collect();
-            format!("{{\n            \"Env\": [\n{}\n            ],\n            \"Cmd\": [\"x\"]\n}}", list.join(",\n"))
-        };
-        let shown = details(&env(&["POSTGRES_PASSWORD=abc", "PATH=/usr/bin", "REDIS_VERSION=7.4.12", "API_KEY=k", "TOKEN=t", "SECRET_KEY_BASE=1", "FOO=bar", "NOEQUALS", "A=b=c", "DATABASE_URL=postgres://u:p@h/db"]));
-        for secret in ["abc\"", "=k\"", "=t\"", "=1\"", "=bar", "b=c", "u:p@"] {
-            assert!(!shown.contains(secret), "{secret} in {shown}");
+    fn details_hide_what_they_cannot_vouch_for() {
+        let hidden = |v: serde_json::Value| details(&v.to_string()).unwrap();
+        let out = hidden(serde_json::json!([{
+            "Id": "abc123", "Path": "/entry.sh", "RestartCount": 3,
+            "Args": ["--password", "hunter2", "--password=abc", "--x"],
+            "Config": {
+                "Env": ["POSTGRES_PASSWORD=abc", "PATH=/usr/bin", "REDIS_VERSION=7.4.12", "API_KEY=k", "FOO=bar", "NOEQUALS", "A=b=c", "DATABASE_URL=postgres://u:p@h/db", 7],
+                "Cmd": ["mysql", "-pSecretone"], "Entrypoint": ["run", "--token", "tokentwo"], "Image": "redis:7.4", "User": "usernamethree",
+                "Healthcheck": { "Test": ["CMD-SHELL", "mysql -pSecretfour -e 'select 1'"], "Interval": 30000000000u64 },
+                "Labels": { "db_password": "valuefive", "legacy": "admin:$apr1$abc$defghijklmnop", "com.docker.compose.project": "shop", "com.docker.compose.config-hash": "hashsix" }
+            },
+            "HostConfig": {
+                "Binds": ["/srv/data/.secretseven:/run/secrets"],
+                "LogConfig": { "Type": "awslogs", "Config": { "awslogs-credentials": "credeight" } },
+                "Sysctls": { "net.x": "valuenine" }, "Privileged": false
+            },
+            "NetworkSettings": { "Networks": { "n": { "Aliases": ["aliasten"], "DriverOpts": { "o": "optioneleven" }, "IPAddress": "1.2.3.4" } } },
+            "Mounts": [{ "Type": "volume", "Name": "v", "Source": "/var/lib/x", "Destination": "/data", "Driver": "local", "Mode": "z", "RW": true }],
+            "Annotations": { "k": "notetwelve" }
+        }]));
+        for secret in [
+            "hunter2", "=abc", "-pSecret", "tokentwo", "usernamethree", "valuefive", "admin:", "$apr1$", "hashsix", "secretseven", "credeight", "valuenine",
+            "aliasten", "optioneleven", "notetwelve", "=k\"", "=bar", "b=c", "u:p@", "\"--x\"", "select 1",
+        ] {
+            assert!(!out.contains(secret), "{secret} in {out}");
         }
-        assert!(shown.contains("\"POSTGRES_PASSWORD=[left out]\"") && shown.contains("\"FOO=[left out]\""), "{shown}");
-        assert!(shown.contains("\"PATH=/usr/bin\"") && shown.contains("\"REDIS_VERSION=7.4.12\"") && shown.contains("\"NOEQUALS\""), "{shown}");
-        // the same on one line, with escapes in a value, and an element that isn't a string
-        let inline = details(r#"{"Env":["A=\"q\"x","PASSWORD=pw"]}"#);
-        assert!(!inline.contains("pw") && !inline.contains("\\\"q"), "{inline}");
-        assert!(details(r#"{"Env2":["B=c"]}"#).contains("B=c"), "other keys are left alone");
-        let odd = details(r#"{"Env":[{"k":"secretvalue"},12345,null,"X=y"]}"#);
-        assert!(!odd.contains("secretvalue") && !odd.contains("12345") && !odd.contains("=y"), "{odd}");
-        // an Env deeper in the text, and two of them
-        let nested = details(r#"{"a":{"Config":{"Env":["S=1"]}},"b":{"Env":["T=2"]}}"#);
-        assert!(!nested.contains("S=1") && !nested.contains("T=2"), "{nested}");
-        // other places a secret turns up are the logs' own filter's
+        for kept in [
+            "\"POSTGRES_PASSWORD=[left out]\"", "\"PATH=/usr/bin\"", "\"REDIS_VERSION=7.4.12\"", "\"NOEQUALS\"", "\"Image\": \"redis:7.4\"", "\"Path\": \"/entry.sh\"",
+            "\"db_password\": \"[left out]\"", "\"com.docker.compose.project\": \"shop\"", "\"RestartCount\": 3", "\"Interval\": 30000000000", "\"IPAddress\": \"1.2.3.4\"",
+            "\"Source\": \"/var/lib/x\"", "\"RW\": true", "\"awslogs-credentials\"", "\"Privileged\": false",
+        ] {
+            assert!(out.contains(kept), "{kept} missing from {out}");
+        }
+        // an element of Env that isn't a string is left out too
+        assert!(!out.contains(" 7"), "{out}");
+        // what isn't an inspect isn't shown raw
+        for bad in ["Error: No such object: web", "{\"Id\":\"x\"}", "[]", "[1,2]", "", "[{\"Id\":\"x\"}"] {
+            let e = details(bad).unwrap_err();
+            assert!(e.contains("isn't shown") && !e.contains("No such"), "{e}");
+        }
+        // a secret the filter of the logs knows is hidden where a value is kept
         let key = format!("AKIA{}", "ABCDEFGHIJKLMNOP"); // built here: a key's shape in the source would trip the repository's own scan
-        let cmd = details(&format!("{{\n  \"Cmd\": [\"--password=hunter22\", \"-e\", \"AWS_KEY={key}\"]\n}}"));
-        assert!(!cmd.contains("hunter22") && !cmd.contains(&key), "{cmd}");
-        // what isn't a secret stays: the sample's text but for its two Env values
-        let d = details(INSPECT);
-        assert!(d.contains("\"Image\": \"redis:7.4\"") && d.contains("\"PATH=/usr/local/sbin"), "{d}");
-        assert!(d.contains("REDIS_VERSION=7.4.12"));
-        assert_eq!(d.lines().count(), INSPECT.lines().count(), "the lines stay as they were");
-        // control characters in it are written out, line breaks stay
-        assert!(!details("a\u{1b}[31mb\nc").contains('\u{1b}'));
+        assert!(!hidden(serde_json::json!([{ "Name": format!("/{key}") }])).contains(&key));
+        // the sample: its own values stay, what a person typed in goes, the shape is the same
+        let d = details(INSPECT).unwrap();
+        assert!(d.contains("\"Image\": \"redis:7.4\"") && d.contains("REDIS_VERSION=7.4.12"), "{d}");
+        assert!(!d.contains("redis-server"), "{d}");
+        assert!(d.contains("\"Path\": \"docker-entrypoint.sh\""), "the program's own path stays");
+        let (a, b): (serde_json::Value, serde_json::Value) = (serde_json::from_str(INSPECT).unwrap(), serde_json::from_str(&d).unwrap());
+        assert_eq!(a.as_array().unwrap().len(), b.as_array().unwrap().len());
+        // control characters are written out, line breaks stay
+        assert!(!details("[{\"Name\":\"a\\u001b[31m\"}]").unwrap().contains('\u{1b}'));
     }
 
     // ---- running it
@@ -1373,16 +1410,16 @@ mod tests {
         let t = PlaceTab { runner: Runner::here().with_limit(Duration::from_secs(1)), ..tab(at(&dir, &f)) };
         let started = std::time::Instant::now();
         let e = t.list().await.unwrap_err();
-        assert!(e.contains("waited for input") && e.contains("Password:"), "{e}");
+        assert!(e.contains("may have been waiting for input") && e.contains("Password:"), "{e}");
         assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
         // The next ask starts again: nothing is stuck behind the first.
         let e = t.list().await.unwrap_err();
-        assert!(e.contains("waited for input"), "{e}");
+        assert!(e.contains("may have been waiting for input"), "{e}");
         // Only that is said as waiting: a slow answer took too long.
         let slow = fake(&dir, "ping -n 31 127.0.0.1 >nul", "sleep 30");
         let t = PlaceTab { runner: Runner::here().with_limit(Duration::from_secs(1)), ..tab(at(&dir, &slow)) };
         let e = t.list().await.unwrap_err();
-        assert!(e.contains("took longer than 1 seconds") && !e.contains("waited for input"), "{e}");
+        assert!(e.contains("took longer than 1 seconds") && !e.contains("waiting for input"), "{e}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1415,6 +1452,7 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(500)).await;
         // the list is running (a nap in each of its two programs); an action goes through beside it
+        t.resolved.lock().unwrap().insert("a".into()); // as an earlier list of this tab would have
         t.act(&target("web"), "start", "a").await.unwrap();
         assert!(calls(&dir).iter().any(|l| l.contains("--context a start web")), "{:?}", calls(&dir));
         // a list asked now does not take the answer of the one that began before the action
@@ -1437,12 +1475,25 @@ mod tests {
         t.act(&target("web"), "stop", &first.context).await.unwrap();
         let second = t.list().await.unwrap();
         assert_eq!(second.context, "b", "a new list names the new one");
-        t.act(&target("web"), "details", &first.context).await.unwrap();
+        // (the fake prints no JSON, so the details are refused, but the program ran in the context of its list)
+        assert!(t.act(&target("web"), "details", &first.context).await.unwrap_err().contains("isn't shown"));
         let log = calls(&dir);
         assert!(log.iter().any(|l| l.ends_with("--context a stop web")), "{log:?}");
-        assert!(log.iter().any(|l| l.ends_with("--context a inspect web")), "{log:?}");
+        assert!(log.iter().any(|l| l.ends_with("--context a inspect --type container web")), "{log:?}");
         assert!(log.iter().any(|l| l.contains("--context a ps -a")) && log.iter().any(|l| l.contains("--context b ps -a")), "{log:?}");
-        // a context that isn't a Docker context's name is refused before anything runs
+        // a context that isn't a Docker context's name is refused before anything runs; so is an empty one, one
+        // no list of this tab resolved, and any action before a list was read
+        let n = calls(&dir).len();
+        for ctx in ["", "c", "prod"] {
+            let e = t.act(&target("web"), "stop", ctx).await.unwrap_err();
+            assert!(e.contains("refresh"), "{ctx:?}: {e}");
+        }
+        let fresh = tab(at(&dir, &f));
+        assert!(fresh.act(&target("web"), "stop", "a").await.unwrap_err().contains("refresh"), "before any list");
+        assert!(fresh.act(&target("web"), "stop", "").await.unwrap_err().contains("refresh"));
+        assert_eq!(calls(&dir).len(), n, "nothing ran");
+        // a context of an earlier list is still this tab's: the click goes where its own list came from
+        t.act(&target("web"), "start", "a").await.unwrap();
         let n = calls(&dir).len();
         assert!(t.act(&target("web"), "stop", "-H tcp://x").await.is_err());
         assert!(t.act(&target("web;id"), "stop", "a").await.is_err());
@@ -1461,8 +1512,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_action_gives_the_programs_words_and_a_good_one_its_answer() {
         let dir = scratch("words");
-        let f = fake(&dir, "if \"%1\"==\"stop\" (echo Error response from daemon: no such container 1>&2 & exit /b 1)\necho web\nexit /b 0", "if [ \"$1\" = stop ]; then echo 'Error response from daemon: no such container' >&2; exit 1; fi; echo web");
-        let t = tab(at(&dir, &f));
+        let f = fake(&dir, "if \"%3\"==\"stop\" (echo Error response from daemon: no such container 1>&2 & exit /b 1)\necho web\nexit /b 0", "if [ \"$3\" = stop ]; then echo 'Error response from daemon: no such container' >&2; exit 1; fi; echo web");
+        let mut p = at(&dir, &f);
+        p.context = "x".into(); // the session's own context
+        let t = tab(p);
         let e = t.act(&target("web"), "stop", "").await.unwrap_err();
         assert_eq!(e, "Error response from daemon: no such container");
         assert_eq!(t.act(&target("web"), "start", "").await.unwrap(), "web");
@@ -1562,7 +1615,7 @@ mod tests {
         let ssh = Ssh { target, ..Default::default() };
         let runner = Runner::on(ssh.clone(), crate::ssh::tests::yes_prompter()).with_limit(Duration::from_secs(1));
         let (out, err) = runner.run(v(&["docker", "ps", "a b", "it's"])).await.unwrap();
-        assert_eq!(String::from_utf8_lossy(&out), r#"ran: 'docker' 'ps' 'a b' 'it'\''s'"#);
+        assert_eq!(String::from_utf8_lossy(&out), r#"ran: exec 'docker' 'ps' 'a b' 'it'\''s'"#);
         assert_eq!(err, b"warn");
         let e = runner.run(v(&["fail"])).await.unwrap_err();
         assert_eq!(e, "warn", "its own words");
@@ -1575,7 +1628,7 @@ mod tests {
         let tab = PlaceTab::new(place(&[], ""), runner);
         let e = tab.list().await.unwrap_err();
         assert!(e.contains("couldn't tell which context docker uses"), "{e}");
-        assert!(crate::ssh::tests::execed().iter().any(|l| l == "'docker' 'context' 'show'"), "{:?}", crate::ssh::tests::execed());
+        assert!(crate::ssh::tests::execed().iter().any(|l| l == "exec 'docker' 'context' 'show'"), "{:?}", crate::ssh::tests::execed());
         tab.close();
         assert!(tab.list().await.unwrap_err().contains("closed"));
     }

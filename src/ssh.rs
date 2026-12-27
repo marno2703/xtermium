@@ -769,7 +769,8 @@ impl std::error::Error for TimedOut {}
 /// happens then is the program's or the shell's own words, which the caller shows as they come
 /// (containers.rs `lacks` adds a note when the shell says it doesn't know the command).
 pub async fn run_on(conn: &Conn, words: &[String], limit: Duration) -> Result<(Vec<u8>, Vec<u8>, u32)> {
-    let line = words.iter().map(|w| quoted(w)).collect::<Vec<_>>().join(" ");
+    // `exec`: the shell is replaced by the program, so the signal at the limit reaches the program.
+    let line = format!("exec {}", words.iter().map(|w| quoted(w)).collect::<Vec<_>>().join(" "));
     let mut ch = conn.handle.channel_open_session().await?;
     ch.exec(true, line).await?;
     ch.eof().await?;
@@ -1462,7 +1463,7 @@ pub(crate) mod tests {
         let (conn, _) = exec_conn().await;
         let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let (out, err, code) = run_on(&conn, &words(&["docker", "ps", "a b", "it's", "$(id)", ""]), Duration::from_secs(10)).await.unwrap();
-        assert_eq!(String::from_utf8_lossy(&out), r#"ran: 'docker' 'ps' 'a b' 'it'\''s' '$(id)' ''"#);
+        assert_eq!(String::from_utf8_lossy(&out), r#"ran: exec 'docker' 'ps' 'a b' 'it'\''s' '$(id)' ''"#);
         assert_eq!((String::from_utf8_lossy(&err).as_ref(), code), ("warn", 0));
         let (_, _, code) = run_on(&conn, &words(&["fail"]), Duration::from_secs(10)).await.unwrap();
         assert_eq!(code, 3);
