@@ -12,6 +12,7 @@ mod automation;
 mod clean;
 mod cli;
 mod config;
+mod containers;
 mod coop;
 mod explorer;
 mod files;
