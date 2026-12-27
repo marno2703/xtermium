@@ -1794,5 +1794,16 @@
   "Access key ID": "访问密钥 ID",
   "Secret key": "私有密钥",
   "Leave the password out of the address": "不要在地址里写密码",
-  "xtermium asks for it when it connects": "连接时 xtermium 会询问"
+  "xtermium asks for it when it connects": "连接时 xtermium 会询问",
+  "Containers": "容器",
+  "Container sessions can't be opened yet.": "容器会话暂时还不能打开。",
+  "Engine": "引擎",
+  "Server missing, pick it again": "找不到、请重新选择服务器",
+  "Context": "上下文",
+  "the current one": "当前的",
+  "Namespace": "命名空间",
+  "empty shows every namespace": "留空则显示所有命名空间",
+  "bash, then sh": "先试 bash，再试 sh",
+  "Another program works too, such as nerdctl or oc. A sudo in front of it has to work without asking for a password.": "也可以用别的程序，比如 nerdctl 或 oc。前面加的 sudo 必须无需密码就能运行。",
+  "Pinned container: {name}": "已固定的容器：{name}"
 }

@@ -240,6 +240,7 @@ fn line(s: &Session) -> Option<String> {
         | Kind::Kvm { .. }
         | Kind::File { .. }
         | Kind::Files { .. }
+        | Kind::Containers { .. }
         | Kind::Agent { .. } => return None,
     };
     let name = clean(&s.name).replace(['=', '[', ']'], "_");

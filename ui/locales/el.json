@@ -1794,5 +1794,16 @@
   "Access key ID": "Αναγνωριστικό κλειδιού πρόσβασης",
   "Secret key": "Μυστικό κλειδί",
   "Leave the password out of the address": "Αφήστε τον κωδικό έξω από τη διεύθυνση",
-  "xtermium asks for it when it connects": "Το xtermium τον ζητά όταν συνδέεται"
+  "xtermium asks for it when it connects": "Το xtermium τον ζητά όταν συνδέεται",
+  "Containers": "Κοντέινερ",
+  "Container sessions can't be opened yet.": "Οι συνεδρίες κοντέινερ δεν ανοίγουν ακόμη.",
+  "Engine": "Μηχανή",
+  "Server missing, pick it again": "Λείπει, διαλέξτε ξανά τον διακομιστή",
+  "Context": "Περιβάλλον",
+  "the current one": "το τρέχον",
+  "Namespace": "Namespace",
+  "empty shows every namespace": "κενό δείχνει όλα τα namespace",
+  "bash, then sh": "bash και μετά sh",
+  "Another program works too, such as nerdctl or oc. A sudo in front of it has to work without asking for a password.": "Δουλεύει και άλλο πρόγραμμα, όπως το nerdctl ή το oc. Ένα sudo μπροστά του πρέπει να λειτουργεί χωρίς να ζητά κωδικό.",
+  "Pinned container: {name}": "Καρφιτσωμένο κοντέινερ: {name}"
 }

@@ -663,6 +663,74 @@ pub enum Kind {
         #[serde(default, skip_serializing_if = "portable_unset")]
         local: Portable,
     },
+    /// A place where containers run, and what runs there (the Containers tab): the engine's own
+    /// program (`docker`, `podman`, `kubectl`) is run on this computer, or on the host of the saved
+    /// SSH session `on` names. With a `pin`, the session is one container opened straight into its
+    /// shell or logs.
+    Containers {
+        engine: Engine,
+        /// "" is this computer, else a saved SSH session's id, looked up in the workspace in use.
+        /// A copy of both points at the copied server (`Store::ids`, `sync_sessions`, `merge`).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        on: String,
+        /// Docker: a context's name; Kubernetes: a kubeconfig context. "" is the current one, which
+        /// is never changed.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        context: String,
+        /// Kubernetes: "" is every namespace.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        namespace: String,
+        /// "" is `docker`, `podman` or `kubectl`; else another name or path, one for each system.
+        #[serde(default, skip_serializing_if = "portable_unset")]
+        program: Portable,
+        /// The shell to try in a container; "" tries `bash`, then `sh`.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        shell: String,
+        /// A pinned container; none for the place itself.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pin: Option<Pin>,
+        /// The SSH session `on` names, as it connects: its shared login filled in
+        /// (`Store::resolve`). Never stored, synced, exported or sent to the page, and Kind has no
+        /// `Debug`, so a password in it can't reach a log by accident.
+        #[serde(skip)]
+        via: Option<Box<Ssh>>,
+    },
+}
+
+/// What a Containers session talks to.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    #[default]
+    Docker,
+    Podman,
+    Kubernetes,
+}
+
+/// A container pinned as a session: by name (Docker, Podman), or `kind/name` (Kubernetes) and the
+/// container in it when there are several.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+pub struct Pin {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub container: String,
+    #[serde(default, skip_serializing_if = "PinOpen::is_default")]
+    pub open: PinOpen,
+}
+
+/// What a pinned container opens.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PinOpen {
+    #[default]
+    Shell,
+    Logs,
+}
+
+impl PinOpen {
+    fn is_default(&self) -> bool {
+        *self == Self::Shell
+    }
 }
 
 /// What a Files session reaches its server by.
@@ -1352,12 +1420,19 @@ impl Store {
     /// Adds sessions, tunnels and folder tags that aren't there yet. Returns (sessions, tunnels) added.
     pub fn merge(&mut self, other: Store) -> (usize, usize) {
         let before = (self.sessions.len(), self.tunnels.len());
-        for s in other.sessions {
+        let mut moved = std::collections::HashMap::<String, String>::new();
+        for mut s in other.sessions {
             // Only what was here before counts: two of one name in the file itself both come.
             if !self.sessions[..before.0].iter().any(|e| e.name == s.name && e.folder == s.folder) {
+                // An id already taken here is a copy's: new one, and places that came with it follow.
+                if !s.id.is_empty() && self.sessions.iter().any(|e| e.id == s.id) {
+                    let new = vault::hex(&vault::random::<16>());
+                    moved.insert(std::mem::replace(&mut s.id, new.clone()), new);
+                }
                 self.sessions.push(s);
             }
         }
+        follow(&mut self.sessions[before.0..], &moved);
         for t in other.tunnels {
             if !self.tunnels.iter().any(|e| e.name == t.name) {
                 self.tunnels.push(t);
@@ -1443,6 +1518,18 @@ impl Store {
                 self.resolve_endpoint(target);
                 if let Some(j) = jump {
                     self.resolve_endpoint(j);
+                }
+                None
+            }
+            // The saved SSH session `on` names, as it connects. Any other kind, or none, leaves it empty.
+            Kind::Containers { on, via, .. } => {
+                *via = None;
+                if let Some(Session { kind: Kind::Ssh(s), .. }) = self.sessions.iter().find(|s| !on.is_empty() && s.id == *on) {
+                    let mut kind = Kind::Ssh(s.clone());
+                    self.resolve(&mut kind);
+                    if let Kind::Ssh(s) = kind {
+                        *via = Some(Box::new(s));
+                    }
                 }
                 None
             }
@@ -1564,7 +1651,16 @@ impl Store {
         for s in &mut self.sessions {
             let key = (s.folder.clone(), s.name.clone());
             s.agent_rule = rules.get(&key).map_or(s.agent_rule, |r| s.agent_rule.max(*r));
-            s.id = sessions.get(&key).cloned().unwrap_or_default();
+            // A new one needs its id now: a place that came with its server points at it.
+            s.id = sessions.get(&key).cloned().unwrap_or_else(|| vault::hex(&vault::random::<16>()));
+        }
+        // Places that came with their server point at this workspace's copy of it, not the source's.
+        let mine: std::collections::HashMap<(&str, &str), &str> = self.sessions.iter().map(|s| ((s.folder.as_str(), s.name.as_str()), s.id.as_str())).collect();
+        let moved: std::collections::HashMap<String, String> =
+            from.sessions.iter().filter(|s| !s.id.is_empty()).filter_map(|s| Some((s.id.clone(), mine.get(&(s.folder.as_str(), s.name.as_str()))?.to_string()))).collect();
+        let came: std::collections::HashSet<(String, String)> = from.sessions.iter().map(|s| (s.folder.clone(), s.name.clone())).collect();
+        for s in self.sessions.iter_mut().filter(|s| came.contains(&(s.folder.clone(), s.name.clone()))) {
+            follow(std::slice::from_mut(s), &moved);
         }
         for f in &mut self.folders {
             f.id = folders.get(&f.path).cloned().unwrap_or_default();
@@ -1585,6 +1681,7 @@ impl Store {
         use sha2::{Digest, Sha256};
         let mut changed = false;
         let mut nth = std::collections::HashMap::<String, u32>::new();
+        let mut renamed = std::collections::HashMap::<String, String>::new();
         let mut own = |id: &mut String, what: String| {
             let ok = !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric());
             if ok && seen.insert(id.clone()) {
@@ -1593,13 +1690,18 @@ impl Store {
             let n = nth.entry(what.clone()).or_default();
             *n += 1;
             let worked = named.map(|ws| vault::hex(&Sha256::digest(format!("xtermium id\0{ws}\0{what}\0{n}").as_bytes())[..16]));
-            *id = worked.filter(|w| !seen.contains(w)).unwrap_or_else(|| vault::hex(&vault::random::<16>()));
+            let was = std::mem::replace(id, worked.filter(|w| !seen.contains(w)).unwrap_or_else(|| vault::hex(&vault::random::<16>())));
             seen.insert(id.clone());
+            if !was.is_empty() {
+                renamed.insert(was, id.clone());
+            }
             changed = true;
         };
         own(&mut self.id, "workspace".into());
         self.sessions.iter_mut().for_each(|s| own(&mut s.id, format!("session\0{}\0{}", s.folder, s.name)));
         self.folders.iter_mut().for_each(|f| own(&mut f.id, format!("folder\0{}", f.path)));
+        // A copy's places follow the copy of their server, not the original's.
+        follow(&mut self.sessions, &renamed);
         changed
     }
 
@@ -1656,6 +1758,19 @@ impl Store {
             sessions: self.sessions.iter().filter(|s| ids.contains(&s.id) || inside(&s.folder)).cloned().collect(),
             folders: self.folders.iter().filter(|f| inside(&f.path)).cloned().collect(),
             ..Default::default()
+        }
+    }
+}
+
+/// Points each Containers session in `sessions` at the new id of its server (`moved`: old id to
+/// new), for sessions copied together with their server. A server that wasn't copied isn't in
+/// `moved`, so `on` stays as it was.
+fn follow(sessions: &mut [Session], moved: &std::collections::HashMap<String, String>) {
+    for s in sessions {
+        if let Kind::Containers { on, .. } = &mut s.kind
+            && let Some(to) = moved.get(on.as_str())
+        {
+            *on = to.clone();
         }
     }
 }
@@ -2144,6 +2259,120 @@ mod tests {
         assert!(files().contains(&"ftp-plain".to_string()), "it is sealed and re-sealed with the other files");
         plain_forget("plain-test.example:21").unwrap();
         assert!(!plain_known("plain-test.example:21"));
+    }
+
+    fn place(engine: Engine, on: &str) -> Kind {
+        Kind::Containers { engine, on: on.into(), context: String::new(), namespace: String::new(), program: Portable::default(), shell: String::new(), pin: None, via: None }
+    }
+
+    fn server(name: &str, id: &str) -> Session {
+        Session { id: id.into(), ..Session::new(name, "", Kind::Ssh(Ssh { target: Endpoint { host: format!("{name}.example"), user: "me".into(), password: Some("secret".into()), ..Default::default() }, ..Default::default() })) }
+    }
+
+    fn on_of(s: &Session) -> String {
+        let Kind::Containers { on, .. } = &s.kind else { panic!("not a place") };
+        on.clone()
+    }
+
+    /// A place goes through TOML as it was; defaults and the resolved login are left out.
+    #[test]
+    fn containers_sessions_round_trip() {
+        let plain = place(Engine::Docker, "");
+        let text = toml::to_string(&Session::new("x", "", plain.clone())).unwrap();
+        assert!(text.contains("type = \"containers\"") && text.contains("engine = \"docker\""), "{text}");
+        for left_out in ["on", "context", "namespace", "program", "shell", "pin", "via"] {
+            assert!(!text.lines().any(|l| l.starts_with(left_out)), "{left_out} is a default: {text}");
+        }
+        assert!(toml::from_str::<Session>(&text).unwrap().kind == plain);
+
+        let full = Kind::Containers {
+            engine: Engine::Kubernetes,
+            on: "abc123".into(),
+            context: "prod".into(),
+            namespace: "web".into(),
+            program: Portable::Each { windows: "kubectl.exe".into(), macos: String::new(), linux: "sudo kubectl".into() },
+            shell: "zsh".into(),
+            pin: Some(Pin { name: "deployment/web".into(), container: "app".into(), open: PinOpen::Logs }),
+            via: Some(Box::new(Ssh { target: Endpoint { host: "hunter-host".into(), password: Some("hunter2".into()), ..Default::default() }, ..Default::default() })),
+        };
+        let text = toml::to_string(&Session::new("y", "", full.clone())).unwrap();
+        assert!(text.contains("engine = \"kubernetes\"") && text.contains("open = \"logs\""), "{text}");
+        let json = serde_json::to_string(&Session::new("y", "", full.clone())).unwrap();
+        for out in [&text, &json] {
+            assert!(!out.contains("via") && !out.contains("hunter"), "the resolved login never leaves: {out}");
+        }
+        let Kind::Containers { via, pin, .. } = toml::from_str::<Session>(&text).unwrap().kind else { panic!() };
+        assert!(via.is_none() && pin.unwrap().open == PinOpen::Logs);
+        // A pin names only what it has to: the way it opens is the shell.
+        let pin: Session = toml::from_str("name = \"z\"\n[kind]\ntype = \"containers\"\nengine = \"podman\"\n[kind.pin]\nname = \"web\"\n").unwrap();
+        assert!(matches!(&pin.kind, Kind::Containers { engine: Engine::Podman, pin: Some(Pin { open: PinOpen::Shell, container, .. }), .. } if container.is_empty()));
+    }
+
+    /// `via` is the SSH session `on` names, in the workspace in use, as it connects (its shared
+    /// login filled in); an id that isn't there, or a session that isn't SSH, leaves it empty.
+    #[test]
+    fn a_place_resolves_its_server() {
+        let login = Credential { id: "cred".into(), name: "ops".into(), user: "ops".into(), password: "pw".into(), ..Default::default() };
+        let mut web = server("web", "ssh1");
+        if let Kind::Ssh(s) = &mut web.kind {
+            s.target.credential = "cred".into();
+        }
+        let shell = Session { id: "sh1".into(), ..Session::new("local", "", Kind::Shell { program: Default::default(), dir: Default::default() }) };
+        let store = Store { sessions: vec![web, shell], credentials: vec![login], ..Default::default() };
+        let via = |on: &str| {
+            let mut k = place(Engine::Docker, on);
+            store.resolve(&mut k);
+            let Kind::Containers { via, .. } = k else { panic!() };
+            via
+        };
+        let v = via("ssh1").expect("the server is found");
+        assert_eq!((v.target.host.as_str(), v.target.user.as_str(), v.target.password.as_deref()), ("web.example", "ops", Some("pw")));
+        assert!(via("").is_none(), "this computer");
+        assert!(via("gone").is_none(), "an id that isn't there");
+        assert!(via("sh1").is_none(), "only an SSH session counts");
+    }
+
+    /// A copy of a place together with its server points at the copied server; a copy made
+    /// without it keeps `on`.
+    #[test]
+    fn a_cloned_place_follows_its_server() {
+        let mut all = Store { sessions: vec![server("web", "a1"), Session { id: "c1".into(), ..Session::new("docker", "", place(Engine::Docker, "a1")) }], ..Default::default() };
+        // A workspace clone: the same ids, then given their own (`own_ids`).
+        let copy = all.data("").unwrap();
+        all.workspaces.push(Workspace { name: "Work (clone)".into(), data: copy });
+        all.own_ids();
+        let (orig, copy) = (&all.sessions, &all.workspaces[0].data.sessions);
+        assert_eq!(on_of(&orig[1]), orig[0].id, "the original is untouched");
+        assert_ne!(copy[0].id, orig[0].id);
+        assert_eq!(on_of(&copy[1]), copy[0].id, "the copy follows its own server");
+
+        // A workspace sync: the place is new there, its server too.
+        let mut there = Store::default();
+        there.sync_sessions(&all.data("").unwrap());
+        there.own_ids();
+        assert_eq!(on_of(&there.sessions[1]), there.sessions[0].id);
+        assert_ne!(there.sessions[0].id, "a1");
+        // Synced again, the same places update under their ids and keep pointing.
+        let ids: Vec<String> = there.sessions.iter().map(|s| s.id.clone()).collect();
+        there.sync_sessions(&all.data("").unwrap());
+        there.own_ids();
+        assert_eq!(there.sessions.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), ids);
+        assert_eq!(on_of(&there.sessions[1]), ids[0]);
+
+        // Copied without its server: `on` stays as it was.
+        let mut alone = Store::default();
+        alone.sync_sessions(&Store { sessions: vec![all.sessions[1].clone()], ..Default::default() });
+        alone.own_ids();
+        assert_eq!(on_of(&alone.sessions[0]), "a1");
+
+        // An import brings sessions whose ids are taken here: the place follows its own server.
+        let mut here = Store { sessions: vec![server("other", "a1")], ..Default::default() };
+        here.merge(all.data("").unwrap());
+        here.own_ids();
+        let (srv, plc) = (&here.sessions[1], &here.sessions[2]);
+        assert_eq!(srv.name, "web");
+        assert_eq!(on_of(plc), srv.id);
+        assert_ne!(srv.id, "a1");
     }
 
     #[test]

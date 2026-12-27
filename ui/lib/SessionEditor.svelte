@@ -1,7 +1,7 @@
 <script lang="ts">
   import { _, N_ } from "./i18n.svelte";
   import { invoke } from "@tauri-apps/api/core";
-  import { AGENT_EFFORTS, AGENT_MODES, AGENT_RULES, AGENTS, broadcasts, EFFORT_TOOLS, here, KIND_COLOR, MCP_TOOLS, KIND_ICON, KVM_VENDORS, newEndpoint, newKind, SKILL_TOOLS, type FilesHow, type Kind, type KindName, type Session } from "./api";
+  import { AGENT_EFFORTS, AGENT_MODES, AGENT_RULES, AGENTS, broadcasts, EFFORT_TOOLS, ENGINE_PROGRAM, ENGINES, here, KIND_COLOR, MCP_TOOLS, KIND_ICON, KVM_VENDORS, newEndpoint, newKind, SKILL_TOOLS, sshSessions, type FilesHow, type Kind, type KindName, type Session } from "./api";
   import Appearance from "./Appearance.svelte";
   import Ciphers from "./Ciphers.svelte";
   import Endpoint from "./Endpoint.svelte";
@@ -86,8 +86,8 @@
     el.value = "";
   }
 
-  // What reaches a machine first, then what doesn't: two rows of six.
-  const KINDS: [KindName, string][] = [["ssh", "SSH"], ["rdp", "RDP"], ["vnc", "VNC"], ["kvm", "BMC"], ["telnet", "Telnet"], ["winrm", "WinRM"], ["browser", N_("Browser")], ["shell", N_("Shell")], ["serial", N_("Serial")], ["file", N_("File")], ["files", N_("File transfer")], ["agent", N_("AI Agent")]];
+  // What reaches a machine first, then what doesn't: rows of five, so the longer names fit.
+  const KINDS: [KindName, string][] = [["ssh", "SSH"], ["rdp", "RDP"], ["vnc", "VNC"], ["kvm", "BMC"], ["telnet", "Telnet"], ["winrm", "WinRM"], ["browser", N_("Browser")], ["shell", N_("Shell")], ["serial", N_("Serial")], ["file", N_("File")], ["files", N_("File transfer")], ["containers", N_("Containers")], ["agent", N_("AI Agent")]];
   /** The ways a File transfer session reaches its server (src/config.rs `FilesHow`). */
   const HOWS: [FilesHow, string][] = [["sftp", "SFTP"], ["s3", "S3"], ["ftp", "FTP"]];
   type Files = Extract<Kind, { type: "files" }>;
@@ -121,6 +121,7 @@
     if (k.type === "serial") return k.port.trim();
     if (k.type === "file") return k.path.trim().split(/[\\/]/).pop() || _("File");
     if (k.type === "files" && k.how === "s3") return (k.bucket ?? "").trim() || "S3";
+    if (k.type === "containers") return k.pin?.name || ENGINES.find(([id]) => id === k.engine)?.[1] || "";
     if (k.type === "agent") return k.tool === "custom" ? (k.args.trim().split(/\s+/)[0] ?? "") : (AGENTS.find(([id]) => id === k.tool)?.[1] ?? "");
     return hostOf(k);
   });
@@ -194,6 +195,8 @@
     const v = $state.snapshot(s);
     v.name = v.name.trim() || fallback;
     // What there was to choose from is settled; another folder's, or computer's, stays known too.
+    // Kubernetes alone has namespaces: one typed and then switched away from isn't kept.
+    if (v.kind.type === "containers" && v.kind.engine !== "kubernetes") v.kind.namespace = "";
     if (v.kind.type === "agent") {
       const add = (known: string[] | undefined, found: string[] | null) => (found ? [...new Set([...(known ?? []), ...found])] : known);
       v.kind.mcp_known = add(v.kind.mcp_known, servers);
@@ -385,6 +388,30 @@
       <input bind:value={() => f.start ?? "", (v) => (f.start = v)} placeholder={f.how === "s3" ? _("a prefix in the bucket; leave empty for the top") : _("leave empty to start where the server puts you")} spellcheck="false" />
       <span>{_("This computer")}</span>
       <PathInput bind:value={() => f.local ?? "", (v) => (f.local = v)} dirs placeholder={_("your home folder")} />
+    {:else if s.kind.type === "containers"}
+      {@const c = s.kind}
+      <span>{_("Engine")}</span>
+      <div class="seg">
+        {#each ENGINES as [id, label] (id)}
+          <button class:selected={c.engine === id} aria-pressed={c.engine === id} onclick={() => (c.engine = id)}>{label}</button>
+        {/each}
+      </div>
+      <span>{_("Where")}</span>
+      <select bind:value={() => c.on ?? "", (v) => (c.on = v)}>
+        <option value="">{_("This computer")}</option>
+        {#each sshSessions(app.store.session) as o (o.id)}<option value={o.id}>{o.label}</option>{/each}
+        <!-- A server that is gone stays as it was until another is picked. -->
+        {#if c.on && !sshSessions(app.store.session).some((o) => o.id === c.on)}<option value={c.on}>{_("Server missing, pick it again")}</option>{/if}
+      </select>
+      <span>{_("Context")}</span><input bind:value={() => c.context ?? "", (v) => (c.context = v)} placeholder={_("the current one")} spellcheck="false" />
+      {#if c.engine === "kubernetes"}
+        <span>{_("Namespace")}</span><input bind:value={() => c.namespace ?? "", (v) => (c.namespace = v)} placeholder={_("empty shows every namespace")} spellcheck="false" />
+      {/if}
+      <span>{_("Program")}</span><PathInput bind:value={() => c.program ?? "", (v) => (c.program = v)} exec placeholder={ENGINE_PROGRAM[c.engine]} />
+      <span>{_("Shell")}</span><input bind:value={() => c.shell ?? "", (v) => (c.shell = v)} placeholder={_("bash, then sh")} spellcheck="false" />
+      <span></span>
+      <p class="weak">{_("Another program works too, such as nerdctl or oc. A sudo in front of it has to work without asking for a password.")}</p>
+      {#if c.pin}<span></span><p class="weak">{_("Pinned container: {name}", { name: c.pin.container ? `${c.pin.name} (${c.pin.container})` : c.pin.name })}</p>{/if}
     {:else if s.kind.type === "browser"}
       {@const web = s.kind}
       <span>{_("URL")}</span><input bind:value={web.url} />
@@ -639,7 +666,7 @@
   /* rows of six, whatever the language: the names end in … rather than reflowing */
   .kinds {
     display: grid;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: var(--gap);
   }
   .kinds button {

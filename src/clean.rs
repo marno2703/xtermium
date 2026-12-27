@@ -176,6 +176,29 @@ impl Store {
                     }
                     h.clone()
                 }
+                Kind::Containers { engine, on, context, namespace, program, shell, pin, .. } => {
+                    // Ids are letters and digits; whatever else is in there is no session's.
+                    on.retain(|c| c.is_ascii_alphanumeric());
+                    on.truncate(64);
+                    *context = text(context).chars().take(253).collect();
+                    // Kubernetes alone has namespaces.
+                    *namespace = if *engine == crate::config::Engine::Kubernetes { host(namespace).chars().take(253).collect() } else { String::new() };
+                    program.clean();
+                    *shell = text(shell).chars().take(256).collect();
+                    if let Some(p) = pin {
+                        (p.name, p.container) = (text(&p.name).chars().take(512).collect(), text(&p.container).chars().take(253).collect());
+                    }
+                    *pin = pin.take().filter(|p| !p.name.is_empty());
+                    match pin {
+                        Some(p) => p.name.clone(),
+                        None => match engine {
+                            crate::config::Engine::Docker => "Docker",
+                            crate::config::Engine::Podman => "Podman",
+                            crate::config::Engine::Kubernetes => "Kubernetes",
+                        }
+                        .into(),
+                    }
+                }
                 Kind::Files { how, target, jump, endpoint: server, region, bucket, path_style, tls, start, local } => {
                     use crate::config::{FilesHow, FtpTls};
                     // Only what the way needs is kept: a field of another way would come back as a surprise.
@@ -556,6 +579,49 @@ mod tests {
         s.background_of(&id.replace('0', "f")).unwrap(); // looked at, never set
         s.sanitize();
         assert_eq!(s.workspace_backgrounds.keys().collect::<Vec<_>>(), [id]);
+    }
+
+    /// A Containers session is trimmed; a namespace is Kubernetes's alone, a pin needs a name, and
+    /// `on` is an id or nothing.
+    #[test]
+    fn containers_sessions_are_cleaned() {
+        use crate::config::{Engine, Kind, Pin, PinOpen, Portable};
+        let place = |engine, pin: Option<Pin>| Kind::Containers {
+            engine,
+            on: " ab12\n/../ ".into(),
+            context: " prod\n ".into(),
+            namespace: " web ".into(),
+            program: Portable::One(" sudo docker ".into()),
+            shell: " zsh\n".into(),
+            pin,
+            via: None,
+        };
+        let pin = |name: &str| Some(Pin { name: name.into(), container: " app ".into(), open: PinOpen::Logs });
+        let mut store = Store {
+            sessions: vec![
+                Session::new("", "", place(Engine::Docker, None)),
+                Session::new("", "", place(Engine::Podman, pin(" "))),
+                Session::new("", "", place(Engine::Kubernetes, pin(" deployment/web "))),
+                Session::new("", "", place(Engine::Kubernetes, None)),
+            ],
+            ..Default::default()
+        };
+        store.sanitize();
+        let at = |i: usize| match &store.sessions[i].kind {
+            Kind::Containers { on, context, namespace, program, shell, pin, .. } => (on.clone(), context.clone(), namespace.clone(), program.here().to_string(), shell.clone(), pin.clone()),
+            _ => panic!("kind changed"),
+        };
+        let (on, context, ns, program, shell, p) = at(0);
+        assert_eq!((on.as_str(), context.as_str(), ns.as_str(), program.as_str(), shell.as_str()), ("ab12", "prod", "", "sudo docker", "zsh"));
+        assert!(p.is_none());
+        assert!(at(1).5.is_none(), "a pin without a name is dropped");
+        assert_eq!(at(1).2, "", "Podman has no namespace");
+        let p = at(2).5.unwrap();
+        assert_eq!((p.name.as_str(), p.container.as_str(), p.open), ("deployment/web", "app", PinOpen::Logs), "a valid pin is kept");
+        assert_eq!(at(2).2, "web", "Kubernetes keeps its namespace");
+        assert_eq!(at(3).2, "web");
+        let names: Vec<_> = store.sessions.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["Docker", "Podman", "deployment/web", "Kubernetes"]);
     }
 
     /// A Files session keeps what its way needs, trimmed and in range; the rest is dropped.

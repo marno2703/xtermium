@@ -1794,5 +1794,16 @@
   "Access key ID": "Käyttöavaimen tunnus",
   "Secret key": "Salainen avain",
   "Leave the password out of the address": "Jätä salasana pois osoitteesta",
-  "xtermium asks for it when it connects": "xtermium kysyy sitä yhdistettäessä"
+  "xtermium asks for it when it connects": "xtermium kysyy sitä yhdistettäessä",
+  "Containers": "Kontit",
+  "Container sessions can't be opened yet.": "Konttiistuntoja ei voi vielä avata.",
+  "Engine": "Moottori",
+  "Server missing, pick it again": "Puuttuu, valitse palvelin uudelleen",
+  "Context": "Konteksti",
+  "the current one": "nykyinen",
+  "Namespace": "Nimiavaruus",
+  "empty shows every namespace": "tyhjä näyttää kaikki nimiavaruudet",
+  "bash, then sh": "bash, sitten sh",
+  "Another program works too, such as nerdctl or oc. A sudo in front of it has to work without asking for a password.": "Myös toinen ohjelma käy, esimerkiksi nerdctl tai oc. Sen edessä olevan sudon on toimittava kysymättä salasanaa.",
+  "Pinned container: {name}": "Kiinnitetty kontti: {name}"
 }

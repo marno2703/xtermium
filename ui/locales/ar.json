@@ -1794,5 +1794,16 @@
   "Access key ID": "معرّف مفتاح الوصول",
   "Secret key": "المفتاح السري",
   "Leave the password out of the address": "لا تضع كلمة المرور في العنوان",
-  "xtermium asks for it when it connects": "يطلبها xtermium عند الاتصال"
+  "xtermium asks for it when it connects": "يطلبها xtermium عند الاتصال",
+  "Containers": "الحاويات",
+  "Container sessions can't be opened yet.": "لا يمكن فتح جلسات الحاويات بعد.",
+  "Engine": "المحرّك",
+  "Server missing, pick it again": "مفقود, اختر الخادم مرة أخرى",
+  "Context": "السياق",
+  "the current one": "الحالي",
+  "Namespace": "مساحة الأسماء",
+  "empty shows every namespace": "إن تُركت فارغة تُعرض كل مساحات الأسماء",
+  "bash, then sh": "bash ثم sh",
+  "Another program works too, such as nerdctl or oc. A sudo in front of it has to work without asking for a password.": "يمكن استخدام برنامج آخر مثل nerdctl أو oc. يجب أن يعمل sudo قبله دون أن يطلب كلمة مرور.",
+  "Pinned container: {name}": "حاوية مثبّتة: {name}"
 }

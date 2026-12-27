@@ -1794,5 +1794,16 @@
   "Access key ID": "アクセスキー ID",
   "Secret key": "シークレットキー",
   "Leave the password out of the address": "アドレスにパスワードを含めないでください",
-  "xtermium asks for it when it connects": "接続するときに xtermium が尋ねます"
+  "xtermium asks for it when it connects": "接続するときに xtermium が尋ねます",
+  "Containers": "コンテナー",
+  "Container sessions can't be opened yet.": "コンテナーのセッションはまだ開けません。",
+  "Engine": "エンジン",
+  "Server missing, pick it again": "見つかりません、サーバーを選び直してください",
+  "Context": "コンテキスト",
+  "the current one": "現在のもの",
+  "Namespace": "ネームスペース",
+  "empty shows every namespace": "空欄なら全ネームスペースを表示",
+  "bash, then sh": "bash、なければ sh",
+  "Another program works too, such as nerdctl or oc. A sudo in front of it has to work without asking for a password.": "nerdctl や oc など、別のプログラムも使えます。前に付ける sudo は、パスワードを聞かれずに動く必要があります。",
+  "Pinned container: {name}": "ピン留めしたコンテナー: {name}"
 }

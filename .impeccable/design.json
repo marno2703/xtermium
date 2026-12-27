@@ -460,6 +460,13 @@
         "canonical": "#78c26e",
         "light": "#3f7f2f",
         "purpose": "Files sessions, the two-column file manager."
+      },
+      "k-containers": {
+        "role": "secondary",
+        "displayName": "Lagoon",
+        "canonical": "#3cbfd6",
+        "light": "#0d7f99",
+        "purpose": "Containers sessions: Docker, Podman and Kubernetes."
       }
     },
     "typographyMeta": {

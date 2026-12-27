@@ -1248,6 +1248,9 @@ async fn one(handle: &AppHandle, tool: &str, args: &Value) -> Result<Value, Stri
         }
         "open" => {
             let session = asked_session(&app.store.lock().unwrap(), args)?.0;
+            if matches!(session.kind, crate::Kind::Containers { .. }) {
+                return Err("Container sessions can't be opened yet.".into());
+            }
             let window = crate::wins::named(handle, args.get("window").and_then(Value::as_str).unwrap_or_default()).await?;
             match asked(&app, handle, Some(&window), "automation-open", json!({ "session": session })).await? {
                 0 => Err("that session opens outside xtermium (Settings > Websites)".into()),
@@ -1750,6 +1753,7 @@ fn kind_name(k: &crate::Kind) -> &'static str {
         crate::Kind::Agent { .. } => "agent",
         crate::Kind::File { .. } => "file",
         crate::Kind::Files { .. } => "files",
+        crate::Kind::Containers { .. } => "containers",
     }
 }
 

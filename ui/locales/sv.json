@@ -1794,5 +1794,16 @@
   "Access key ID": "Åtkomstnyckelns ID",
   "Secret key": "Hemlig nyckel",
   "Leave the password out of the address": "Lämna lösenordet utanför adressen",
-  "xtermium asks for it when it connects": "xtermium frågar efter det när det ansluter"
+  "xtermium asks for it when it connects": "xtermium frågar efter det när det ansluter",
+  "Containers": "Containrar",
+  "Container sessions can't be opened yet.": "Containersessioner kan inte öppnas ännu.",
+  "Engine": "Motor",
+  "Server missing, pick it again": "Saknas, välj servern igen",
+  "Context": "Kontext",
+  "the current one": "den nuvarande",
+  "Namespace": "Namnrymd",
+  "empty shows every namespace": "tomt visar alla namnrymder",
+  "bash, then sh": "bash, sedan sh",
+  "Another program works too, such as nerdctl or oc. A sudo in front of it has to work without asking for a password.": "Ett annat program går också bra, till exempel nerdctl eller oc. En sudo framför måste fungera utan att fråga efter lösenord.",
+  "Pinned container: {name}": "Fäst container: {name}"
 }

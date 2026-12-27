@@ -1794,5 +1794,16 @@
   "Access key ID": "ID de clé d'accès",
   "Secret key": "Clé secrète",
   "Leave the password out of the address": "Laissez le mot de passe hors de l'adresse",
-  "xtermium asks for it when it connects": "xtermium le demande à la connexion"
+  "xtermium asks for it when it connects": "xtermium le demande à la connexion",
+  "Containers": "Conteneurs",
+  "Container sessions can't be opened yet.": "Les sessions de conteneurs ne peuvent pas encore s'ouvrir.",
+  "Engine": "Moteur",
+  "Server missing, pick it again": "Introuvable, choisissez à nouveau le serveur",
+  "Context": "Contexte",
+  "the current one": "le contexte actuel",
+  "Namespace": "Namespace",
+  "empty shows every namespace": "vide : tous les namespaces",
+  "bash, then sh": "bash, puis sh",
+  "Another program works too, such as nerdctl or oc. A sudo in front of it has to work without asking for a password.": "Un autre programme convient aussi, comme nerdctl ou oc. Un sudo devant doit fonctionner sans demander de mot de passe.",
+  "Pinned container: {name}": "Conteneur épinglé : {name}"
 }

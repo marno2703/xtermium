@@ -126,6 +126,7 @@ fn address(kind: &Kind) -> String {
         Kind::File { path, .. } => path.clone(),
         Kind::Files { how: FilesHow::Sftp | FilesHow::Ftp, target, .. } => target.label(),
         Kind::Files { .. } => kind.files_place().map_or_else(String::new, |(h, p)| format!("{h}:{p}")),
+        Kind::Containers { engine, context, .. } => format!("{}{}", format!("{engine:?}").to_lowercase(), if context.is_empty() { String::new() } else { format!(" {context}") }),
         Kind::Agent { .. } => String::new(),
     }
 }
@@ -192,6 +193,11 @@ impl World<'_> {
                 .into_iter()
                 .collect(),
             Kind::Files { target, jump, .. } => direct(&target.host, target.port, jump.clone().or_else(|| self.store.endpoint_gateway(target))),
+            // A place on a server is that server's; on this computer, or with its server gone, it has none of its own (yet).
+            Kind::Containers { on, .. } => match self.store.sessions.iter().find(|s| !on.is_empty() && s.id == *on) {
+                Some(Session { kind: server @ Kind::Ssh(_), .. }) => self.places(server),
+                _ => vec![],
+            },
             Kind::Shell { .. } | Kind::Agent { .. } | Kind::File { .. } => vec![],
         };
         let mut i = 0;
@@ -202,6 +208,17 @@ impl World<'_> {
             i += 1;
         }
         all
+    }
+
+    /// `address`, but a place on a server shows the server.
+    fn address(&self, kind: &Kind) -> String {
+        match kind {
+            Kind::Containers { on, .. } => match self.store.sessions.iter().find(|s| !on.is_empty() && s.id == *on) {
+                Some(Session { kind: server @ Kind::Ssh(_), .. }) => address(server),
+                _ => address(kind),
+            },
+            _ => address(kind),
+        }
     }
 
     /// The rule for `own` (a saved session, or a tab's copy of one) reaching `places`: its own, else
@@ -227,7 +244,7 @@ impl World<'_> {
     /// A session, or what would be one (a typed address, a new session): then `own` is None, and
     /// it starts from the default.
     fn session(&self, own: Option<&Session>, s: &Session) -> Target {
-        Target { name: full_name(s), host: address(&s.kind), rule: self.rule(own, &self.places(&s.kind)), tab: None }
+        Target { name: full_name(s), host: self.address(&s.kind), rule: self.rule(own, &self.places(&s.kind)), tab: None }
     }
 
     fn tab(&self, tool: &str, id: Option<&Value>) -> Result<Target, String> {
@@ -241,7 +258,7 @@ impl World<'_> {
         if let (Kind::Vnc { host, .. }, "upload" | "download" | "file_read" | "file_write" | "file_manage") = (&s.kind, tool) {
             places.push((norm(host), 22));
         }
-        let host = shown.map_or_else(|| address(&s.kind), |(a, _)| a);
+        let host = shown.map_or_else(|| self.address(&s.kind), |(a, _)| a);
         let page = if now.is_some() { host.clone() } else { String::new() };
         Ok(Target { name: full_name(s), host, rule: self.rule(Some(s), &places), tab: Some((id, page)) })
     }
@@ -884,6 +901,35 @@ mod tests {
             let name = t["name"].as_str().unwrap();
             assert!(!["answer", "prompt", "approve", "trust", "accept", "confirm", "agree", "remember"].iter().any(|w| name.contains(w)), "{name}");
         }
+    }
+
+    fn place(on: &str) -> Kind {
+        Kind::Containers { engine: crate::config::Engine::Docker, on: on.into(), context: String::new(), namespace: String::new(), program: Default::default(), shell: String::new(), pin: None, via: None }
+    }
+
+    /// A place on a server is that server's host and port (so its rule, and a stricter one on any
+    /// session to the same host, hold); one on this computer, or whose server is gone, has none.
+    #[test]
+    fn a_place_is_its_servers() {
+        let (rest, none) = (Store::default(), Tabs::new());
+        let guarded = named("db1", ssh("db1.example", 22), Read);
+        let store = Store { sessions: vec![guarded, named("other", ssh("other.example", 2222), Allow)], ..Default::default() };
+        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        assert_eq!(w.places(&place("iddb1")), [("db1.example".to_string(), 22)]);
+        assert_eq!(w.places(&place("idother")), [("other.example".to_string(), 2222)]);
+        assert!(w.places(&place("")).is_empty(), "this computer has no place of its own yet");
+        assert!(w.places(&place("gone")).is_empty());
+        assert_eq!(w.places(&place("iddb1")), w.places(&ssh("db1.example", 22)));
+        // The server's strict rule holds for the place on it, and for no other.
+        let rule = |k: Kind| w.rule(None, &w.places(&k));
+        assert_eq!(rule(place("iddb1")), Read);
+        assert_eq!(rule(place("idother")), Allow);
+        assert_eq!(rule(place("")), Allow);
+        // The question shows the server as the host.
+        let s = named("web", place("iddb1"), Same);
+        assert_eq!(w.session(Some(&s), &s).host, "db1.example:22");
+        let s = named("local", place(""), Same);
+        assert_eq!(w.session(Some(&s), &s).host, "docker");
     }
 
     /// "Always" holds for that tool, there, and for exactly that when that was the answer; never over

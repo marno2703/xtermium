@@ -140,6 +140,8 @@
   /* a file: paper */
   --k-file: #d8d2bc;
   --k-files: #78c26e;
+  /* containers: lagoon cyan, between the shell's teal and WinRM's blue */
+  --k-containers: #3cbfd6;
   --fwd: var(--k-ssh);
   --back: var(--k-shell);
   --broadcast: var(--gold);
@@ -222,6 +224,7 @@
   --k-coop: #7a5f52;
   --k-file: #6f6a55;
   --k-files: #3f7f2f;
+  --k-containers: #0d7f99;
   --mark: #141414;
 }
 /* See-through (api.ts `seeThrough` sets the flag), the fills a pointer or a picked item lays on a

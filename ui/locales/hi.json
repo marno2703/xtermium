@@ -1794,5 +1794,16 @@
   "Access key ID": "एक्सेस की ID",
   "Secret key": "गुप्त कुंजी",
   "Leave the password out of the address": "पते में पासवर्ड न डालें",
-  "xtermium asks for it when it connects": "कनेक्ट करते समय xtermium उसे पूछता है"
+  "xtermium asks for it when it connects": "कनेक्ट करते समय xtermium उसे पूछता है",
+  "Containers": "कंटेनर",
+  "Container sessions can't be opened yet.": "कंटेनर सत्र अभी खोले नहीं जा सकते।",
+  "Engine": "इंजन",
+  "Server missing, pick it again": "गुम है, सर्वर फिर से चुनें",
+  "Context": "संदर्भ",
+  "the current one": "मौजूदा",
+  "Namespace": "नेमस्पेस",
+  "empty shows every namespace": "खाली छोड़ने पर सभी नेमस्पेस दिखते हैं",
+  "bash, then sh": "bash, फिर sh",
+  "Another program works too, such as nerdctl or oc. A sudo in front of it has to work without asking for a password.": "कोई और प्रोग्राम भी चलेगा, जैसे nerdctl या oc। उससे पहले का sudo बिना पासवर्ड पूछे काम करना चाहिए।",
+  "Pinned container: {name}": "पिन किया कंटेनर: {name}"
 }
