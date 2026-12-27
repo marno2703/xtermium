@@ -1804,7 +1804,6 @@
   "empty shows every namespace": "खाली छोड़ने पर सभी नेमस्पेस दिखते हैं",
   "bash, then sh": "bash, फिर sh",
   "Another program works too, such as nerdctl or oc. A sudo in front of it has to work without asking for a password.": "कोई और प्रोग्राम भी चलेगा, जैसे nerdctl या oc। उससे पहले का sudo बिना पासवर्ड पूछे काम करना चाहिए।",
-  "Pinned container: {name}": "पिन किया कंटेनर: {name}",
   "A transfer is still running. It stops if you go on.": "एक ट्रांसफ़र अभी चल रहा है। आगे बढ़ने पर वह रुक जाएगा।",
   "{n} transfers are running or waiting. They stop if you go on.": "{n} ट्रांसफ़र चल रहे हैं या प्रतीक्षा में हैं। आगे बढ़ने पर वे रुक जाएँगे।",
   "{name} is being written straight over a file that was already there. If it stops now, that file stays half written and its old contents are gone.": "{name} को पहले से मौजूद फ़ाइल के ऊपर सीधे लिखा जा रहा है। अभी रोकने पर वह फ़ाइल आधी लिखी रह जाएगी और उसकी पुरानी सामग्री चली जाएगी।",
@@ -1843,5 +1842,11 @@
   "Restart {name}?": "{name} को फिर से शुरू करें?",
   "{name} stops on {place}. Start it again from this list.": "{name} {place} पर रुक जाता है। इसे इसी सूची से फिर शुरू करें।",
   "{name} restarts on {place}. What is open in it is cut off.": "{name} {place} पर फिर शुरू होता है। इसमें जो खुला है वह कट जाएगा।",
-  "Restart": "फिर से शुरू करें"
+  "Restart": "फिर से शुरू करें",
+  "{engine} on {server}": "{server} पर {engine}",
+  "Pin as a session": "सत्र के रूप में पिन करें",
+  "Enter the container's name.": "कंटेनर का नाम डालें।",
+  "A container's name starts with a letter or digit and may hold letters, digits and _ . : / @ -": "कंटेनर का नाम अक्षर या अंक से शुरू होता है और उसमें अक्षर, अंक और _ . : / @ - हो सकते हैं",
+  "Opens": "खोलता है",
+  "Logs": "लॉग"
 }

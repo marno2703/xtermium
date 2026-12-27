@@ -7,7 +7,7 @@
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { bindings, cell, chord, DIRECTIONS, EDGES, even, fill as fillIn, follow, MOVES, neighbour, nudge, resize as resized, placeholders, stays, tile, tileRows, zoomed, type Filter, type Sizes, altGr } from "./lib/actions";
   import { arrange, dropPart, GROUP_ICON, groupAt, newGroup, type TabGroup } from "./lib/groups";
-  import { AGENT_DOES, broadcasts, COLORS, ENGINES, here, isDesktop, joinsBroadcast, marked, MCP_TOOLS, newSession, openUrl, seeThrough, shape as shapeUi, SKILL_TOOLS, type AgentAnswer, type AgentQuestion, type CoopRemote, type Meta, type SavedLayout, type Session, type Snippet, type Update } from "./lib/api";
+  import { AGENT_DOES, broadcasts, COLORS, copyName, ENGINES, here, isDesktop, joinsBroadcast, marked, MCP_TOOLS, newId, newSession, openUrl, seeThrough, shape as shapeUi, SKILL_TOOLS, sshSessions, type AgentAnswer, type AgentQuestion, type CoopRemote, type Meta, type SavedLayout, type Session, type Snippet, type Update } from "./lib/api";
   import Guide, { guideRows, type Step } from "./lib/Guide.svelte";
   import Logo from "./lib/Logo.svelte";
   import Account from "./lib/Account.svelte";
@@ -27,6 +27,7 @@
   import LockScreen from "./lib/LockScreen.svelte";
   import Files from "./lib/Files.svelte";
   import Containers from "./lib/Containers.svelte";
+  import { freeName, placeFor } from "./lib/containers";
   import FilesTab from "./lib/FilesTab.svelte";
   import HandoffEdit from "./lib/HandoffEdit.svelte";
   import Handoffs from "./lib/Handoffs.svelte";
@@ -1237,6 +1238,8 @@
   // A place in a window of its own opened a shell or logs, or details: they open here.
   listen<Session>("containers-open", (e) => void open(e.payload));
   listen<{ title: string; text: string }>("containers-details", ({ payload: p }) => showText(p.title, p.text));
+  listen<Session>("containers-place", (e) => openPlace(e.payload));
+  listen<{ session: Session; workspace: string }>("containers-pin", ({ payload: p }) => pinContainer(p.session, p.workspace));
   // Ended there, or closed from its menu.
   listen<number>("detached-close", (e) => {
     const t = tabs.find((t) => t.id === e.payload);
@@ -1250,7 +1253,8 @@
   /** Lets go of these tabs and has window `to` ("": the other one used last) take them. */
   async function give(list: Tab[], to: string, closing = false) {
     // One still starting has no number yet to be found by.
-    for (let i = 0; i < 40 && list.some((t) => !t.id && t.alive && !coopTab(t)); i++) await new Promise((r) => setTimeout(r, 50));
+    // (A details tab never gets a number: it is the page's own text.)
+    for (let i = 0; i < 40 && list.some((t) => !t.id && t.alive && !coopTab(t) && t.shown === undefined); i++) await new Promise((r) => setTimeout(r, 50));
     // All there are by now: one may have opened, or closed, meanwhile.
     list = closing ? [...tabs] : list.filter((t) => tabs.includes(t));
     // An editor tab's unsaved changes wouldn't make the move: it stays until they're saved.
@@ -1623,6 +1627,31 @@
   function showText(title: string, text: string) {
     const key = open({ ...newSession("file", "", title), kind: { type: "file", path: "" } });
     if (key !== undefined) update(key, { shown: text });
+  }
+
+  /** "Pin as a session" in a place's menu: `s` is saved (in the folder of the place's own session) and the person is told
+   *  where it went, with a way to it. */
+  function pinContainer(s: Session, workspace: string) {
+    if (workspace !== app.store.id) return void toast(_("Another workspace is in use now. Switch back to save this session."));
+    // (A window of its own for the place doesn't know the sessions: the name is settled here.)
+    const saved = { ...s, id: newId(), name: freeName(s.name, s.folder, $state.snapshot(app.store.session), copyName) };
+    app.store.session.push(saved);
+    saveStore();
+    // The row pulses where it is, or the sessions' button counts it and says so; with the sidebar open it also says it.
+    added(app.store.session[app.store.session.length - 1], false);
+    if (showSidebar && !app.settings?.sidebar_collapsed) toast(_("{name} is saved in your sessions.", { name: saved.name }), { label: _("Show"), run: () => pulseRows([sessionId(saved)]) });
+  }
+
+  /** The end of a pinned container's tab (its O key): the place it matches, which is the saved place of that engine,
+   *  server, context and program, else one made from the pin's own fields. It opens beside the tab. */
+  function openPlace(pin: Session, from?: Tab) {
+    const k = pin.kind;
+    if (k.type !== "containers" || !k.pin) return;
+    const server = k.on ? sshSessions(app.store.session).find((o) => o.id === k.on)?.label : "";
+    const engine = ENGINES.find(([e]) => e === k.engine)?.[1] ?? "";
+    const place = placeFor($state.snapshot(pin), $state.snapshot(app.store.session), server ? _("{engine} on {server}", { engine, server }) : engine);
+    if (from) openBeside(place, from);
+    else open(place);
   }
 
   /** A tab opened from another's list (a container's shell): in the same group as it, beside it in the strip. */
@@ -2929,6 +2958,7 @@
                   onfocus={() => (focus = pane)}
                   onopen={(s) => openBeside(s, t)}
                   ondetails={showText}
+                  onpin={(s) => pinContainer(s, t.workspace)}
                   onsettings={() => {
                     const i = app.store.session.findIndex((s) => s.id === t.session.id);
                     if (i >= 0) editor = { session: app.store.session[i], index: i };
@@ -2962,6 +2992,7 @@
                   onmeta={(m) => metaOf(t, m)}
                   onfocus={() => (focus = pane)}
                   onexit={(ended) => !(ended && t.background) && close(t.key, true, true)}
+                  onplace={t.session.kind.type === "containers" && t.session.kind.pin ? () => openPlace(t.session, t) : undefined}
                   onzoom={(scope, by) => (scope === "tab" ? zoom(by, t) : fontStep(by))}
                 />
               {/if}

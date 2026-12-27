@@ -92,7 +92,7 @@ export const ENGINE_PROGRAM: Record<Engine, string> = { docker: "docker", podman
 /** Shown as a picture (Rdp.svelte), not a terminal. */
 export const isDesktop = (k: Kind) => k.type === "rdp" || k.type === "vnc";
 /** Terminal sessions: they get the terminal look and settings. */
-export const broadcasts = (k: Kind) => ["ssh", "shell", "serial", "telnet", "winrm", "agent"].includes(k.type);
+export const broadcasts = (k: Kind) => ["ssh", "shell", "serial", "telnet", "winrm", "agent"].includes(k.type) || (k.type === "containers" && !!k.pin);
 /** Sessions broadcast reaches: terminals, remote desktops and BMC consoles (src/broadcast.rs `joins`). */
 export const joinsBroadcast = (k: Kind) => k.type !== "browser" && k.type !== "coop" && k.type !== "file" && k.type !== "files" && (k.type !== "containers" || !!k.pin);
 /** BMC console vendors (src/config.rs `KVM_VENDORS`) and their names. */
@@ -601,6 +601,10 @@ export const KIND_ICON: Record<KindName, string> = {
   containers: "containers",
 };
 
+/** A session's own picture when it has none: its type's, except a pinned container, which is one box where a place is
+ *  a row of them. */
+export const kindIcon = (k: Kind) => (k.type === "containers" && k.pin ? "container" : KIND_ICON[k.type]);
+
 /** Cable colour per connection type (app.css). */
 export const KIND_COLOR: Record<KindName, string> = {
   ssh: "var(--k-ssh)",
@@ -688,6 +692,9 @@ export function ago(ms: number): string {
 }
 
 export const openUrl = (url: string) => invoke("open_url", { url });
+
+/** The name of a copy: the first is "name (copy)", then "name (copy 2)" (`n` is 1 for the first). */
+export const copyName = (name: string, n: number) => (n === 1 ? _("{name} (copy)", { name }) : _("{name} (copy {n})", { name, n }));
 
 /** An id for something new (a session, a copy): 32 hex digits, as the backend makes them. */
 export const newId = () => crypto.randomUUID().replaceAll("-", "");

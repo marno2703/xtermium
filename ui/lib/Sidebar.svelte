@@ -85,6 +85,7 @@
       add(_("Namespace"), k.engine === "kubernetes" && k.namespace);
       add(_("Program"), k.program && here(k.program));
       add(_("Container"), k.pin && (k.pin.container ? `${k.pin.name} (${k.pin.container})` : k.pin.name));
+      add(_("Opens"), k.pin && (k.pin.open === "logs" ? _("Logs") : _("Shell")));
     }
     else if (k.type === "agent") {
       add(_("Runs"), host(k));

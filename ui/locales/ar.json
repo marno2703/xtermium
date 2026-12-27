@@ -1804,7 +1804,6 @@
   "empty shows every namespace": "إن تُركت فارغة تُعرض كل مساحات الأسماء",
   "bash, then sh": "bash ثم sh",
   "Another program works too, such as nerdctl or oc. A sudo in front of it has to work without asking for a password.": "يمكن استخدام برنامج آخر مثل nerdctl أو oc. يجب أن يعمل sudo قبله دون أن يطلب كلمة مرور.",
-  "Pinned container: {name}": "حاوية مثبّتة: {name}",
   "A transfer is still running. It stops if you go on.": "ما زال هناك نقل قيد التنفيذ. سيتوقف إذا تابعت.",
   "{n} transfers are running or waiting. They stop if you go on.": "{n} عمليات نقل قيد التنفيذ أو الانتظار. ستتوقف إذا تابعت.",
   "{name} is being written straight over a file that was already there. If it stops now, that file stays half written and its old contents are gone.": "تتم كتابة {name} مباشرةً فوق ملف كان موجودًا. إذا توقف الآن، يبقى ذلك الملف مكتوبًا جزئيًا وتضيع محتوياته القديمة.",
@@ -1843,5 +1842,11 @@
   "Restart {name}?": "إعادة تشغيل {name}؟",
   "{name} stops on {place}. Start it again from this list.": "يتوقف {name} على {place}. شغّله مجددًا من هذه القائمة.",
   "{name} restarts on {place}. What is open in it is cut off.": "يُعاد تشغيل {name} على {place}. وما هو مفتوح فيه ينقطع.",
-  "Restart": "إعادة التشغيل"
+  "Restart": "إعادة التشغيل",
+  "{engine} on {server}": "{engine} على {server}",
+  "Pin as a session": "ثبّت كجلسة",
+  "Enter the container's name.": "أدخل اسم الحاوية.",
+  "A container's name starts with a letter or digit and may hold letters, digits and _ . : / @ -": "يبدأ اسم الحاوية بحرف أو رقم، ويمكن أن يحتوي على حروف وأرقام و _ . : / @ -",
+  "Opens": "تفتح",
+  "Logs": "السجلات"
 }

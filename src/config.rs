@@ -1431,7 +1431,12 @@ impl Store {
         let mut moved = std::collections::HashMap::<String, String>::new();
         for mut s in other.sessions {
             // Only what was here before counts: two of one name in the file itself both come.
-            if !self.sessions[..before.0].iter().any(|e| e.name == s.name && e.folder == s.folder) {
+            if let Some(here) = self.sessions[..before.0].iter().find(|e| e.name == s.name && e.folder == s.folder) {
+                // Skipped: what came with it stands on the one that is here, as in a workspace sync.
+                if !s.id.is_empty() && !here.id.is_empty() && s.id != here.id {
+                    moved.insert(s.id, here.id.clone());
+                }
+            } else {
                 // An id already taken here is a copy's: new one, and places that came with it follow.
                 if !s.id.is_empty() && self.sessions.iter().any(|e| e.id == s.id) {
                     let new = vault::hex(&vault::random::<16>());
@@ -2381,6 +2386,22 @@ mod tests {
         assert_eq!(srv.name, "web");
         assert_eq!(on_of(plc), srv.id);
         assert_ne!(srv.id, "a1");
+    }
+
+    /// An import whose server is skipped (a session of that folder and name is here already) brings
+    /// its places and pins to the one that is here, as a workspace sync does.
+    #[test]
+    fn an_import_that_skips_a_server_points_at_the_one_here() {
+        let mut pin = place(Engine::Docker, "a1");
+        if let Kind::Containers { pin: p, .. } = &mut pin {
+            *p = Some(Pin { name: "api".into(), container: String::new(), open: PinOpen::Shell });
+        }
+        let incoming = Store { sessions: vec![server("web", "a1"), Session { id: "c1".into(), ..Session::new("api", "", pin) }], ..Default::default() };
+        let mut here = Store { sessions: vec![server("web", "z9")], ..Default::default() };
+        here.merge(incoming);
+        here.own_ids();
+        assert_eq!(here.sessions.len(), 2, "the server is not added twice");
+        assert_eq!(on_of(&here.sessions[1]), here.sessions[0].id, "the pin stands on the server that is here");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Session } from "./api.ts";
-import { listTakes, offers, phase, pinned, polls, rows, tone, type Item } from "./containers.ts";
+import { listTakes, nameOk, offers, phase, pinned, pinSession, placeFor, polls, rows, tone, type Item } from "./containers.ts";
 
 const item = (name: string, more: Partial<Item> = {}): Item => ({
   kind: "container",
@@ -76,7 +76,7 @@ test("what a row offers follows from its state", () => {
 });
 
 test("a name docker wouldn't take, and anything that isn't a container, offers nothing", () => {
-  const none = { shell: false, logs: false, start: false, stop: false, restart: false, details: false };
+  const none = { shell: false, logs: false, start: false, stop: false, restart: false, details: false, pin: false };
   assert.deepEqual(offers(item("web; rm -rf /"), false), none);
   assert.deepEqual(offers(item("web", { kind: "service" }), true), none);
 });
@@ -143,4 +143,65 @@ test("Enter and Space on a row's button are the button's own, never the list's c
   assert.equal(listTakes("Enter", false), true, "on the list itself, Enter opens the cursor's row");
   assert.equal(listTakes("ArrowDown", true), true, "arrows walk the rows from a button too");
   assert.equal(listTakes("ContextMenu", true), true);
+});
+
+const copy = (name: string, n: number) => (n === 1 ? `${name} (copy)` : `${name} (copy ${n})`);
+const saved = (name: string, folder: string) => ({ id: name + folder, name, folder, kind: { type: "shell", program: "", dir: "" } }) as unknown as Session;
+
+test("Pin as a session saves what the shell of the list opens, beside the place's own and named after the container", () => {
+  const s = pinSession(place(), item("nginx"), "default", [], copy);
+  assert.equal(s.name, "nginx");
+  assert.equal(s.folder, "prod", "the place's folder");
+  assert.equal(s.id, "", "the page gives it its own");
+  // the same kind, so the same argv: the pin says what it opens, and the list's shell is what a click on Shell makes
+  assert.deepEqual(s.kind, pinned(place(), item("nginx"), "shell", "default").kind);
+});
+
+test("a name taken in that folder is followed as Duplicate does, and another folder's doesn't count", () => {
+  const taken = [saved("nginx", "prod"), saved("other", "prod"), saved("nginx", "lab")];
+  assert.equal(pinSession(place(), item("nginx"), "", taken, copy).name, "nginx (copy)");
+  assert.equal(pinSession(place(), item("nginx"), "", [...taken, saved("nginx (copy)", "prod")], copy).name, "nginx (copy 2)");
+  assert.equal(pinSession(place(), item("web"), "", taken, copy).name, "web");
+  assert.equal(pinSession(place({}), item("nginx"), "", [saved("nginx", "lab")], copy).name, "nginx");
+});
+
+test("a place that was opened without being saved has no folder, so the pin goes to the top", () => {
+  assert.equal(pinSession(pinned(place(), item("a"), "shell", "d"), item("web"), "d", [], copy).folder, "");
+});
+
+test("the place of a pin: the saved one it matches, else one made from the pin's own fields", () => {
+  const pin = pinned(place({ context: "ctx", program: "sudo docker" }), item("api"), "shell", "");
+  const mine = place({ context: "ctx", program: "sudo docker" });
+  const found = placeFor(pin, [saved("x", ""), place({ context: "other", program: "sudo docker" }), mine], "Docker on web1");
+  assert.equal(found, mine, "same engine, server, context and program");
+  for (const odd of [{ engine: "podman" }, { on: "another" }, { context: "x" }, { program: "docker" }]) {
+    const made = placeFor(pin, [place({ context: "ctx", program: "sudo docker", ...odd })], "Docker on web1");
+    assert.equal(made.id, "", `${JSON.stringify(odd)} is not the place`);
+  }
+  const made = placeFor(pin, [], "Docker on web1");
+  assert.equal(made.name, "Docker on web1");
+  assert.equal(made.id, "");
+  assert.equal(made.folder, "");
+  assert.deepEqual(made.kind, { type: "containers", engine: "docker", on: "ssh-id", context: "ctx", namespace: "", program: "sudo docker", shell: "zsh", pin: null });
+  // a place saved with a pin of its own is a pin, not the place
+  assert.equal(placeFor(pin, [pin], "x").id, "");
+});
+
+test("a program for each system is one value, as written", () => {
+  const prog = { windows: "docker.exe", macos: "docker", linux: "docker" };
+  const pin = pinned(place({ program: prog }), item("api"), "shell", "");
+  assert.equal(placeFor(pin, [place({ program: { ...prog } })], "x").id, "place-id");
+  assert.equal(placeFor(pin, [place({ program: "" })], "x").id, "");
+});
+
+test("a container's name is held to the rule of the backend", () => {
+  for (const ok of ["web", "web-1", "a.b_c:d/e@f", "9lives", "x".repeat(253)]) assert.ok(nameOk(ok), ok);
+  for (const bad of ["", "-rf", ".hidden", "web; rm -rf /", "$(id)", "a b", "line\nbreak", "x".repeat(254), " web"]) assert.ok(!nameOk(bad), JSON.stringify(bad));
+});
+
+test("only a container the program would take can be pinned: not a Swarm service or task, not a name it refuses", () => {
+  assert.ok(offers(item("web"), true).pin);
+  assert.ok(offers(item("web", { running: false, state: "Exited (0) 1 hour ago" }), true).pin, "a stopped one can be pinned: its shell fails with Docker's words until it is up");
+  assert.ok(!offers(item("web"), false).pin);
+  for (const kind of ["service", "task"] as const) assert.ok(!offers(item("web", { kind }), true).pin, kind);
 });

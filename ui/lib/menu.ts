@@ -26,7 +26,10 @@ export function menu(close: () => void, x?: number, y?: number): Attachment<HTML
       Object.assign(el.style, { left: `${x}px`, top: `${y}px` });
       const r = el.getBoundingClientRect();
       const m = 4; // clear of the window's edge
-      const dx = Math.max(0, r.right - innerWidth + m) - Math.max(0, m - r.left);
+      // Right to left, the menu opens leftwards of x (app.css moves it by its width), which its entrance, still
+      // running, has taken off: its box is measured as it will stand.
+      const back = document.documentElement.dir === "rtl" ? r.width : 0;
+      const dx = Math.max(0, r.right - back - innerWidth + m) - Math.max(0, m - (r.left - back));
       const dy = Math.max(0, r.bottom - innerHeight + m) - Math.max(0, m - r.top);
       Object.assign(el.style, { left: `${x - dx}px`, top: `${y - dy}px` });
     }

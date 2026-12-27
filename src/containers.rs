@@ -415,6 +415,41 @@ pub fn there_ended(e: anyhow::Error, program: &str, host: &str) -> anyhow::Error
     }
 }
 
+/// A pinned container's tab, for what is said when it ends.
+pub struct Pinned {
+    pub name: String,
+    /// Where it runs: the server's host, or "this computer".
+    pub place: String,
+    pub logs: bool,
+}
+
+pub fn pin_of(kind: &Kind) -> Option<Pinned> {
+    let Kind::Containers { pin: Some(pin), via, .. } = kind else { return None };
+    let place = via.as_ref().map_or_else(|| "this computer".to_string(), |v| v.target.host.clone());
+    Some(Pinned { name: pin.name.clone(), place, logs: pin.open == crate::config::PinOpen::Logs })
+}
+
+/// How a pinned container's tab ends: `said` is what to add in the tab's own words ("" leaves it to
+/// the program's), `ended` whether the tab closes by itself (only a shell that was left), and `refused`
+/// whether trying again on its own is no use. `printed` is the last of what the program printed.
+pub struct Ending {
+    pub said: String,
+    pub ended: bool,
+    pub refused: bool,
+}
+
+pub fn ending(pin: &Pinned, failed: bool, printed: &str) -> Ending {
+    let lower = printed.to_lowercase();
+    if failed && (lower.contains("no such container") || lower.contains("no container with name or id")) {
+        return Ending { said: format!("There is no container named {} on {}.", pin.name, pin.place), ended: false, refused: true };
+    }
+    // Logs end when the container does: nobody left them, so the tab stays to be read.
+    if !failed && pin.logs {
+        return Ending { said: format!("The logs of {} on {} ended.", pin.name, pin.place), ended: false, refused: false };
+    }
+    Ending { said: String::new(), ended: !failed, refused: false }
+}
+
 /// The place's engine and the words of its program, for the tab of a Containers session.
 pub fn place_of(kind: &Kind) -> Result<(Place, String), String> {
     let Kind::Containers { engine, on, context, namespace, program, shell, via, .. } = kind else { return Err("not a Containers session".into()) };
@@ -1692,5 +1727,57 @@ mod tests {
         // A no-break space and a soft hyphen pass for a space or nothing: the shared rule names them.
         assert_eq!(shown("a\u{a0}b\u{ad}c\u{202e}d\n", false), "a\\u{a0}b\\u{ad}c\\u{202e}d\\n");
         assert_eq!(shown("a\r\nb\tc", true), "a\nb\tc");
+    }
+
+    fn pin_kind(name: &str, open: crate::config::PinOpen) -> Kind {
+        Kind::Containers {
+            engine: Engine::Docker,
+            on: String::new(),
+            context: String::new(),
+            namespace: String::new(),
+            program: Default::default(),
+            shell: String::new(),
+            pin: Some(crate::config::Pin { name: name.into(), container: String::new(), open }),
+            via: None,
+        }
+    }
+
+    /// A pinned container that isn't there: the program's own "No such container" becomes one
+    /// plain sentence naming the container and where, and nothing retries by itself.
+    #[test]
+    fn a_container_that_isnt_there_is_said_so() {
+        use crate::config::PinOpen;
+        let pin = pin_of(&pin_kind("api", PinOpen::Shell)).unwrap();
+        assert_eq!(pin.place, "this computer");
+        for printed in ["Error response from daemon: No such container: api", "Error: no container with name or ID \"api\" found: no such container"] {
+            let e = ending(&pin, true, printed);
+            assert_eq!(e.said, "There is no container named api on this computer.", "{printed}");
+            assert!(e.refused && !e.ended, "a retry on its own wouldn't help");
+        }
+        // a container that is there but stopped: Docker's own words stay, nothing is added
+        let e = ending(&pin, true, "Error response from daemon: container 5f2 is not running");
+        assert!(e.said.is_empty() && !e.refused && !e.ended);
+        // the words alone aren't enough: the shell that ended with 0 printed them in its own session
+        assert!(ending(&pin, false, "No such container: api").said.is_empty());
+        // a program of the session's own that failed for another reason
+        assert!(ending(&pin, true, "docker: command not found").said.is_empty());
+    }
+
+    /// Logs end when the container stops, which is no "exit" of the person's: the tab stays to be read.
+    #[test]
+    fn logs_that_end_keep_their_tab() {
+        use crate::config::PinOpen;
+        let logs = pin_of(&pin_kind("api", PinOpen::Logs)).unwrap();
+        let e = ending(&logs, false, "last line");
+        assert_eq!(e.said, "The logs of api on this computer ended.");
+        assert!(!e.ended && !e.refused);
+        let shell = pin_of(&pin_kind("api", PinOpen::Shell)).unwrap();
+        let e = ending(&shell, false, "bye");
+        assert!(e.said.is_empty() && e.ended, "exit in a shell closes its tab, as a shell's does");
+        let mut place = pin_kind("x", PinOpen::Shell);
+        if let Kind::Containers { pin, .. } = &mut place {
+            *pin = None;
+        }
+        assert!(pin_of(&place).is_none(), "a place has no such end");
     }
 }

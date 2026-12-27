@@ -1,7 +1,7 @@
 // A Containers place's list (src/containers.rs): what each row offers, the order and filter of the
 // rows, the session a shell or logs tab runs, and when the list is asked for. Pure, so `npm test`
 // holds it. Only type imports: the tests run without the app's pages.
-import type { Session } from "./api";
+import type { Portable, Session } from "./api";
 
 /** What the backend lists (src/containers.rs `Item`); every text is what a program printed, with what
  *  doesn't show written out. */
@@ -43,17 +43,18 @@ export function tone(i: Item): Tone {
   return (code !== undefined && code !== "0") || /^dead\b/i.test(i.state) ? "error" : "off";
 }
 
-export type Offer = { shell: boolean; logs: boolean; start: boolean; stop: boolean; restart: boolean; details: boolean };
+export type Offer = { shell: boolean; logs: boolean; start: boolean; stop: boolean; restart: boolean; details: boolean; pin: boolean };
 
 /** What can be done to a row. From what Docker 29 does (tried by hand): a paused container can't
  *  start or take a shell, but logs, stop and restart work; one that is restarting takes no shell
  *  and starts by itself. What can't be known (a container that went away since the list) is left to
- *  the engine's own words. A name the program wouldn't take, or an item that isn't a container, offers nothing. */
+ *  the engine's own words. A name the program wouldn't take, or an item that isn't a container (a Swarm service or
+ *  task: a pin couldn't open it), offers nothing, pinning included. */
 export function offers(i: Item, actionable: boolean): Offer {
-  const none = { shell: false, logs: false, start: false, stop: false, restart: false, details: false };
+  const none = { shell: false, logs: false, start: false, stop: false, restart: false, details: false, pin: false };
   if (!actionable || i.kind !== "container") return none;
   const p = phase(i);
-  return { shell: p === "running", logs: true, start: p === "stopped", stop: p !== "stopped", restart: p !== "stopped", details: true };
+  return { shell: p === "running", logs: true, start: p === "stopped", stop: p !== "stopped", restart: p !== "stopped", details: true, pin: true };
 }
 
 /** A row of the list: the item, its place in the backend's list (`Listed.actionable` goes by it), and
@@ -88,6 +89,42 @@ export function pinned(place: Session, item: Item, open: "shell" | "logs", conte
   if (rest.kind.type !== "containers") throw new Error("not a Containers session");
   return { ...rest, id: "", folder: "", notes: "", name: `${item.name} · ${place.name}`, kind: { ...rest.kind, context: rest.kind.context || context, pin: { name: item.name, open } } };
 }
+
+/** "Pin as a session": the session a click on Shell would open, saved. It lands beside the place's own
+ *  (its folder, "" for a place that was opened without being saved), named after the container, or as
+ *  Duplicate names a copy when that name is taken there (`copy(name, n)`: n is 1, then 2, 3…). It has no id:
+ *  the page gives it one. A pin stands on its own fields, so it opens whatever happens to the place's session. */
+export function pinSession(place: Session, item: Item, context: string, taken: Session[], copy: (name: string, n: number) => string): Session {
+  const s = pinned(place, item, "shell", context);
+  return { ...s, name: freeName(item.name, place.folder, taken, copy), folder: place.folder };
+}
+
+/** `name` if no session of `folder` has it, else the first copy's name that is free: as Duplicate names them. */
+export function freeName(name: string, folder: string, taken: Session[], copy: (name: string, n: number) => string): string {
+  const used = new Set(taken.filter((t) => t.folder === folder).map((t) => t.name));
+  let free = name;
+  for (let n = 1; used.has(free); n++) free = copy(name, n);
+  return free;
+}
+
+const program = (p: Portable | undefined) => (typeof p === "string" || p === undefined ? `=${p ?? ""}` : `${p.windows}\0${p.macos}\0${p.linux}`);
+
+/** The place a pin belongs to, to open from the end of its tab: the saved place with the pin's engine,
+ *  server, context and program (a pin saved beside it isn't one), else an unsaved one made from the pin's own
+ *  fields, called `name`. */
+export function placeFor(pin: Session, saved: Session[], name: string): Session {
+  const k = pin.kind;
+  if (k.type !== "containers") throw new Error("not a Containers session");
+  const found = saved.find(
+    (s) => s.kind.type === "containers" && !s.kind.pin && s.kind.engine === k.engine && (s.kind.on ?? "") === (k.on ?? "") && (s.kind.context ?? "") === (k.context ?? "") && program(s.kind.program) === program(k.program),
+  );
+  if (found) return found;
+  const { modified: _modified, ...rest } = structuredClone(pin);
+  return { ...rest, id: "", folder: "", notes: "", name, kind: { ...k, pin: null } };
+}
+
+/** Whether a container's name is one the backend takes (src/containers.rs `named`). */
+export const nameOk = (name: string) => name.length <= 253 && /^[A-Za-z0-9][A-Za-z0-9_.:/@-]*$/.test(name);
 
 /** Whether to ask for the list now: the tab is shown, the window is, nothing is locked, the tab is up
  *  and the last ask isn't still running. */

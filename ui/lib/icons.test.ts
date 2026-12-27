@@ -24,3 +24,10 @@ test("every session icon is drawn, and has a moving part", () => {
     for (const m of moves) assert.ok(css.includes(`:not(.still) .${m} {`), `${name}: ${m}`);
   }
 });
+
+test("a pinned container is a terminal (settings, broadcast) and one box where a place is a row of them", () => {
+  assert.match(api, /export const broadcasts = [^\n]*k\.type === "containers" && !!k\.pin/);
+  assert.match(api, /export const joinsBroadcast = [^\n]*k\.type !== "containers" \|\| !!k\.pin/);
+  assert.match(api, /export const kindIcon = [^\n]*k\.type === "containers" && k\.pin \? "container" : KIND_ICON/);
+  assert.ok(ICONS.includes("container"));
+});

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { _, N_ } from "./i18n.svelte";
   import { invoke } from "@tauri-apps/api/core";
-  import { AGENT_EFFORTS, AGENT_MODES, AGENT_RULES, AGENTS, broadcasts, EFFORT_TOOLS, ENGINE_PROGRAM, ENGINES, here, KIND_COLOR, MCP_TOOLS, KIND_ICON, KVM_VENDORS, newEndpoint, newKind, SKILL_TOOLS, sshSessions, type FilesHow, type Kind, type KindName, type Session } from "./api";
+  import { AGENT_EFFORTS, AGENT_MODES, AGENT_RULES, AGENTS, broadcasts, EFFORT_TOOLS, ENGINE_PROGRAM, ENGINES, here, KIND_COLOR, kindIcon, MCP_TOOLS, KIND_ICON, KVM_VENDORS, newEndpoint, newKind, SKILL_TOOLS, sshSessions, type FilesHow, type Kind, type KindName, type Session } from "./api";
   import Appearance from "./Appearance.svelte";
   import Ciphers from "./Ciphers.svelte";
   import Endpoint from "./Endpoint.svelte";
@@ -13,6 +13,7 @@
   import PathInput from "./PathInput.svelte";
   import QualityBar from "./QualityBar.svelte";
   import { untrack } from "svelte";
+  import { nameOk } from "./containers";
   import { putBack } from "./pick";
   import { app, folderColor, saveStore, siteIcon } from "./state.svelte";
 
@@ -184,6 +185,10 @@
       if (bad) return bad;
     }
     if (k.type === "serial" && !k.port.trim()) return _("Choose a serial port.");
+    if (k.type === "containers" && k.pin) {
+      if (!k.pin.name) return _("Enter the container's name.");
+      if (!nameOk(k.pin.name)) return _("A container's name starts with a letter or digit and may hold letters, digits and _ . : / @ -");
+    }
     if (k.type === "agent" && k.tool === "custom" && !k.args.trim()) return _("Enter the command to run.");
     if (k.type === "browser" && !/^https?:\/\/[^\s/]+/.test(k.url.trim())) return _("Enter a web address starting with https://");
     if (k.type === "file" && k.session && !k.path.trim()) return _("Enter the file's path on the server.");
@@ -390,6 +395,16 @@
       <PathInput bind:value={() => f.local ?? "", (v) => (f.local = v)} dirs placeholder={_("your home folder")} />
     {:else if s.kind.type === "containers"}
       {@const c = s.kind}
+      {#if c.pin}
+        {@const pin = c.pin}
+        <!-- What a pin opens: the container by its name, as a place's list gave it, and a shell or the logs. -->
+        <span>{_("Container")}</span><input bind:value={pin.name} spellcheck="false" aria-invalid={!nameOk(pin.name)} />
+        <span>{_("Opens")}</span>
+        <div class="seg">
+          <button class:selected={pin.open !== "logs"} aria-pressed={pin.open !== "logs"} onclick={() => (pin.open = "shell")}>{_("Shell")}</button>
+          <button class:selected={pin.open === "logs"} aria-pressed={pin.open === "logs"} onclick={() => (pin.open = "logs")}>{_("Logs")}</button>
+        </div>
+      {/if}
       <span>{_("Engine")}</span>
       <div class="seg">
         {#each ENGINES as [id, label] (id)}
@@ -411,7 +426,6 @@
       <span>{_("Shell")}</span><input bind:value={() => c.shell ?? "", (v) => (c.shell = v)} placeholder={_("bash, then sh")} spellcheck="false" />
       <span></span>
       <p class="weak">{_("Another program works too, such as nerdctl or oc. A sudo in front of it has to work without asking for a password.")}</p>
-      {#if c.pin}<span></span><p class="weak">{_("Pinned container: {name}", { name: c.pin.container ? `${c.pin.name} (${c.pin.container})` : c.pin.name })}</p>{/if}
     {:else if s.kind.type === "browser"}
       {@const web = s.kind}
       <span>{_("URL")}</span><input bind:value={web.url} />
@@ -648,7 +662,7 @@
         bind:color={s.color}
         bind:icon={s.icon}
         bind:still={() => !!s.still, (v) => (s.still = v)}
-        fallbackIcon={KIND_ICON[s.kind.type]}
+        fallbackIcon={kindIcon(s.kind)}
         fallbackColor={folderColor(s.folder)}
         iconColor={KIND_COLOR[s.kind.type]}
         label={_("Name colour")}

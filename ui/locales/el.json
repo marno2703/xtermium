@@ -1804,7 +1804,6 @@
   "empty shows every namespace": "κενό δείχνει όλα τα namespace",
   "bash, then sh": "bash και μετά sh",
   "Another program works too, such as nerdctl or oc. A sudo in front of it has to work without asking for a password.": "Δουλεύει και άλλο πρόγραμμα, όπως το nerdctl ή το oc. Ένα sudo μπροστά του πρέπει να λειτουργεί χωρίς να ζητά κωδικό.",
-  "Pinned container: {name}": "Καρφιτσωμένο κοντέινερ: {name}",
   "A transfer is still running. It stops if you go on.": "Μια μεταφορά εκτελείται ακόμη. Θα σταματήσει αν συνεχίσετε.",
   "{n} transfers are running or waiting. They stop if you go on.": "{n} μεταφορές εκτελούνται ή περιμένουν. Θα σταματήσουν αν συνεχίσετε.",
   "{name} is being written straight over a file that was already there. If it stops now, that file stays half written and its old contents are gone.": "Το {name} γράφεται απευθείας πάνω σε ένα αρχείο που υπήρχε ήδη. Αν σταματήσει τώρα, το αρχείο αυτό μένει μισογραμμένο και το παλιό περιεχόμενό του χάνεται.",
@@ -1843,5 +1842,11 @@
   "Restart {name}?": "Επανεκκίνηση του {name};",
   "{name} stops on {place}. Start it again from this list.": "Το {name} σταματά στο {place}. Ξεκινήστε το ξανά από αυτή τη λίστα.",
   "{name} restarts on {place}. What is open in it is cut off.": "Το {name} επανεκκινεί στο {place}. Ό,τι είναι ανοιχτό σε αυτό διακόπτεται.",
-  "Restart": "Επανεκκίνηση"
+  "Restart": "Επανεκκίνηση",
+  "{engine} on {server}": "{engine} στο {server}",
+  "Pin as a session": "Καρφίτσωμα ως συνεδρία",
+  "Enter the container's name.": "Εισαγάγετε το όνομα του κοντέινερ.",
+  "A container's name starts with a letter or digit and may hold letters, digits and _ . : / @ -": "Το όνομα ενός κοντέινερ αρχίζει με γράμμα ή ψηφίο και μπορεί να έχει γράμματα, ψηφία και _ . : / @ -",
+  "Opens": "Ανοίγει",
+  "Logs": "Logs"
 }

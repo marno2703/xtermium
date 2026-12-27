@@ -1804,7 +1804,6 @@
   "empty shows every namespace": "leer zeigt alle Namespaces",
   "bash, then sh": "bash, dann sh",
   "Another program works too, such as nerdctl or oc. A sudo in front of it has to work without asking for a password.": "Ein anderes Programm geht auch, etwa nerdctl oder oc. Ein vorangestelltes sudo muss ohne Passwortabfrage funktionieren.",
-  "Pinned container: {name}": "Angeheftet: {name}",
   "A transfer is still running. It stops if you go on.": "Eine Übertragung läuft noch. Sie wird beendet, wenn Sie fortfahren.",
   "{n} transfers are running or waiting. They stop if you go on.": "{n} Übertragungen laufen oder warten. Sie werden beendet, wenn Sie fortfahren.",
   "{name} is being written straight over a file that was already there. If it stops now, that file stays half written and its old contents are gone.": "{name} wird direkt über eine bereits vorhandene Datei geschrieben. Wird die Übertragung jetzt beendet, bleibt diese Datei halb geschrieben und ihr alter Inhalt ist weg.",
@@ -1843,5 +1842,11 @@
   "Restart {name}?": "{name} neu starten?",
   "{name} stops on {place}. Start it again from this list.": "{name} wird auf {place} gestoppt. Starten Sie es wieder aus dieser Liste.",
   "{name} restarts on {place}. What is open in it is cut off.": "{name} wird auf {place} neu gestartet. Was darin offen ist, wird getrennt.",
-  "Restart": "Neu starten"
+  "Restart": "Neu starten",
+  "{engine} on {server}": "{engine} auf {server}",
+  "Pin as a session": "Als Sitzung anheften",
+  "Enter the container's name.": "Geben Sie den Namen des Containers ein.",
+  "A container's name starts with a letter or digit and may hold letters, digits and _ . : / @ -": "Der Name eines Containers beginnt mit einem Buchstaben oder einer Ziffer und darf Buchstaben, Ziffern und _ . : / @ - enthalten",
+  "Opens": "Öffnet",
+  "Logs": "Logs"
 }

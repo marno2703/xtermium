@@ -1804,7 +1804,6 @@
   "empty shows every namespace": "留空则显示所有命名空间",
   "bash, then sh": "先试 bash，再试 sh",
   "Another program works too, such as nerdctl or oc. A sudo in front of it has to work without asking for a password.": "也可以用别的程序，比如 nerdctl 或 oc。前面加的 sudo 必须无需密码就能运行。",
-  "Pinned container: {name}": "已固定的容器：{name}",
   "A transfer is still running. It stops if you go on.": "有传输仍在进行。继续的话它会停止。",
   "{n} transfers are running or waiting. They stop if you go on.": "有 {n} 个传输正在进行或等待。继续的话它们会停止。",
   "{name} is being written straight over a file that was already there. If it stops now, that file stays half written and its old contents are gone.": "{name} 正直接写入一个已存在的文件。现在停止的话，该文件会只写一半，原来的内容也会丢失。",
@@ -1843,5 +1842,11 @@
   "Restart {name}?": "重启 {name}?",
   "{name} stops on {place}. Start it again from this list.": "{name} 将在 {place} 上停止。可在此列表中再次启动。",
   "{name} restarts on {place}. What is open in it is cut off.": "{name} 将在 {place} 上重启。其中打开的内容会被中断。",
-  "Restart": "重启"
+  "Restart": "重启",
+  "{engine} on {server}": "{server} 上的 {engine}",
+  "Pin as a session": "固定为会话",
+  "Enter the container's name.": "请输入容器的名称。",
+  "A container's name starts with a letter or digit and may hold letters, digits and _ . : / @ -": "容器名称以字母或数字开头，可以包含字母、数字和 _ . : / @ -",
+  "Opens": "打开",
+  "Logs": "日志"
 }

@@ -39,6 +39,7 @@
     onmeta,
     onfocus,
     onexit,
+    onplace,
     onzoom,
     zoom = 0,
     attach = 0,
@@ -69,6 +70,8 @@
     onfocus: () => void;
     /** The session ended by itself (`ended`: once, as it ends), or Return was pressed after it stopped. */
     onexit: (ended: boolean) => void;
+    /** A pinned container's tab, once it stopped: O opens its place (the end's own words name the key). */
+    onplace?: () => void;
     /** The wheel was turned with the keys of a wheel zoom (Settings › Shortcuts): `by` steps for this tab's text or every terminal's. */
     onzoom: (scope: "tab" | "all", by: number) => void;
   } = $props();
@@ -468,7 +471,7 @@
     // AltGr's characters arrive as text.
     const chord = (e.ctrlKey || e.altKey || e.metaKey) && !altGr(e);
     // A stopped session (it ended, or couldn't connect): Return, Escape, Backspace or Ctrl+C
-    // close the tab, S saves the output, R restarts (backend). While it reconnects by itself,
+    // close the tab, S saves the output, R restarts (backend), O opens a pinned container's place. While it reconnects by itself,
     // Escape only stops that, as the reconnect bar says.
     const plainCtrl = e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey;
     const quit = ["Enter", "Escape", "Backspace"].includes(e.key) || (plainCtrl && e.code === "KeyC");
@@ -483,6 +486,7 @@
         invoke<string | null>("save_output", { id })
           .then((path) => path && (app.status = _("Saved {path}", { path })))
           .catch((err) => (app.status = String(err)));
+      else if (k === "o" && onplace) onplace();
       else if (k === "r") {
         stopRetry();
         invoke("term_key", { id, key: { key: e.key, ctrl: false, alt: false, shift: false, meta: false } });

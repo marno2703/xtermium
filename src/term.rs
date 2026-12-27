@@ -1172,6 +1172,43 @@ impl Inner {
     }
 }
 
+impl Inner {
+    /// The tab's program ended, well or with `r`'s error: says why and what keys there are (Return,
+    /// Esc, Backspace and Ctrl+C are the UI's, R is `Tab::key`'s, O the UI's: opening a pinned
+    /// container's place). A pinned container whose program ended tells in its own words
+    /// (`containers::ending`): one that isn't there, or logs that ended.
+    fn stopped(&mut self, r: anyhow::Result<()>, pin: Option<&crate::containers::Pinned>) {
+        let failed = r.is_err();
+        let mut ended = r.is_ok();
+        let lost = r.as_ref().err().is_some_and(|e| e.is::<ssh::Lost>());
+        let mut refused = r.as_ref().err().is_some_and(ssh::refused);
+        let mut why = match r {
+            Ok(()) => String::new(),
+            Err(e) => format!("\r\n\x1b[31m{e:#}\x1b[0m"),
+        };
+        if let Some(pin) = pin {
+            let e = crate::containers::ending(pin, failed, &rows_text(self.term.screen(), 0, 20));
+            if !e.said.is_empty() {
+                why = format!("\r\n\x1b[31m{}\x1b[0m", e.said);
+                (ended, refused) = (e.ended, e.refused);
+            }
+        }
+        self.ended = ended;
+        self.lost = lost;
+        self.refused = refused;
+        // The keys are handled by the UI (Return, Esc, Backspace, Ctrl+C, S, O) and by key() below (R).
+        let place = if pin.is_some() { "\x20   - Press \x1b[1mO\x1b[0m to open the place\r\n" } else { "" };
+        self.term.advance_bytes(format!(
+            "{why}\r\n\r\n\x1b[31mSession stopped\x1b[0m\r\n\
+             \x20   - Press \x1b[35m<Return>\x1b[0m, \x1b[35m<Esc>\x1b[0m, \x1b[35m<Backspace>\x1b[0m or \x1b[35m<Ctrl+C>\x1b[0m to exit tab\r\n\
+             \x20   - Press \x1b[1mR\x1b[0m to restart session\r\n{place}\
+             \x20   - Press \x1b[1mS\x1b[0m to save terminal output to file\r\n"
+        ));
+        self.alive = false;
+        self.log_lines(true);
+    }
+}
+
 impl Tab {
     pub fn open(session: Session, look: Look, prompt: Prompter, out: Channel) -> Self {
         let (tx, rx) = unbounded_channel();
@@ -1217,29 +1254,11 @@ impl Tab {
         };
         let done = {
             let (inner, notify) = (self.inner.clone(), self.notify.clone());
+            let pin = crate::containers::pin_of(&self.session.kind);
             move |r: anyhow::Result<()>| {
-                let ended = r.is_ok();
-                let lost = r.as_ref().err().is_some_and(|e| e.is::<ssh::Lost>());
-                let refused = r.as_ref().err().is_some_and(ssh::refused);
-                let why = match r {
-                    Ok(()) => String::new(),
-                    Err(e) => format!("\r\n\x1b[31m{e:#}\x1b[0m"),
-                };
                 let mut i = inner.lock().unwrap();
                 if i.generation == generation {
-                    i.ended = ended;
-                    i.lost = lost;
-                    i.refused = refused;
-                    // The keys are handled by the UI (Return, Esc, Backspace, Ctrl+C, S) and by
-                    // key() below (R).
-                    i.term.advance_bytes(format!(
-                        "{why}\r\n\r\n\x1b[31mSession stopped\x1b[0m\r\n\
-                         \x20   - Press \x1b[35m<Return>\x1b[0m, \x1b[35m<Esc>\x1b[0m, \x1b[35m<Backspace>\x1b[0m or \x1b[35m<Ctrl+C>\x1b[0m to exit tab\r\n\
-                         \x20   - Press \x1b[1mR\x1b[0m to restart session\r\n\
-                         \x20   - Press \x1b[1mS\x1b[0m to save terminal output to file\r\n"
-                    ));
-                    i.alive = false;
-                    i.log_lines(true);
+                    i.stopped(r, pin.as_ref());
                 }
                 drop(i);
                 notify.notify_one();
@@ -3299,6 +3318,72 @@ mod tests {
         let (argv, ..) = crate::containers::pinned(&kind("sh -c a|b")).unwrap();
         let e = through_cmd_whole(argv, &path).unwrap_err();
         assert!(e.contains(".cmd script"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A pinned container that isn't there ends its tab with one plain sentence, one way to try again
+    /// (R, which only a key press does) and one to open the place (O); no retry on its own.
+    #[test]
+    fn a_pin_that_leads_nowhere_says_so() {
+        use crate::containers::Pinned;
+        let pin = |logs| Pinned { name: "api".into(), place: "web1".into(), logs };
+        let screen = |i: &Inner| rows_text(i.term.screen(), 0, 40);
+        let mut i = inner(120, 40, None);
+        i.output(b"Error response from daemon: No such container: api\r\n");
+        i.stopped(Err(Exited(1).into()), Some(&pin(false)));
+        let text = screen(&i);
+        assert!(text.contains("There is no container named api on web1."), "{text}");
+        assert!(!text.contains("exited with code"), "the sentence says it, not the code: {text}");
+        assert_eq!(text.matches("to restart session").count(), 1, "one Reconnect: {text}");
+        assert!(text.contains("Press O to open the place"), "{text}");
+        assert!(!i.alive && !i.ended && !i.lost, "it stays open, and isn't a lost connection");
+        assert!(i.refused, "so the page doesn't try again by itself");
+
+        // Docker's own words stay for a container that is there but not running
+        let mut i = inner(120, 40, None);
+        i.output(b"Error response from daemon: container 5f2 is not running\r\n");
+        i.stopped(Err(Exited(1).into()), Some(&pin(false)));
+        let text = screen(&i);
+        assert!(text.contains("is not running") && text.contains("exited with code 1") && !text.contains("There is no container"), "{text}");
+
+        // Logs that end keep their tab; a shell that was left closes it
+        let mut i = inner(120, 40, None);
+        i.stopped(Ok(()), Some(&pin(true)));
+        assert!(!i.ended && screen(&i).contains("The logs of api on web1 ended."));
+        let mut i = inner(120, 40, None);
+        i.stopped(Ok(()), Some(&pin(false)));
+        assert!(i.ended);
+
+        // No place to open from a tab that isn't a pin's
+        let mut i = inner(120, 40, None);
+        i.stopped(Err(Exited(1).into()), None);
+        assert!(!screen(&i).contains("open the place"));
+    }
+
+    /// The same through a program: a fake `docker.cmd` that answers as Docker 29 does.
+    #[cfg(windows)]
+    #[test]
+    fn a_pin_that_leads_nowhere_says_so_through_a_program() {
+        let dir = std::env::temp_dir().join(format!("xtm-ct5-term-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("docker.cmd"), "@echo Error response from daemon: No such container: api\r\n@exit /b 1\r\n").unwrap();
+        let path = std::env::join_paths(std::iter::once(dir.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+        let (tx, rx) = unbounded_channel();
+        let i = Arc::new(Mutex::new(inner(120, 40, None)));
+        let fed = i.clone();
+        let feed = move |b: &[u8]| {
+            if b.windows(4).any(|w| w == b"\x1b[6n") {
+                let _ = tx.send(Ctl::Input(b"\x1b[1;1R".to_vec()));
+            }
+            fed.lock().unwrap().output(b);
+        };
+        let argv = vec!["docker".to_string(), "exec".into(), "-it".into(), "api".into(), "sh".into()];
+        let r = run_argv(argv, vec![("PATH".into(), path.to_string_lossy().into_owned())], "", "xterm-256color", (120, 40), rx, feed);
+        let pin = crate::containers::Pinned { name: "api".into(), place: "web1".into(), logs: false };
+        let mut i = i.lock().unwrap();
+        i.stopped(r, Some(&pin));
+        let text = rows_text(i.term.screen(), 0, 40);
+        assert!(text.contains("There is no container named api on web1.") && i.refused, "{text}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

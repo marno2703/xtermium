@@ -8,8 +8,8 @@
   import { Channel, invoke } from "@tauri-apps/api/core";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { onDestroy, onMount, tick, untrack } from "svelte";
-  import { ENGINES, sshSessions, type Session } from "./api";
-  import { listTakes, offers, phase, pinned, polls, rows, tone, type Item, type Listed } from "./containers";
+  import { copyName, ENGINES, sshSessions, type Session } from "./api";
+  import { listTakes, offers, phase, pinned, pinSession, polls, rows, tone, type Item, type Listed } from "./containers";
   import Icon from "./Icon.svelte";
   import { menu as menuAt } from "./menu";
   import Modal from "./Modal.svelte";
@@ -26,6 +26,7 @@
     onfocus,
     onopen,
     ondetails,
+    onpin,
     onsettings,
   }: {
     session: Session;
@@ -41,6 +42,8 @@
     onopen: (session: Session) => void;
     /** Show a text in a read-only tab. */
     ondetails: (title: string, text: string) => void;
+    /** Save this session beside the place's own (a container pinned as a session). */
+    onpin: (session: Session) => void;
     /** Edit this session (to pick its server again). */
     onsettings?: () => void;
   } = $props();
@@ -168,6 +171,16 @@
 
   function openIn(o: Of, how: "shell" | "logs") {
     onopen(pinned($state.snapshot(session), o.item, how, o.context));
+  }
+  /** "Pin as a session": what a click on Shell opens, saved beside this place's session under the container's name. */
+  function pin(o: Of) {
+    onpin(pinSession($state.snapshot(session), o.item, o.context, $state.snapshot(app.store.session), copyName));
+  }
+  /** Where a menu for a button opens: at the pointer, and for a key press, which has none, at the button. */
+  function openMenu(e: MouseEvent, o: Of) {
+    e.stopPropagation();
+    const b = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    menu = e.detail > 0 ? { ...o, x: e.clientX, y: e.clientY } : { ...o, x: Math.round(b.left), y: Math.round(b.bottom) };
   }
   const target = (i: Item) => ({ kind: i.kind, name: i.name, container: "", namespace: i.namespace });
   const note = (name: string, key: string, text: string) => (notes = [...notes.filter((n) => n.key !== key), { key, name, text }]);
@@ -343,7 +356,7 @@
             <span class="acts">
               <button class="flat icon-only" disabled={!can.shell || !!busy} title={tip(can.shell, o.ok, _("Open a shell in {name}", { name: r.item.name }), stopped(r.item))} aria-label={_("Open a shell in {name}", { name: r.item.name })} onclick={() => openIn(o, "shell")}><Icon name="terminal" /></button>
               <button class="flat icon-only" disabled={!can.logs || !!busy} title={tip(can.logs, o.ok, _("Follow the logs of {name}", { name: r.item.name }), "")} aria-label={_("Follow the logs of {name}", { name: r.item.name })} onclick={() => openIn(o, "logs")}><Icon name="menu" /></button>
-              <button class="flat icon-only" disabled={!o.ok || !!busy} aria-haspopup="menu" title={_("More for {name}", { name: r.item.name })} aria-label={_("More for {name}", { name: r.item.name })} onclick={(e) => ((menu = { ...o, x: e.clientX, y: e.clientY }), e.stopPropagation())}><Icon name="dots-vertical-rounded" /></button>
+              <button class="flat icon-only" disabled={!o.ok || !!busy} aria-haspopup="menu" title={_("More for {name}", { name: r.item.name })} aria-label={_("More for {name}", { name: r.item.name })} onclick={(e) => openMenu(e, o)}><Icon name="dots-vertical-rounded" /></button>
             </span>
             {#if !o.ok}<span class="why weak">{_("{engine} wouldn't take this name, so there is nothing to do with it here.", { engine })}</span>{/if}
           </div>
@@ -365,6 +378,7 @@
     {#if can.logs}<button onclick={() => openIn(m, "logs")}><Icon name="menu" />{_("Follow the logs")}</button>{/if}
     {#if can.start}<button onclick={() => (void run(m, "start"), (menu = null))}><Icon name="play" />{_("Start")}</button>{/if}
     {#if can.details}<button onclick={() => (void details(m), (menu = null))}><Icon name="info-circle" />{_("Details")}</button>{/if}
+    {#if can.pin}<button onclick={() => (pin(m), (menu = null))}><Icon name="plus" />{_("Pin as a session")}</button>{/if}
     {#if can.restart}<button class="sep" onclick={() => ask(m, "restart")}><Icon name="refresh" />{_("Restart…")}</button>{/if}
     {#if can.stop}<button class="danger" onclick={() => ask(m, "stop")}><Icon name="stop" />{_("Stop…")}</button>{/if}
   </div>

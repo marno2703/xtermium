@@ -127,6 +127,7 @@
         onfocus={() => {}}
         onopen={(s) => emitTo("main", "containers-open", s)}
         ondetails={(title, text) => emitTo("main", "containers-details", { title, text })}
+        onpin={(session) => emitTo("main", "containers-pin", { session, workspace: app.store.id })}
       />
     {:else if transfer}
       <FilesTab bind:this={view} session={tab.session} attach={tab.id} active onid={() => {}} onfocus={() => {}} />
@@ -144,6 +145,7 @@
         onmeta={(m) => (title = m.title || tab.title)}
         onfocus={() => {}}
         onexit={close}
+        onplace={tab.session.kind.type === "containers" && tab.session.kind.pin ? () => emitTo("main", "containers-place", tab.session) : undefined}
         onzoom={(scope, by) => (scope === "tab" ? (zoom = zoomed(zoom, by)) : emitTo("main", "font-step", by))}
       />
     {/if}
