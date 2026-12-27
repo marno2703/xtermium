@@ -1780,7 +1780,7 @@
   "Preview": "पूर्वावलोकन",
   "A file over 2 MB can't be previewed.": "2 MB से बड़ी फ़ाइल का पूर्वावलोकन नहीं हो सकता।",
   "Shows the file as a page. Scripts don't run and nothing is fetched.": "फ़ाइल को पेज के रूप में दिखाता है। स्क्रिप्ट नहीं चलतीं और कुछ भी लोड नहीं होता।",
-  "Not shown: {n} pictures, styles or scripts.": "नहीं दिखाए गए (चित्र, स्टाइल या स्क्रिप्ट): {n}",
+  "Pictures, styles and scripts left out: {n}": "नहीं दिखाए गए (चित्र, स्टाइल या स्क्रिप्ट): {n}",
   "The browser shows the file as last saved.": "ब्राउज़र फ़ाइल को वैसे दिखाता है जैसे वह आख़िरी बार सहेजी गई थी।",
   "Opens the saved file in your browser, with its scripts.": "सहेजी गई फ़ाइल को ब्राउज़र में उसकी स्क्रिप्ट के साथ खोलता है।",
   "Open in browser": "ब्राउज़र में खोलें",
