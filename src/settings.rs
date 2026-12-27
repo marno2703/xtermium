@@ -62,6 +62,22 @@ impl Quality {
     }
 }
 
+/// Reads the editor's tab size: 2, 4 or 8, and for any other number (a hand-edited or synced file
+/// can hold 300 or -1) 4, so such a value never makes the whole settings file unreadable.
+fn tab_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Number {
+        Int(i128),
+        Float(f64),
+    }
+    Ok(match Number::deserialize(d)? {
+        Number::Int(n @ (2 | 4 | 8)) => n as u8,
+        Number::Float(n) if [2.0, 4.0, 8.0].contains(&n) => n as u8,
+        _ => 4,
+    })
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -104,6 +120,19 @@ pub struct Settings {
     pub right_click_paste: bool,
     /// Trim whitespace off the start and end of what's pasted into a terminal.
     pub strip_paste: bool,
+    /// The file editor's own: a long line goes on in the next row.
+    pub editor_wrap: bool,
+    /// How wide a tab is drawn there: 2, 4 or 8 (`clean.rs` makes anything else 4).
+    #[serde(deserialize_with = "tab_size")]
+    pub editor_tab: u8,
+    /// Thin lines at each tab stop inside a line's indentation.
+    pub editor_guides: bool,
+    /// Faint marks over spaces and tabs.
+    pub editor_marks: bool,
+    /// The last line can be scrolled up to the top.
+    pub editor_past_end: bool,
+    /// An HTML or Markdown file opens as its preview, not its text.
+    pub editor_preview: bool,
     /// Save each terminal tab's output to a text file in the logs folder. Off: big outputs cost.
     pub log_to_file: bool,
     /// Seal logs with the data key. Off: a log is a text file any program reads.
@@ -516,6 +545,12 @@ impl Default for Settings {
             copy_on_select: true,
             right_click_paste: true,
             strip_paste: true,
+            editor_wrap: false,
+            editor_tab: 4,
+            editor_guides: true,
+            editor_marks: false,
+            editor_past_end: false,
+            editor_preview: false,
             log_to_file: false,
             log_encrypt: false,
             log_path: String::new(),
@@ -818,6 +853,31 @@ mod tests {
     use super::*;
 
     /// Highlight colours read on a white terminal and stay as chosen on a dark one.
+    /// Settings stored before the editor's options existed load with their defaults, and a tab
+    /// size the editor doesn't offer becomes 4.
+    #[test]
+    fn editor_options_default_and_clean() {
+        let old: Settings = toml::from_str("theme = \"Dark\"\n").unwrap();
+        assert_eq!((old.editor_wrap, old.editor_tab, old.editor_guides, old.editor_marks, old.editor_past_end, old.editor_preview), (false, 4, true, false, false, false));
+        for (given, kept) in [(2, 2), (4, 4), (8, 8), (0, 4), (3, 4), (16, 4), (255, 4)] {
+            let mut s = Settings { editor_tab: given, ..Settings::default() };
+            s.sanitize();
+            assert_eq!(s.editor_tab, kept, "tab size {given}");
+        }
+    }
+
+    /// A tab size that is no number the editor offers, in a synced or hand-edited file (300, -1,
+    /// 2.5), must not fail the whole settings file: it reads as 4.
+    #[test]
+    fn any_number_is_a_tab_size() {
+        for (given, kept) in [("300", 4), ("-1", 4), ("2.5", 4), ("0", 4), ("8", 8), ("2", 2), ("9223372036854775807", 4)] {
+            let s: Settings = toml::from_str(&format!("editor_tab = {given}\nscrollback = 7\n")).unwrap_or_else(|e| panic!("{given}: {e}"));
+            assert_eq!((s.editor_tab, s.scrollback), (kept, 7), "toml {given}");
+            let s: Settings = serde_json::from_str(&format!("{{\"editor_tab\": {given}, \"scrollback\": 7}}")).unwrap_or_else(|e| panic!("{given}: {e}"));
+            assert_eq!((s.editor_tab, s.scrollback), (kept, 7), "json {given}");
+        }
+    }
+
     #[test]
     fn highlight_colours_read_on_any_terminal() {
         for h in Highlight::defaults() {

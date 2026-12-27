@@ -183,6 +183,8 @@ pub async fn update_install(handle: AppHandle) -> Res<()> {
         *FOUND.lock().unwrap() = Some((update, bytes));
         return Err(e.to_string());
     }
+    // The restart goes by no `Exit` event (main.rs), so the notes of pages being drawn are cleared here.
+    crate::preview::drawing_quit();
     handle.restart();
 }
 

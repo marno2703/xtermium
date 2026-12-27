@@ -72,7 +72,8 @@ export function tooltips() {
     (e) => {
       const target = e.target as Element;
       if (on?.contains(target)) return;
-      const el = target.closest?.<HTMLElement>("[title]");
+      // (Not a frame's: the pointer is inside its page, which tells this one nothing, so the tip would hang there.)
+      const el = target.closest?.<HTMLElement>("[title]:not(iframe)");
       leave();
       const title = el?.getAttribute("title");
       if (!el || !title || e.buttons) return;

@@ -336,7 +336,7 @@ CARGO_TARGET_DIR=target/work npm run tauri build -- --debug --no-bundle   # a te
 - Requests come as numbered lists; do all of them, verify in the running app, then report briefly
   per item with what was tested and what couldn't be.
 - "commit and merge to main": branch `feat/<topic>` from main, commit (message body as
-  bullets, ending with the Co-Authored-By line), push, `gh pr create --fill-first` with a short
+  bullets), push, `gh pr create --fill-first` with a short
   body, `gh pr merge <n> --merge --delete-branch`, switch to main and pull. The next nightly
   carries it. Don't commit unless asked.
 - **Releases follow semver.** `Cargo.toml`'s version is the app's (tauri.conf.json has none; keep
