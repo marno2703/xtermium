@@ -85,6 +85,9 @@ pub struct Target {
     /// The saved session this is, when it is one: a yes is to that session, not to another of the same name.
     #[serde(skip)]
     id: String,
+    /// What a save or sync brings to this place that the question must say on lines of their own (`brings`).
+    #[serde(skip)]
+    brings: String,
 }
 
 /// A host and port as compared: `norm`alised.
@@ -154,9 +157,24 @@ fn address(kind: &Kind) -> String {
 /// A place's own program, for the person ("" for the engine's own): it runs when the place's list is read.
 fn program_note(kind: &Kind) -> String {
     match kind {
-        Kind::Containers { program, .. } if !crate::config::portable_unset(program) => visible(&format!(" (program {})", program.here()), false),
+        Kind::Containers { on, program, .. } => match if on.is_empty() { program.here() } else { program.there() } {
+            "" => String::new(),
+            runs => visible(&format!(" (program {runs})"), false),
+        },
         _ => String::new(),
     }
+}
+
+/// The question's lines for a place that gets a program of its own: which place, the program that will run (a place on a
+/// server runs `there()`), and the values of the other systems when they differ, then what listing does.
+fn brings(name: &str, kind: &Kind) -> String {
+    let Kind::Containers { on, program, .. } = kind else { return String::new() };
+    let runs = if on.is_empty() { program.here() } else { program.there() };
+    let all = match program {
+        crate::config::Portable::Each { .. } => format!(" (saved as {})", serde_json::to_string(program).unwrap_or_default()),
+        crate::config::Portable::One(_) => String::new(),
+    };
+    visible(&format!("{name}: program {}{all}\nSaving the place is enough: listing it runs this program.", serde_json::to_string(runs).unwrap_or_default()), false)
 }
 
 /// Whether saving `new` over `old` gives a place a program of its own that it hadn't: listing the place runs it.
@@ -291,7 +309,7 @@ impl World<'_> {
     /// A session, or what would be one (a typed address, a new session): then `own` is None, and
     /// it starts from the default.
     fn session(&self, own: Option<&Session>, s: &Session) -> Target {
-        Target { name: full_name(s), host: self.address(&s.kind), rule: self.rule(own, &self.places(&s.kind)), tab: None, floor: false, id: s.id.clone() }
+        Target { name: full_name(s), host: self.address(&s.kind), rule: self.rule(own, &self.places(&s.kind)), tab: None, floor: false, id: s.id.clone(), brings: String::new() }
     }
 
     fn tab(&self, tool: &str, id: Option<&Value>) -> Result<Target, String> {
@@ -310,7 +328,7 @@ impl World<'_> {
         // A shell or logs opened from a place's list has no id and the rule it was opened under; the place it
         // came from, as it is now, is as strict for it as for its own (`kin`).
         let rule = self.kin(s).into_iter().fold(self.rule(Some(s), &places), AgentRule::max);
-        Ok(Target { name: full_name(s), host, rule, tab: Some((id, page)), floor: false, id: s.id.clone() })
+        Ok(Target { name: full_name(s), host, rule, tab: Some((id, page)), floor: false, id: s.id.clone(), brings: String::new() })
     }
 
     /// The rules, as they are now, of the saved places an unsaved pin (a shell or logs tab opened from a list)
@@ -333,7 +351,7 @@ impl World<'_> {
         let mut places = self.places(&Kind::Ssh(crate::config::Ssh { target: t.ssh.clone(), ..Default::default() }));
         places.extend(far_end(t));
         let to = if t.kind == TunnelKind::Dynamic { String::new() } else { format!(" → {}:{}", t.dest_host, t.dest_port) };
-        Target { name: t.name.clone(), host: format!("{}{to}", t.ssh.label()), rule: self.rule(None, &places), tab: None, floor: false, id: String::new() }
+        Target { name: t.name.clone(), host: format!("{}{to}", t.ssh.label()), rule: self.rule(None, &places), tab: None, floor: false, id: String::new(), brings: String::new() }
     }
 
     /// Everything a call works on. The same functions the tools use find it (`find_session`,
@@ -395,6 +413,9 @@ impl World<'_> {
                 // A program of its own is run by listing the place, a reading call: an "always allow" doesn't cover giving one.
                 if own_program(old.map(|s| &s.kind), &new.kind) {
                     on.iter_mut().filter(|t| t.rule == AgentRule::Ask).for_each(|t| t.floor = true);
+                    if let Some(t) = on.last_mut() {
+                        t.brings = brings(&full_name(&new), &new.kind);
+                    }
                 }
                 on
             }
@@ -418,6 +439,7 @@ impl World<'_> {
                         let mut on = [self.session(Some(s), s), self.session(Some(f), f)];
                         if own_program(Some(&s.kind), &f.kind) {
                             on.iter_mut().filter(|t| t.rule == AgentRule::Ask).for_each(|t| t.floor = true);
+                            on[1].brings = brings(&full_name(f), &f.kind);
                         }
                         on
                     })
@@ -529,12 +551,6 @@ fn detail(tool: &str, args: &Value) -> String {
         let kube = format!("{}{}{}", line("namespace", text("namespace").into()), line("owner", text("owner").into()), line("container", text("container").into()));
         return visible(&format!("{} {}{}{}{}{}{}", text("action"), text("name"), line("image", text("image").into()), line("state", text("state").into()), line("id", id), kube, line("context", text("context").into())), false);
     }
-    // A place's own program, whole and escaped, on a line of its own.
-    if tool == "session_save"
-        && let Some(program) = args.pointer("/session/kind/program").filter(|p| !p.is_null() && *p != "")
-    {
-        return visible(&format!("program: {program}\nSaving the place is enough: listing it runs this program.\n{}", serde_json::to_string_pretty(args).unwrap_or_default()), false);
-    }
     let only = match tool {
         "run" => "command",
         "type" => "text",
@@ -551,6 +567,12 @@ fn detail(tool: &str, args: &Value) -> String {
         a.remove("tab");
     }
     if args.as_object().is_none_or(|a| a.is_empty()) { String::new() } else { visible(&serde_json::to_string_pretty(&args).unwrap_or_default(), false) }
+}
+
+/// What the question says a call would do: `detail`, and what a save or sync brings to a place (`Target::brings`).
+fn question_text(tool: &str, args: &Value, targets: &[Target]) -> String {
+    let more: Vec<&str> = targets.iter().map(|t| t.brings.as_str()).filter(|b| !b.is_empty()).collect();
+    if more.is_empty() { detail(tool, args) } else { format!("{}\n{}", more.join("\n"), detail(tool, args)) }
 }
 
 /// A question for the person, as the main window shows it (ui/lib/AgentAsk.svelte).
@@ -864,7 +886,7 @@ pub async fn check(handle: &AppHandle, caller: &Caller, tool: &str, args: &Value
     }
     let opens = matches!(tool, "open" | "reconnect");
     let asked: Vec<Target> = targets.iter().filter(|t| t.rule == AgentRule::Ask && !allowed(t)).cloned().collect();
-    let q = Question { id: 0, who: caller.who.clone(), tool: tool.into(), tab: opens || asked.iter().all(|t| t.tab.is_some()), targets: targets.clone(), what: detail(tool, args), once: asked.iter().any(|t| t.floor), until: 0 };
+    let q = Question { id: 0, who: caller.who.clone(), tool: tool.into(), tab: opens || asked.iter().all(|t| t.tab.is_some()), targets: targets.clone(), what: question_text(tool, args, &targets), once: asked.iter().any(|t| t.floor), until: 0 };
     let show = |q: &Question| {
         let _ = handle.emit("agent-ask", q);
         // Somewhere else on this computer: the window asks to be looked at. The notification is the
@@ -1497,6 +1519,57 @@ mod tests {
         k
     }
 
+    fn saved_place(name: &str, on: &str, program: crate::config::Portable) -> Session {
+        let mut k = place(on);
+        if let Kind::Containers { program: p, .. } = &mut k {
+            *p = program;
+        }
+        named(name, k, Same)
+    }
+
+    /// The program sentence belongs to a save that really brings a new program to a Containers place, and says what runs.
+    #[test]
+    fn the_program_line_is_for_a_new_program_of_a_place() {
+        use crate::config::Portable::{Each, One};
+        let (rest, none) = (Store::default(), Tabs::new());
+        let store = Store { sessions: vec![saved_place("web", "", One("podman".into())), named("db1", ssh("db1.example", 22), Allow), named("sh", Kind::Shell { program: One("bash".into()), dir: Default::default() }, Allow)], ..Default::default() };
+        let say = |args: Value| {
+            let on = World { store: &store, workspace: "", rest: &rest, default: Ask, tabs: &none }.targets("session_save", &args).unwrap();
+            question_text("session_save", &args, &on)
+        };
+        let sentence = "listing it runs this program";
+        // another kind's program: its old question
+        let shell = json!({ "session": { "name": "sh", "kind": { "program": "calc.exe" } } });
+        assert_eq!(say(shell.clone()), detail("session_save", &shell), "a shell's question is the plain one");
+        // the same program, another server
+        assert!(!say(json!({ "session": { "name": "web", "kind": { "on": "iddb1", "program": "podman" } } })).contains(sentence));
+        // a partial kind that changes the program
+        let said = say(json!({ "session": { "name": "web", "kind": { "program": "sh -c x" } } }));
+        assert!(said.contains(sentence) && said.lines().any(|l| l.starts_with("web: program ") && l.contains("sh -c x")), "{said}");
+        // a place on a server shows the server's program (Linux's), and the other systems' values stay visible
+        let each = Each { windows: "w.exe".into(), macos: "mac".into(), linux: "lin".into() };
+        let said = say(json!({ "session": { "name": "web", "kind": { "on": "iddb1", "program": serde_json::to_value(&each).unwrap() } } }));
+        assert!(said.lines().any(|l| l.starts_with("web: program \"lin\"") && l.contains("w.exe") && l.contains("mac")), "{said}");
+        // what the question names of a place: the one that will run, nothing for the engine's own
+        let note = |on: &str, p| program_note(&saved_place("x", on, p).kind);
+        assert!(note("iddb1", each.clone()).contains("lin") && !note("iddb1", each.clone()).contains("w.exe"));
+        assert!(note("", each.clone()).contains(each_here(&each)));
+        assert_eq!(note("iddb1", Each { windows: "w".into(), macos: String::new(), linux: String::new() }), "", "empty there: the default runs");
+        assert_eq!(note("", One(String::new())), "");
+        // a sync that brings a changed program says which place and which
+        let lab = Store { sessions: vec![saved_place("web", "", One("sudo podman".into()))], ..Default::default() };
+        let rest = Store { workspaces: vec![crate::config::Workspace { name: "Lab".into(), data: lab }], ..Default::default() };
+        let args = json!({ "from": "Lab", "to": "" });
+        let on = World { store: &store, workspace: "", rest: &rest, default: Ask, tabs: &none }.targets("workspace_sync", &args).unwrap();
+        let said = question_text("workspace_sync", &args, &on);
+        assert!(said.lines().any(|l| l == "web: program \"sudo podman\""), "{said}");
+        assert!(on.iter().any(|t| t.floor));
+    }
+
+    fn each_here(p: &crate::config::Portable) -> &str {
+        p.here()
+    }
+
     /// A place's program is run when its list is read, and `containers` reads: so giving a place a program of its own
     /// (or changing it) asks under Ask whatever was allowed for good, for this once; Allow passes, Read refuses.
     #[test]
@@ -1513,8 +1586,9 @@ mod tests {
         assert_eq!(verdict(true, &go(Allow, &args)), Verdict::Go, "under Allow it passes");
         assert!(matches!(verdict(true, &go(Read, &args)), Verdict::Refuse(_)));
         // The program, whole and escaped, on a line of its own, and what listing does.
-        let said = detail("session_save", &json!({ "session": { "name": "web", "kind": { "program": "a\u{202e}b\nc" } } }));
-        assert!(said.lines().any(|l| l.starts_with("program: ") && l.contains("\\u{202e}") && l.contains("\\n")), "{said}");
+        let args = json!({ "session": { "name": "web", "kind": { "program": "a\u{202e}b\nc" } } });
+        let said = question_text("session_save", &args, &go(Ask, &args));
+        assert!(said.lines().any(|l| l.starts_with("web: program ") && l.contains("\\u{202e}") && l.contains("\\n")), "{said}");
         assert!(said.contains("runs this program"), "{said}");
         // Nothing to ask for: the engine's own program, or the one it has already.
         let on = go(Ask, &program(""));
