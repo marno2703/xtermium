@@ -438,9 +438,21 @@ pub struct Ending {
     pub refused: bool,
 }
 
-pub fn ending(pin: &Pinned, failed: bool, printed: &str) -> Ending {
-    let lower = printed.to_lowercase();
-    if failed && (lower.contains("no such container") || lower.contains("no container with name or id")) {
+/// Whether `printed` (what this run printed, nothing before it) is the engine saying, and nothing else, that
+/// `name` isn't there: one line, in Docker's shape (`Error response from daemon: No such container: NAME`)
+/// or Podman's, naming the pinned container. A shell or logs that got going print more than that (a prompt,
+/// output), and so does anything that merely holds these words.
+fn says_gone(printed: &str, name: &str) -> bool {
+    let mut lines = printed.lines().map(str::trim).filter(|l| !l.is_empty());
+    let (Some(line), None) = (lines.next(), lines.next()) else { return false };
+    let (line, name) = (line.to_lowercase(), name.to_lowercase());
+    let said = line.strip_prefix("error response from daemon: ").or_else(|| line.strip_prefix("error: ")).unwrap_or(&line);
+    said == format!("no such container: {name}") || said == format!("no container with name or id \"{name}\" found: no such container")
+}
+
+/// `code` is the program's exit code when it is known: the engine ends with 1 for a container that isn't there.
+pub fn ending(pin: &Pinned, failed: bool, code: Option<u32>, printed: &str) -> Ending {
+    if failed && code == Some(1) && says_gone(printed, &pin.name) {
         return Ending { said: format!("There is no container named {} on {}.", pin.name, pin.place), ended: false, refused: true };
     }
     // Logs end when the container does: nobody left them, so the tab stays to be read.
@@ -1750,17 +1762,29 @@ mod tests {
         let pin = pin_of(&pin_kind("api", PinOpen::Shell)).unwrap();
         assert_eq!(pin.place, "this computer");
         for printed in ["Error response from daemon: No such container: api", "Error: no container with name or ID \"api\" found: no such container"] {
-            let e = ending(&pin, true, printed);
+            let e = ending(&pin, true, Some(1), printed);
             assert_eq!(e.said, "There is no container named api on this computer.", "{printed}");
             assert!(e.refused && !e.ended, "a retry on its own wouldn't help");
         }
         // a container that is there but stopped: Docker's own words stay, nothing is added
-        let e = ending(&pin, true, "Error response from daemon: container 5f2 is not running");
+        let e = ending(&pin, true, Some(1), "Error response from daemon: container 5f2 is not running");
         assert!(e.said.is_empty() && !e.refused && !e.ended);
         // the words alone aren't enough: the shell that ended with 0 printed them in its own session
-        assert!(ending(&pin, false, "No such container: api").said.is_empty());
+        assert!(ending(&pin, false, None, "No such container: api").said.is_empty());
         // a program of the session's own that failed for another reason
-        assert!(ending(&pin, true, "docker: command not found").said.is_empty());
+        assert!(ending(&pin, true, Some(127), "docker: command not found").said.is_empty());
+        // a message about another container, the words inside a longer run, or another code: Docker's words stand alone
+        for (code, printed) in [
+            (Some(1), "Error response from daemon: No such container: other"),
+            (Some(1), "Error response from daemon: No such container: api-2"),
+            (Some(1), "root@x:/# echo 'No such container: api'\nNo such container: api\nroot@x:/# exit"),
+            (Some(1), "Error response from daemon: No such container: api\nmore"),
+            (Some(2), "Error response from daemon: No such container: api"),
+            (None, "Error response from daemon: No such container: api"),
+        ] {
+            let e = ending(&pin, true, code, printed);
+            assert!(e.said.is_empty() && !e.refused, "{code:?} {printed:?}");
+        }
     }
 
     /// Logs end when the container stops, which is no "exit" of the person's: the tab stays to be read.
@@ -1768,11 +1792,11 @@ mod tests {
     fn logs_that_end_keep_their_tab() {
         use crate::config::PinOpen;
         let logs = pin_of(&pin_kind("api", PinOpen::Logs)).unwrap();
-        let e = ending(&logs, false, "last line");
+        let e = ending(&logs, false, None, "last line");
         assert_eq!(e.said, "The logs of api on this computer ended.");
         assert!(!e.ended && !e.refused);
         let shell = pin_of(&pin_kind("api", PinOpen::Shell)).unwrap();
-        let e = ending(&shell, false, "bye");
+        let e = ending(&shell, false, None, "bye");
         assert!(e.said.is_empty() && e.ended, "exit in a shell closes its tab, as a shell's does");
         let mut place = pin_kind("x", PinOpen::Shell);
         if let Kind::Containers { pin, .. } = &mut place {

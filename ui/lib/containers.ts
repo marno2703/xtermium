@@ -109,15 +109,15 @@ export function freeName(name: string, folder: string, taken: Session[], copy: (
 
 const program = (p: Portable | undefined) => (typeof p === "string" || p === undefined ? `=${p ?? ""}` : `${p.windows}\0${p.macos}\0${p.linux}`);
 
-/** The place a pin belongs to, to open from the end of its tab: the saved place with the pin's engine,
- *  server, context and program (a pin saved beside it isn't one), else an unsaved one made from the pin's own
- *  fields, called `name`. */
+/** The place a pin belongs to, to open from the end of its tab: the saved place with the pin's engine, server, program
+ *  and context (a pin saved beside it isn't one), else the one with those and no context (most places name none, and the
+ *  pin carries the context its list was read in), else an unsaved one made from the pin's own fields, called `name`. */
 export function placeFor(pin: Session, saved: Session[], name: string): Session {
   const k = pin.kind;
   if (k.type !== "containers") throw new Error("not a Containers session");
-  const found = saved.find(
-    (s) => s.kind.type === "containers" && !s.kind.pin && s.kind.engine === k.engine && (s.kind.on ?? "") === (k.on ?? "") && (s.kind.context ?? "") === (k.context ?? "") && program(s.kind.program) === program(k.program),
-  );
+  const alike = saved.filter((s) => s.kind.type === "containers" && !s.kind.pin && s.kind.engine === k.engine && (s.kind.on ?? "") === (k.on ?? "") && program(s.kind.program) === program(k.program));
+  const context = (s: Session) => (s.kind.type === "containers" ? (s.kind.context ?? "") : "");
+  const found = alike.find((s) => context(s) === (k.context ?? "")) ?? alike.find((s) => context(s) === "");
   if (found) return found;
   const { modified: _modified, ...rest } = structuredClone(pin);
   return { ...rest, id: "", folder: "", notes: "", name, kind: { ...k, pin: null } };

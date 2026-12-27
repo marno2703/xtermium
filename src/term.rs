@@ -464,6 +464,8 @@ struct Inner {
     /// The connection dropped (ssh::Lost): the UI may reconnect by itself.
     lost: bool,
     refused: bool,
+    /// Where the program's current run began on the screen: an earlier attempt's text stays above it.
+    run_from: StableRowIndex,
     closed: bool,
     look: Look,
     size: (usize, usize),
@@ -1147,6 +1149,7 @@ impl Inner {
             ended: false,
             lost: false,
             refused: false,
+            run_from: 0,
             find: None,
             finding: 0,
             seen: true,
@@ -1173,12 +1176,18 @@ impl Inner {
 }
 
 impl Inner {
+    /// A run of the program starts here: what it prints begins at the cursor's row (`stopped` reads from it).
+    fn begin_run(&mut self) {
+        self.run_from = self.term.screen().visible_row_to_stable_row(self.term.cursor_pos().y);
+    }
+
     /// The tab's program ended, well or with `r`'s error: says why and what keys there are (Return,
     /// Esc, Backspace and Ctrl+C are the UI's, R is `Tab::key`'s, O the UI's: opening a pinned
     /// container's place). A pinned container whose program ended tells in its own words
     /// (`containers::ending`): one that isn't there, or logs that ended.
     fn stopped(&mut self, r: anyhow::Result<()>, pin: Option<&crate::containers::Pinned>) {
         let failed = r.is_err();
+        let code = r.as_ref().err().and_then(|e| e.downcast_ref::<Exited>().map(|x| x.0).or_else(|| e.downcast_ref::<ssh::Ended>().map(|x| x.code)));
         let mut ended = r.is_ok();
         let lost = r.as_ref().err().is_some_and(|e| e.is::<ssh::Lost>());
         let mut refused = r.as_ref().err().is_some_and(ssh::refused);
@@ -1187,7 +1196,10 @@ impl Inner {
             Err(e) => format!("\r\n\x1b[31m{e:#}\x1b[0m"),
         };
         if let Some(pin) = pin {
-            let e = crate::containers::ending(pin, failed, &rows_text(self.term.screen(), 0, 20));
+            // Only what this run printed counts (the screen keeps an earlier attempt's), and its exit code if known.
+            let screen = self.term.screen();
+            let start = screen.stable_row_to_phys(self.run_from).unwrap_or(0);
+            let e = crate::containers::ending(pin, failed, code, &rows_text(screen, start, 20));
             if !e.said.is_empty() {
                 why = format!("\r\n\x1b[31m{}\x1b[0m", e.said);
                 (ended, refused) = (e.ended, e.refused);
@@ -1220,6 +1232,7 @@ impl Tab {
             // Said where it's seen: nothing else tells that this tab isn't being saved.
             inner.term.advance_bytes("\x1b[2m── logging is on, but the log file couldn't be made: see Settings › Terminal › Logging ──\x1b[0m\r\n");
         }
+        inner.begin_run();
         let tab = Self {
             session,
             inner: Arc::new(Mutex::new(inner)),
@@ -1369,6 +1382,7 @@ impl Tab {
                 let _ = log.tx.send("\n[reconnecting]\n\n".into());
             }
             i.reconnecting(tx.clone());
+            i.begin_run();
             i.generation += 1;
             i.alive = true;
             i.ended = false;
@@ -3329,6 +3343,7 @@ mod tests {
         let pin = |logs| Pinned { name: "api".into(), place: "web1".into(), logs };
         let screen = |i: &Inner| rows_text(i.term.screen(), 0, 40);
         let mut i = inner(120, 40, None);
+        i.begin_run();
         i.output(b"Error response from daemon: No such container: api\r\n");
         i.stopped(Err(Exited(1).into()), Some(&pin(false)));
         let text = screen(&i);
@@ -3339,8 +3354,34 @@ mod tests {
         assert!(!i.alive && !i.ended && !i.lost, "it stays open, and isn't a lost connection");
         assert!(i.refused, "so the page doesn't try again by itself");
 
+        // The same over a server: the program's code comes in the error of the connection
+        let mut i = inner(120, 40, None);
+        i.begin_run();
+        i.output(b"Error response from daemon: No such container: api\r\n");
+        i.stopped(Err(ssh::Ended { code: 1, tail: String::new() }.into()), Some(&pin(false)));
+        assert!(screen(&i).contains("There is no container named api on web1.") && i.refused);
+
+        // What an earlier attempt left on the screen is not this run's: a shell that worked and ended with 1
+        let mut i = inner(120, 40, None);
+        i.output(b"Error response from daemon: No such container: api\r\n");
+        i.begin_run();
+        i.output(b"root@x:/# exit 1\r\n");
+        i.stopped(Err(Exited(1).into()), Some(&pin(false)));
+        let text = screen(&i);
+        assert!(text.contains("exited with code 1") && !i.refused, "{text}");
+        assert!(!text.contains("There is no container named"), "{text}");
+        // a shell whose own output holds the words, and a message about another container
+        for printed in ["root@x:/# echo No such container: api\r\nNo such container: api\r\nroot@x:/# exit 1\r\n", "Error response from daemon: No such container: other\r\n"] {
+            let mut i = inner(120, 40, None);
+            i.begin_run();
+            i.output(printed.as_bytes());
+            i.stopped(Err(Exited(1).into()), Some(&pin(false)));
+            assert!(!screen(&i).contains("There is no container named") && !i.refused, "{printed}");
+        }
+
         // Docker's own words stay for a container that is there but not running
         let mut i = inner(120, 40, None);
+        i.begin_run();
         i.output(b"Error response from daemon: container 5f2 is not running\r\n");
         i.stopped(Err(Exited(1).into()), Some(&pin(false)));
         let text = screen(&i);

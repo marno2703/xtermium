@@ -178,6 +178,12 @@ test("the place of a pin: the saved one it matches, else one made from the pin's
     const made = placeFor(pin, [place({ context: "ctx", program: "sudo docker", ...odd })], "Docker on web1");
     assert.equal(made.id, "", `${JSON.stringify(odd)} is not the place`);
   }
+  // the same context first, else the same fields with no context (places mostly name none), never another context
+  const bare = place({ program: "sudo docker", context: "" });
+  const exact = place({ program: "sudo docker", context: "ctx" });
+  assert.equal(placeFor(pin, [bare, exact], "x"), exact, "the same context first, wherever it is");
+  assert.equal(placeFor(pin, [place({ context: "other", program: "sudo docker" }), bare], "x"), bare, "else the place with no context");
+  assert.equal(placeFor(pin, [place({ context: "other", program: "sudo docker" })], "x").id, "", "never another context");
   const made = placeFor(pin, [], "Docker on web1");
   assert.equal(made.name, "Docker on web1");
   assert.equal(made.id, "");
