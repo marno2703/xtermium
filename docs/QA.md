@@ -518,6 +518,19 @@ commands (2026-12-26 and 2026-12-27).
 - A pod that has an ephemeral (debug) container: its shell and logs are offered, never tried here.
 - Windows containers (`docker exec` into a Windows container's `bash`, then `sh`): not tried.
 - A screen reader on the list, its menus, the container question and the restart question.
+- What a screen reader says of an action ("Stopping web…", then "Stopped web."), and that the keyboard stays on the list
+  after Start from the menu: seen as the live region's text and the focused element over the DevTools protocol only. The
+  list is one tab stop plus the buttons of the row the keyboard is on (rows with buttons inside `role="option"` stay as
+  they are: no screen reader here to prove another pattern).
+- An Enter held down on a row opens one shell: proved with repeated key events from the DevTools protocol and a unit
+  test, not with a real keyboard's repeat.
+- An assistant's `session_save` of a place with its own program: asked once, "This time" only, the program on a line of
+  its own, seen over raw MCP calls against a throwaway test exe (English and Arabic). Not seen with a real assistant
+  client, nor through `workspace_sync`, nor with a place on a server.
+- A place's tab after its SSH session was edited to another server: a tool's call opens a tab of its own (unit test);
+  the page's own questions name the server the tab runs on. Not run against two real servers.
+- Two computers doing the same workspace sync end with the same ids for what came new: a unit test, not two computers.
+- The list at a narrow pane was not looked at again after the last changes (the markup that changed adds no width).
 - A place's window hidden to the tray while its list polls; a place in a window of its own opening a shell in the main
   window (seen with a Docker place, not a Kubernetes one).
 - Terminal Co-op sharing a shell or logs tab of a container; broadcast into several pods at once.
