@@ -927,7 +927,7 @@ async fn settle(handle: &AppHandle, args: &Value) -> Result<Value, String> {
         return Err(format!("{name} has no container on this node yet: look again with containers"));
     }
     let mut settled = args.clone();
-    (settled["context"], settled["image"], settled["state"], settled["id"]) = (json!(listed.context), json!(item.image), json!(item.state), json!(item.id));
+    (settled["context"], settled["image"], settled["state"], settled["id"], settled["looked_up"]) = (json!(listed.context), json!(item.image), json!(item.state), json!(item.id), json!(true));
     Ok(settled)
 }
 
@@ -953,9 +953,11 @@ async fn containers_tool(handle: &AppHandle, tool: &str, args: &Value) -> Result
         return Ok(v);
     }
     let (name, action) = c::asked(args)?;
-    // What `settle` showed the person: the context and the container's id. Without them (not through `call`) it is found now.
+    // What `settle` showed the person: the context (which may be none: the ordinary local Podman) and the container's id. That it
+    // looked them up is carried as a fact of its own; without it (not through `call`) nothing is acted on.
+    let looked_up = args.get("looked_up").and_then(Value::as_bool) == Some(true);
     let (context, id) = match (args.get("context").and_then(Value::as_str), args.get("id").and_then(Value::as_str)) {
-        (Some(c), Some(i)) if !c.is_empty() && !i.is_empty() => (c.to_string(), i.to_string()),
+        (Some(c), Some(i)) if looked_up && !i.is_empty() => (c.to_string(), i.to_string()),
         _ => return Err("the container wasn't looked up first".into()),
     };
     if matches!(action, "shell" | "logs") {
@@ -2844,7 +2846,7 @@ mod tests {
         let docker = "@echo off\r\necho %*>> \"%~dp0calls.log\"\r\nif \"%1\"==\"context\" (echo ctx-a& exit /b 0)\r\nif \"%3\"==\"info\" (type \"%~dp0info.json\"& exit /b 0)\r\n\
             if \"%3\"==\"service\" if \"%4\"==\"ls\" (type \"%~dp0svc-ls.jsonl\"& exit /b 0)\r\nif \"%3\"==\"service\" if \"%4\"==\"ps\" (type \"%~dp0svc-ps.jsonl\"& exit /b 0)\r\n\
             if \"%3\"==\"ps\" (type \"%~dp0ps.jsonl\"& exit /b 0)\r\nexit /b 1\r\n";
-        let podman = "@echo off\r\necho %*>> \"%~dp0calls.log\"\r\nif \"%1\"==\"system\" (echo [] & exit /b 0)\r\nif \"%1\"==\"ps\" (type \"%~dp0podman-ps.json\"& exit /b 0)\r\nexit /b 1\r\n";
+        let podman = "@echo off\r\necho %*>> \"%~dp0calls.log\"\r\nif \"%1\"==\"info\" (echo false& exit /b 0)\r\nif \"%1\"==\"system\" (echo [] & exit /b 0)\r\nif \"%1\"==\"start\" (echo %2& exit /b 0)\r\nif \"%1\"==\"ps\" (type \"%~dp0podman-ps.json\"& exit /b 0)\r\nexit /b 1\r\n";
         std::fs::write(dir.join("docker.cmd"), docker).unwrap();
         std::fs::write(dir.join("podman.cmd"), podman).unwrap();
         let place = |name: &str, engine, file: &str| {
@@ -2888,8 +2890,57 @@ mod tests {
         }
         let log = std::fs::read_to_string(dir.join("calls.log")).unwrap_or_default();
         assert!(!log.contains(" stop ") && !log.contains(" restart ") && !log.contains(" exec "), "nothing ran: {log}");
+        // the ordinary local Podman has no connection to name: what was looked up is the fact, not that the context isn't empty
+        let solo = pod["items"].as_array().unwrap().iter().find(|i| i["name"] == "solo").unwrap();
+        let started = call(&handle, &caller, "container", &json!({ "session": "xtm-ct7-pod", "name": "solo", "action": "start" })).await.unwrap();
+        assert_eq!(started["told"], "started solo", "{started}");
+        let log = std::fs::read_to_string(dir.join("calls.log")).unwrap_or_default();
+        assert!(log.lines().any(|l| l.starts_with("start ") && !l.contains("--connection")), "{log}");
+        let _ = solo;
+        // and what nothing looked up is refused, whatever the caller put in its place
+        let said = one(&handle, "container", &json!({ "session": "xtm-ct7-pod", "name": "solo", "action": "start", "context": "", "id": "a1".repeat(32) })).await.unwrap_err();
+        assert!(said.contains("wasn't looked up first"), "{said}");
         handle.state::<App>().store.lock().unwrap().sessions.retain(|s| !s.name.starts_with("xtm-ct7-"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// By hand, against a real Podman (a throwaway container, by `XTM_REAL_PODMAN`, the place's program: the words that run Podman there):
+    /// `cargo test real_podman -- --ignored`. A local Podman has no connection to name, and the tools still list, start and stop (asking).
+    #[cfg(windows)]
+    #[ignore]
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn container_tools_work_against_a_real_podman() {
+        use crate::agent_guard::{Answer, agent_answer, agent_questions};
+        use crate::config::{AgentRule, Engine, Portable};
+        let _one = crate::lock::TESTING.lock().unwrap();
+        let handle = crate::tests::app();
+        let program = Portable::One(std::env::var("XTM_REAL_PODMAN").expect("XTM_REAL_PODMAN"));
+        let kind = Kind::Containers { engine: Engine::Podman, on: String::new(), context: String::new(), namespace: String::new(), program, shell: String::new(), pin: None, via: None };
+        let place = Session { id: "id-xtm-ct7-real".into(), agent_rule: AgentRule::Allow, ..Session::new("xtm-ct7-real", "", kind) };
+        handle.state::<App>().store.lock().unwrap().sessions.push(place);
+        let caller = Caller { who: "test".into(), hung_up: tokio::sync::watch::channel(false).1 };
+        let listed = call(&handle, &caller, "containers", &json!({ "session": "xtm-ct7-real" })).await.unwrap();
+        eprintln!("{listed}");
+        assert!(listed.get("context").is_none(), "a local Podman has no connection: {listed}");
+        let one_of = |action: &str| json!({ "session": "xtm-ct7-real", "name": "rt7", "action": action });
+        let started = call(&handle, &caller, "container", &one_of("start")).await.unwrap();
+        eprintln!("{started}");
+        let stop = one_of("stop");
+        let (result, q) = tokio::join!(call(&handle, &caller, "container", &stop), async {
+            let until = Instant::now() + Duration::from_secs(20);
+            loop {
+                assert!(Instant::now() < until, "the person was never asked");
+                if let Some(q) = agent_questions().iter().map(|q| serde_json::to_value(q).unwrap()).find(|q| q["tool"] == "container") {
+                    agent_answer(q["id"].as_u64().unwrap() as u32, Answer::Once);
+                    break q;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        eprintln!("{q}\n{result:?}");
+        result.unwrap();
+        handle.state::<App>().store.lock().unwrap().sessions.retain(|s| s.name != "xtm-ct7-real");
     }
 
     /// The list a place opens in is for the person: its number answers "no tab" to every tool, through

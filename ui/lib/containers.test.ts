@@ -144,6 +144,9 @@ test("a service and a task are told by their replicas and their words", () => {
   assert.equal(tone(service("a", { state: "0 of 3 replicas" })), "error");
   assert.equal(tone(service("a", { state: "0 of 0 replicas" })), "off", "scaled to none");
   assert.equal(tone(service("a", { state: "something else" })), "off");
+  assert.equal(tone(service("a", { state: "global: 3/3" })), "ok", "a global service's own words");
+  assert.equal(tone(service("a", { state: "global: 2/3" })), "warn");
+  assert.equal(tone(service("a", { state: "replicated-job: 0/1 (0/1 completed)" })), "off", "a job has run or it hasn't");
   assert.equal(tone(task("a.1.x", "a")), "ok");
   assert.equal(tone(task("a.1.x", "a", { running: false, state: "Failed 3 seconds ago: task: non-zero exit (1)" })), "error");
   assert.equal(tone(task("a.1.x", "a", { running: false, state: "Rejected 1 second ago" })), "error");

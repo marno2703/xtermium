@@ -46,8 +46,9 @@ export function phase(i: Item): Phase {
 export type Tone = "ok" | "warn" | "error" | "off";
 export function tone(i: Item): Tone {
   if (i.kind === "service") {
-    const m = /^(\d+) of (\d+) replicas/.exec(i.state);
-    if (!m) return "off";
+    const m = /(\d+)(?: of |\/)(\d+)/.exec(i.state);
+    // a job runs to its end: no count of it says whether it is well
+    if (!m || /^replicated-job/.test(i.state)) return "off";
     const [up, want] = [Number(m[1]), Number(m[2])];
     return up === want ? (want > 0 ? "ok" : "off") : up > 0 ? "warn" : "error";
   }

@@ -28,6 +28,8 @@ pub enum Action {
     Stop,
     Restart,
     Details,
+    /// Podman's own account of itself: whether its service is remote (Windows and macOS: always a machine).
+    Remote,
     /// Docker's own account of this node (`info`): whether it is a Swarm's manager.
     Info,
     /// The Swarm's services, asked of a manager.
@@ -196,6 +198,13 @@ pub fn argv(place: &Place, action: &Action, target: Option<&Target>) -> Result<V
     let words = |rest: &[&str]| rest.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     if matches!(action, Action::Context) {
         out.extend(if podman { words(&["system", "connection", "list", "--format", "json"]) } else { words(&["context", "show"]) });
+        return Ok(out);
+    }
+    if matches!(action, Action::Remote) {
+        if !podman {
+            return Err("only Podman is asked whether it is a remote client".into());
+        }
+        out.extend(words(&["info", "--format", "{{.Host.ServiceIsRemote}}"]));
         return Ok(out);
     }
     if !place.context.is_empty() {
@@ -433,8 +442,15 @@ fn service(v: &serde_json::Value) -> Option<Option<Item>> {
     let head = replicas.split_once(' ').map_or(replicas.as_str(), |(h, _)| h);
     let (state, running) = match head.split_once('/').and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))) {
         Some((up, want)) => {
-            let rest = replicas.split_once(' ').map_or(String::new(), |(_, r)| format!(" {r}"));
-            (format!("{up} of {want} replicas{rest}"), up == want && want > 0)
+            // Only a replicated service has replicas; a global one has a task on every node, a job runs to the end: their own words.
+            let mode = field(v, "Mode");
+            let text = if mode == "replicated" || mode.is_empty() {
+                let rest = replicas.split_once(' ').map_or(String::new(), |(_, r)| format!(" {r}"));
+                format!("{up} of {want} replicas{rest}")
+            } else {
+                format!("{mode}: {replicas}")
+            };
+            (text, up == want && want > 0)
         }
         None => (replicas, false),
     };
@@ -550,17 +566,18 @@ fn read_with(
     let text = String::from_utf8_lossy(out);
     let warning = words_of(err, b"");
     let isnt = |first: &str| warning.clone().unwrap_or_else(|| format!("{name} answered with something that isn't a list: {}", shown(&cut(first, 200), false)));
-    // what was said, one for each entry: the entry (None when it didn't read as JSON) and how it was said
-    let entries: Vec<(Option<serde_json::Value>, String)> = if array {
+    // what was said, one for each entry: the entry (None when it didn't read as JSON) and the line it was said on
+    // (an element of Podman's array has none: it is written out only if it is the first that can't be read)
+    let entries: Vec<(Option<serde_json::Value>, Option<&str>)> = if array {
         match text.trim() {
             "" => vec![],
             t => match serde_json::from_str::<serde_json::Value>(t) {
-                Ok(serde_json::Value::Array(a)) => a.into_iter().map(|v| (Some(v.clone()), v.to_string())).collect(),
+                Ok(serde_json::Value::Array(a)) => a.into_iter().map(|v| (Some(v), None)).collect(),
                 _ => return Err(isnt(t)),
             },
         }
     } else {
-        text.lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| (serde_json::from_str(l).ok(), l.to_string())).collect()
+        text.lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| (serde_json::from_str(l).ok(), Some(l))).collect()
     };
     let mut items = vec![];
     let (mut unread, mut first): (usize, Option<String>) = (0, None);
@@ -570,7 +587,9 @@ fn read_with(
             Some(None) => {}
             None => {
                 unread += 1;
-                first = first.or(Some(raw));
+                if first.is_none() {
+                    first = raw.map(String::from).or_else(|| v.as_ref().map(|v| v.to_string()));
+                }
             }
         }
     }
@@ -594,6 +613,21 @@ pub fn swarm_of(info: &[u8]) -> Option<String> {
     let v: serde_json::Value = serde_json::from_slice(info).ok()?;
     let s = v.get("Swarm")?;
     (s.get("LocalNodeState").and_then(|x| x.as_str()) == Some("active") && s.get("ControlAvailable").and_then(|x| x.as_bool()) == Some(true)).then(|| field(&v, "Name"))
+}
+
+/// Whether Podman's service is remote (`info --format {{.Host.ServiceIsRemote}}`): true for the client of Windows and macOS (always a
+/// machine) and wherever `CONTAINER_HOST` or `CONTAINER_CONNECTION` is set; false for Podman on Linux, which goes to its own socket
+/// and ignores a default connection (tried on Podman 6).
+pub fn remote_of(out: &[u8], err: &[u8], code: u32) -> Result<bool, String> {
+    let said = |why: String| format!("couldn't tell whether podman is a remote client: {why}");
+    if code != 0 {
+        return Err(said(failure("podman", code, out, err)));
+    }
+    match String::from_utf8_lossy(out).trim() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(said(format!("it answered \"{}\"", shown(&cut(other, 64), false)))),
+    }
 }
 
 /// The connection Podman uses when none is named (`podman system connection list --format json`): its name, or ""
@@ -1090,6 +1124,8 @@ pub struct PlaceTab {
     /// minutes, at a refresh (`recheck`), and in another context, so the poll adds no program for the many who have no Swarm.
     swarm: Mutex<Option<(String, std::time::Instant, Option<String>)>>,
     recheck: std::sync::atomic::AtomicBool,
+    /// Whether Podman here is a remote client: asked once (what the program is doesn't change while the tab is open).
+    remote: Mutex<Option<bool>>,
     /// The saved session this tab was opened for (its id, and the server's id): how a tool finds the
     /// tab that is open for a place rather than starting a second program and connection.
     owner: (String, String),
@@ -1109,7 +1145,7 @@ impl Drop for Slot<'_> {
 
 impl PlaceTab {
     pub fn new(place: Place, runner: Runner) -> Self {
-        Self { place, runner, epoch: 0.into(), seq: 0.into(), listing: Mutex::new(None), resolved: Default::default(), swarm: Default::default(), recheck: false.into(), owner: Default::default() }
+        Self { place, runner, epoch: 0.into(), seq: 0.into(), listing: Mutex::new(None), resolved: Default::default(), swarm: Default::default(), recheck: false.into(), remote: Default::default(), owner: Default::default() }
     }
 
     /// Says which saved session (`id`, its server's id `on`) this tab is the list of.
@@ -1181,11 +1217,32 @@ impl PlaceTab {
         if place.engine == Engine::Kubernetes || !place.context.is_empty() {
             return Ok(place.context.clone());
         }
-        let done = self.runner.go(argv(place, &Action::Context, None)?).await?;
         let program = name_of(place.engine);
         let name = if place.engine == Engine::Podman {
-            connection_of(&done.out, &done.err, done.code)?
+            // A local Podman (Linux) ignores connections: nothing is named and nothing is passed, so a default added
+            // later can't send a click elsewhere. A remote client always goes to a connection: the default one, named.
+            let known = *self.remote.lock().unwrap();
+            let remote = match known {
+                Some(r) => r,
+                None => {
+                    let done = self.runner.go(argv(place, &Action::Remote, None)?).await?;
+                    let r = remote_of(&done.out, &done.err, done.code)?;
+                    *self.remote.lock().unwrap() = Some(r);
+                    r
+                }
+            };
+            if remote {
+                let done = self.runner.go(argv(place, &Action::Context, None)?).await?;
+                let name = connection_of(&done.out, &done.err, done.code)?;
+                if name.is_empty() {
+                    return Err("podman is a remote client here and has no default connection: name one in the session's Connection field".into());
+                }
+                name
+            } else {
+                String::new()
+            }
         } else {
+            let done = self.runner.go(argv(place, &Action::Context, None)?).await?;
             let name = String::from_utf8_lossy(&done.out).lines().next().unwrap_or("").trim().to_string();
             if done.code != 0 || context(&name).is_err() {
                 return Err(format!(
@@ -1226,9 +1283,12 @@ impl PlaceTab {
         {
             return manager.clone();
         }
-        // A program that can't say isn't remembered: it is asked again next time.
-        let done = self.runner.go(argv(place, &Action::Info, None).ok()?).await.ok().filter(|d| d.code == 0)?;
-        let manager = swarm_of(&done.out);
+        // One that can't say is remembered as a node with no Swarm: asked again at a refresh or after five minutes, not at every poll.
+        let done = match argv(place, &Action::Info, None) {
+            Ok(words) => self.runner.go(words).await.ok().filter(|d| d.code == 0),
+            Err(_) => None,
+        };
+        let manager = done.and_then(|d| swarm_of(&d.out));
         *self.swarm.lock().unwrap() = Some((place.context.clone(), std::time::Instant::now(), manager.clone()));
         manager
     }
@@ -1449,6 +1509,16 @@ fn harmless_key(key: &str) -> bool {
     ) || key.starts_with("HostPort") || key == "HostIp"
 }
 
+/// Keys whose strings a person may have written (a mount's source, a name): kept only when they hold no login or address (`plain_text`).
+fn written(key: &str) -> bool {
+    matches!(key, "Name" | "Source" | "Target" | "Destination" | "Namespace")
+}
+
+/// A name or a path with no user, password or address in it: no `@` (`//user:pass@host/share`, `user@host:/x`) and no `scheme://`.
+fn plain_text(s: &str) -> bool {
+    !s.contains('@') && !s.contains("://")
+}
+
 /// Labels that say what built or grouped the container, and nothing a person types in: kept.
 fn harmless_label(key: &str) -> bool {
     key.starts_with("com.docker.compose.") && !key.ends_with(".config-hash") || key.starts_with("org.opencontainers.image.")
@@ -1472,7 +1542,7 @@ fn hide(v: &mut serde_json::Value, key: &str, free: bool) {
     const LEFT: &str = "[left out]";
     match v {
         Value::String(s) => {
-            let keep = if free { harmless_label(key) } else { harmless_key(key) };
+            let keep = if free { harmless_label(key) } else { harmless_key(key) && (!written(key) || plain_text(s)) };
             if !keep {
                 *s = LEFT.into();
             }
@@ -2274,8 +2344,8 @@ mod tests {
         // a fake podman: the default connection is "lab" at first and "other" afterwards
         let f = fake(
             &dir,
-            "echo %*>>\"%~dp0log.txt\"\nif \"%1\"==\"system\" (\n  if exist \"%~dp0n\" (echo [{\"Name\":\"other\",\"Default\":true}]) else (echo [{\"Name\":\"lab\",\"Default\":true}]& type nul>\"%~dp0n\")\n  exit /b 0\n)\necho []\nexit /b 0",
-            "d=\"$(dirname \"$0\")\"\necho \"$@\" >> \"$d/log.txt\"\nif [ \"$1\" = system ]; then if [ -e \"$d/n\" ]; then echo '[{\"Name\":\"other\",\"Default\":true}]'; else echo '[{\"Name\":\"lab\",\"Default\":true}]'; : > \"$d/n\"; fi; exit 0; fi\necho '[]'",
+            "echo %*>>\"%~dp0log.txt\"\nif \"%1\"==\"info\" (echo true& exit /b 0)\nif \"%1\"==\"system\" (\n  if exist \"%~dp0n\" (echo [{\"Name\":\"other\",\"Default\":true}]) else (echo [{\"Name\":\"lab\",\"Default\":true}]& type nul>\"%~dp0n\")\n  exit /b 0\n)\necho []\nexit /b 0",
+            "d=\"$(dirname \"$0\")\"\necho \"$@\" >> \"$d/log.txt\"\nif [ \"$1\" = info ]; then echo true; exit 0; fi\nif [ \"$1\" = system ]; then if [ -e \"$d/n\" ]; then echo '[{\"Name\":\"other\",\"Default\":true}]'; else echo '[{\"Name\":\"lab\",\"Default\":true}]'; : > \"$d/n\"; fi; exit 0; fi\necho '[]'",
         );
         let f = {
             let g = dir.join(if cfg!(windows) { "podman.cmd" } else { "podman" });
@@ -2295,6 +2365,138 @@ mod tests {
         // one that no list of this tab named is refused
         assert!(t.act(&target("web"), "stop", "elsewhere").await.unwrap_err().contains("refresh"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+
+    /// A fake `podman` that logs what it was called with, says whether its service is remote (`info`), what its connections are
+    /// (`system connection list`) and lists one container; `info` and `ps` fail while `broken` exists in `dir`.
+    fn podman_fake(dir: &Path, remote: &str, connections: &str) -> PathBuf {
+        std::fs::write(dir.join("conns.json"), connections).unwrap();
+        let f = fake(
+            dir,
+            &format!(
+                "echo %*>>\"%~dp0log.txt\"\nif \"%1\"==\"info\" if exist \"%~dp0broken\" (echo Cannot connect to Podman 1>&2 & exit /b 125)\nif \"%1\"==\"info\" (echo {remote}& exit /b 0)\nif \"%1\"==\"system\" (type \"%~dp0conns.json\"& exit /b 0)\necho [{{\"Id\":\"aaaaaaaaaaaa\",\"Names\":[\"web\"],\"State\":\"running\",\"Status\":\"Up 1 hour\",\"Image\":\"nginx\"}}]\nexit /b 0"
+            ),
+            &format!(
+                "d=\"$(dirname \"$0\")\"\necho \"$@\" >> \"$d/log.txt\"\nif [ \"$1\" = info ]; then if [ -e \"$d/broken\" ]; then echo 'Cannot connect to Podman' >&2; exit 125; fi; echo {remote}; exit 0; fi\nif [ \"$1\" = system ]; then cat \"$d/conns.json\"; exit 0; fi\necho '[{{\"Id\":\"aaaaaaaaaaaa\",\"Names\":[\"web\"],\"State\":\"running\",\"Status\":\"Up 1 hour\",\"Image\":\"nginx\"}}]'"
+            ),
+        );
+        let g = dir.join(if cfg!(windows) { "podman.cmd" } else { "podman" });
+        std::fs::rename(&f, &g).unwrap();
+        g
+    }
+
+    #[test]
+    fn podman_says_whether_it_is_a_remote_client() {
+        assert_eq!(line(&podman(""), &Action::Remote, None), v(&["podman", "info", "--format", "{{.Host.ServiceIsRemote}}"]));
+        assert!(argv(&place(&[], ""), &Action::Remote, None).is_err(), "Docker has no such question");
+        assert_eq!(remote_of(b"true\n", b"", 0), Ok(true));
+        assert_eq!(remote_of(b"false\r\n", b"", 0), Ok(false));
+        for bad in [&b""[..], b"maybe", b"[]"] {
+            assert!(remote_of(bad, b"", 0).unwrap_err().contains("couldn't tell whether podman"), "{bad:?}");
+        }
+        assert!(remote_of(b"", b"Cannot connect to Podman", 125).unwrap_err().contains("Cannot connect to Podman"));
+    }
+
+    /// The ordinary Podman on this computer: its service is local, and a default connection (which a local Podman ignores:
+    /// checked on Podman 6 on Linux) changes nothing. Nothing is asked of connections, nothing is passed, the click goes
+    /// the way the list did, and what the program says of itself is asked once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_local_podman_stays_local() {
+        let dir = scratch("podman-local");
+        let f = podman_fake(&dir, "false", r#"[{"Name":"lab","Default":true}]"#);
+        let t = tab(Place { engine: Engine::Podman, ..at(&dir, &f) });
+        let first = t.list().await.unwrap();
+        assert_eq!((first.context.as_str(), first.items.len()), ("", 1));
+        t.act(&target("web"), "stop", &first.context).await.unwrap();
+        t.list().await.unwrap();
+        let log = calls(&dir);
+        assert!(!log.iter().any(|l| l.contains("--connection") || l.starts_with("system")), "{log:?}");
+        assert!(log.iter().any(|l| l == "stop web"), "{log:?}");
+        assert_eq!(log.iter().filter(|l| l.starts_with("info")).count(), 1, "asked once: {log:?}");
+        // a click in a context no list of this tab named is still refused
+        assert!(t.act(&target("web"), "stop", "lab").await.unwrap_err().contains("refresh"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A remote client (Windows, macOS: always a machine) with no default connection and nothing to say where: it says so,
+    /// instead of sending a click to whatever a default becomes later.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_remote_podman_with_no_connection_says_so() {
+        let dir = scratch("podman-none");
+        let f = podman_fake(&dir, "true", "[]");
+        let t = tab(Place { engine: Engine::Podman, ..at(&dir, &f) });
+        let e = t.list().await.unwrap_err();
+        assert!(e.contains("no default connection") && e.contains("Connection"), "{e}");
+        // naming one in the session is used as it is, and nothing is asked
+        let mut p = Place { engine: Engine::Podman, ..at(&dir, &f) };
+        p.context = "lab".into();
+        let n = calls(&dir).len();
+        let l = tab(p).list().await.unwrap();
+        assert_eq!(l.context, "lab");
+        assert!(calls(&dir)[n..].iter().all(|c| c.starts_with("--connection lab ps")), "{:?}", &calls(&dir)[n..]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `docker info` (or Podman's) that fails is remembered as the others' answers are, so a broken one isn't asked at every poll.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failing_info_is_not_asked_at_every_poll() {
+        let dir = scratch("info-fails");
+        let f = swarm_fake(&dir, INFO_MANAGER);
+        // the same fake, with `info` failing
+        let script = std::fs::read_to_string(&f).unwrap();
+        let script = if cfg!(windows) {
+            script.replace("if \"%3\"==\"info\" (type", "if \"%3\"==\"info\" (echo nope 1>&2 & exit /b 1)\r\nif \"%3\"==\"zz\" (type")
+        } else {
+            script.replace("  info) cat \"$d/info.json\";;", "  info) echo nope >&2; exit 1;;")
+        };
+        assert!(script.contains("nope"));
+        std::fs::write(&f, script).unwrap();
+        let t = tab(at(&dir, &f));
+        for _ in 0..4 {
+            let l = t.list().await.unwrap();
+            assert!(l.items.iter().all(|i| i.kind == ItemKind::Container), "no Swarm is known: the containers alone");
+        }
+        assert_eq!(count(&dir, "info"), 1, "{:?}", calls(&dir));
+        t.list_fresh().await.unwrap();
+        assert_eq!(count(&dir, "info"), 2, "a refresh asks again");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_global_service_says_its_own_words() {
+        let l = br#"{"ID":"abcdefabcdef","Image":"x:1","Mode":"global","Name":"agent","Ports":"","Replicas":"3/3"}
+{"ID":"abcdefabcde1","Image":"x:1","Mode":"replicated-job","Name":"job","Ports":"","Replicas":"0/1 (0/1 completed)"}
+{"ID":"abcdefabcde2","Image":"x:1","Mode":"replicated","Name":"web","Ports":"","Replicas":"2/3"}"#;
+        let (s, _) = read_services(l, b"", 0).unwrap();
+        let state = |n: &str| by_name(&s, n).state.clone();
+        assert_eq!(state("agent"), "global: 3/3", "those are nodes, not replicas");
+        assert_eq!(state("job"), "replicated-job: 0/1 (0/1 completed)");
+        assert_eq!(state("web"), "2 of 3 replicas");
+        assert!(by_name(&s, "agent").running && !by_name(&s, "web").running);
+    }
+
+    #[test]
+    fn what_a_person_writes_in_a_path_or_an_address_is_not_shown() {
+        let d = details(&serde_json::json!([{
+            "Name": "data",
+            "Mounts": [
+                { "Type": "bind", "Source": "/srv/data", "Destination": "/data" },
+                { "Type": "volume", "Source": "//user:pass@host/share", "Destination": "/mnt/cifs" },
+                { "Type": "volume", "Source": "cifs://bob:secretone@nas/x", "Destination": "/mnt/x" },
+                { "Type": "volume", "Source": "/mnt/pw@host/share", "Destination": "/mnt/y" }
+            ],
+            "Spec": { "Name": "web", "TaskTemplate": { "ContainerSpec": { "Mounts": [{ "Source": "vol", "Target": "/app" }, { "Source": "nfs://u:p3@h/x", "Target": "/z" }] } } },
+            "Options": { "o": "addr=10.0.0.1,username=bob,password=secrettwo" },
+            "Driver": "local", "DriverOpts": { "device": "//nas/share", "o": "user=bob,pass=secretthree" }
+        }]).to_string())
+        .unwrap();
+        for gone in ["pass@", "user:pass", "secretone", "bob", "pw@host", "u:p3", "secrettwo", "secretthree", "//nas/share"] {
+            assert!(!d.contains(gone), "{gone} shows in {d}");
+        }
+        for kept in ["\"Name\": \"data\"", "\"Source\": \"/srv/data\"", "\"Destination\": \"/data\"", "\"Name\": \"web\"", "\"Source\": \"vol\"", "\"Target\": \"/app\"", "\"Driver\": \"local\""] {
+            assert!(d.contains(kept), "{kept} is missing from {d}");
+        }
     }
 
     // ---- details: secrets stay out
