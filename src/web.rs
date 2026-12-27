@@ -1187,8 +1187,11 @@ pub async fn site_input(_: &AppHandle, _: u32, _: Input) -> Res<()> {
     Err("Websites shared in a ring can be driven on Windows only.".into())
 }
 
+/// Closes a website tab's view. Async: a sync command runs in the main thread's message loop even while
+/// `web_open` is adding another view there (WebView2 handles messages as it waits), and closing one needs
+/// the lock that adding one holds, so the app hung. From another thread it waits its turn.
 #[tauri::command]
-pub fn web_close(window: Window, id: u32) {
+pub async fn web_close(window: Window, id: u32) {
     WORKED_BY.lock().unwrap().remove(&id);
     crate::coop::forget(id);
     let temp = OPEN.lock().unwrap().remove(&id).is_some_and(|o| o.temp);
