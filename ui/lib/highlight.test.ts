@@ -2,7 +2,7 @@
 // that no text is ever lost or changed on the way.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { langOf, LANGS, paint, type Lang } from "./highlight.ts";
+import { codeColours, langOf, LANGS, paint, type Lang } from "./highlight.ts";
 
 /** Every line of `text` painted in turn: "cls:text" for each coloured run. */
 function runs(lang: Lang, text: string): string[] {
@@ -51,4 +51,19 @@ test("any text is taken, in every language", () => {
   for (const [lang] of LANGS) runs(lang, odd.join("\n"));
   const long = paint("json", `${" ".repeat(3000)}"k": 1`, "");
   assert.equal(long[0].length, 1, "past the longest line that is coloured, the rest is plain");
+});
+
+test("a code fence's language name is the editor's, and the code comes back whole", () => {
+  const code = 'fn main() {\n    println!("hi"); // x\n}\n';
+  for (const name of ["rust", "Rust", "rs"]) {
+    const lines = codeColours(name, code)!;
+    assert.equal(lines.map((l) => l.map((s) => s[1]).join("")).join("\n"), code);
+    assert.ok(lines.flat().some(([cls]) => cls === "k" || cls === "s" || cls === "c"), name);
+  }
+  assert.ok(codeColours("yml", "a: 1"));
+  assert.ok(codeColours("sh", "echo $HOME"));
+  assert.ok(codeColours("shell", "echo"));
+  assert.equal(codeColours("brainfuck", "+++"), null);
+  assert.equal(codeColours("", "x"), null);
+  assert.equal(codeColours("constructor", "x"), null);
 });

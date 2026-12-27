@@ -289,3 +289,20 @@ export function langOf(path: string, start: string): Lang {
   if (/^<!doctype html/i.test(first)) return "html";
   return "";
 }
+
+/** Names a Markdown fence may give a language besides the endings `langOf` knows. */
+const FENCE_NAMES: Record<string, string> = { rust: "rs", shell: "sh", powershell: "ps1", pwsh: "ps1", markdown: "md", console: "sh", shellscript: "sh" };
+
+/** The lines of `code` as coloured runs, for the language a code fence names ("rust", "yml"…), or
+ *  null when the editor doesn't colour it. The runs hold the code's text whole, line ends aside. */
+export function codeColours(name: string, code: string): Span[][] | null {
+  const key = name.toLowerCase();
+  const lang = langOf(`x.${Object.hasOwn(FENCE_NAMES, key) ? FENCE_NAMES[key] : key}`, "");
+  if (!lang) return null;
+  let state = "";
+  return code.split("\n").map((line) => {
+    const [spans, next] = paint(lang, line, state);
+    state = next;
+    return spans;
+  });
+}

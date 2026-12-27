@@ -35,6 +35,7 @@ mod s3;
 mod settings;
 mod snapshot;
 mod sound;
+mod preview;
 mod ssh;
 mod sshkeys;
 mod support;
@@ -1904,6 +1905,49 @@ fn open_url(app: AppHandle, url: String) -> Res<()> {
     app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
 }
 
+/// An editor tab's Markdown as HTML (preview.rs); the page cleans it before showing it.
+#[tauri::command]
+async fn preview_markdown(text: String) -> Res<String> {
+    tauri::async_runtime::spawn_blocking(move || preview::markdown(&text)).await.map_err(|e| e.to_string())?
+}
+
+/// The page of a window starts drawing a file (preview.rs `Drawing`): noted where a crash of the
+/// page doesn't reach, before the page is read, styled and laid out.
+#[tauri::command]
+async fn preview_drawing(key: String, page: String) {
+    tauri::async_runtime::spawn_blocking(move || preview::drawing_set(&key, &page)).await.ok();
+}
+
+/// The page is up and the window answers: the note goes.
+#[tauri::command]
+async fn preview_drawn(key: String, page: String) {
+    tauri::async_runtime::spawn_blocking(move || preview::drawing_done(&key, &page)).await.ok();
+}
+
+/// Whether the last drawing of this file never finished: it then opens as text.
+#[tauri::command]
+async fn preview_unfinished(key: String, page: String) -> bool {
+    tauri::async_runtime::spawn_blocking(move || preview::drawing_unfinished(&key, &page)).await.unwrap_or(false)
+}
+
+/// Opens a link of a previewed page in the browser: `http`, `https` or `mailto` only, checked
+/// here whatever the page asked (`open_url` has the same chokepoint for plain web links).
+#[tauri::command]
+fn preview_open_link(app: AppHandle, url: String) -> Res<()> {
+    use tauri_plugin_opener::OpenerExt;
+    preview::link(&url)?;
+    app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+}
+
+/// Hands a saved page of this computer to the system's browser: only a file whose own name ends
+/// in `.html`, `.htm` or `.xhtml` (`preview::page`), never by the editor's language.
+#[tauri::command]
+fn preview_open_page(app: AppHandle, path: String) -> Res<()> {
+    use tauri_plugin_opener::OpenerExt;
+    let page = preview::page(&path)?;
+    app.opener().open_path(page.display().to_string(), None::<&str>).map_err(|e| e.to_string())
+}
+
 /// The window's own menu (Restore, Move, Size, Minimize, Maximize, Close), as a right click on a
 /// system title bar shows it: the bar is xtermium's (`own_bar`), so TitleBar.svelte asks for it.
 /// Windows only, and on the main thread (a sync command), as the menu's loop must be: it opens at
@@ -2980,6 +3024,12 @@ fn main() {
             web::web_type,
             web::web_marks,
             open_url,
+            preview_markdown,
+            preview_drawing,
+            preview_drawn,
+            preview_unfinished,
+            preview_open_link,
+            preview_open_page,
             window_menu,
             open_notices,
             open_in_code,
@@ -3072,6 +3122,7 @@ fn main() {
                 wins::show(h);
             }
             if let tauri::RunEvent::Exit = e {
+                preview::drawing_quit();
                 coop::quitting();
                 agent_log::flush();
                 // Closing tabs tells every backend to shut down (remote shells, RDP);

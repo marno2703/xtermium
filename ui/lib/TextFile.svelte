@@ -3,16 +3,19 @@
   // is read whole and written back in the encoding and with the line ends it had. A session with
   // no path, or whose file is gone, asks for the file and keeps the answer (`onpath`). A change
   // made elsewhere is taken up when nothing was typed here, and asked about when something was.
+  // An HTML or Markdown file can be shown as a page instead of its text (ui/lib/preview.ts): in a frame
+  // that can't run or load anything, over the editor, which stays where it is underneath.
   import { Channel, invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { bytes, COOP_MSG_TEXT, type Session } from "./api";
   import { canWrap, guideColumns, lineAt, marked, TAB_SIZES, tabSize } from "./editorview";
-  import { LANGS, langOf, paint, type Lang } from "./highlight";
+  import { codeColours, LANGS, langOf, paint, type Lang } from "./highlight";
   import { _ } from "./i18n.svelte";
   import Icon from "./Icon.svelte";
   import { menu as menuAt } from "./menu";
-  import { dialogTakesKeys } from "./Modal.svelte";
+  import Modal, { dialogTakesKeys } from "./Modal.svelte";
+  import { aboutLink, cleanPage, drawNote, hrefOf, isPage, LIMIT, markdownCss, placeOf, PAGE, previewable, SANDBOX, themeNow, TooBig } from "./preview";
   import { app, failed, fileTabs, toast } from "./state.svelte";
 
   type Eol = "lf" | "crlf";
@@ -88,7 +91,8 @@
     if (id && !remote) invoke("text_tab_unsaved", { id, unsaved: now }).catch(() => {});
   });
   $effect(() => {
-    if (active) field?.focus();
+    // (Without scrolling: coming back to the text puts the caret in view, and the scroll place is as it was.)
+    if (active && !dialogTakesKeys()) (showing ? frame : field)?.focus({ preventScroll: true });
   });
 
   /** Reads the file at `p`; "not found" and no path ask for one. */
@@ -227,6 +231,8 @@
   /** Opens the find bar (App calls this for the focused tab), with its text selected. */
   export function find() {
     opts = null;
+    // The page has no text to search by this bar's way: the text is shown, as the person asked.
+    previewing = false;
     finding = true;
     tick().then(() => findInput?.select());
   }
@@ -270,6 +276,7 @@
   const guidesOn = $derived(opt?.editor_guides ?? true);
   const marksOn = $derived(opt?.editor_marks ?? false);
   const pastEnd = $derived(opt?.editor_past_end ?? false);
+  const previewOpen = $derived(opt?.editor_preview ?? false);
   /** Too long to be laid out wrapped as fast as it is typed in. */
   const tooBig = $derived(!canWrap(text.length));
   const wrapped = $derived(!!opt?.editor_wrap && !tooBig);
@@ -328,7 +335,8 @@
     readLine();
     const watch = new ResizeObserver(measure);
     watch.observe(field);
-    measure();
+    // (Untracked: `measure` reads `wide`, and the observers would be torn down at every change of it.)
+    untrack(measure);
     let first = true;
     const typeface = new ResizeObserver(() => {
       if (first) return void (first = false);
@@ -483,9 +491,202 @@
     return { first, last, rows, y, numbers, drawing };
   });
 
+  // ---- the preview of an HTML or Markdown file ----
+  /** The two buttons are there: the language is HTML or Markdown, and this is the file's text. */
+  const canPreview = $derived(!!stamp && !strings && previewable(lang));
+  /** Preview is asked for. */
+  let previewing = $state(false);
+  /** Too long to be converted as fast as it is followed. */
+  const tooLong = $derived(text.length > LIMIT);
+  /** The page is shown, not the text. */
+  const showing = $derived(previewing && canPreview && !tooLong);
+  /** A saved page of this computer, by its own name (never by the language picked here). */
+  const openable = $derived(!remote && !far && !strings && !!path && isPage(path));
+  /** The page the frame shows, as cleaned; "" until it is made. */
+  let page = $state("");
+  /** How many pictures, styles and scripts the page had that aren't shown. */
+  let hidden = $state(0);
+  let pageError = $state("");
+  let frame = $state<HTMLIFrameElement>();
+  /** The address of a link that was clicked, asked about before it opens. */
+  let linking = $state("");
+  /** Where the page was scrolled to: kept through every new page and every visit to the text. */
+  let pageAt = { x: 0, y: 0 };
+  /** The app's theme changed: Markdown takes its colours again. */
+  let themed = $state(0);
+  let decided = false;
+  let pause: ReturnType<typeof setTimeout>;
+  let made = 0;
+  /** A page is being made, and what came for it meanwhile (the latest only): two are never made at once. */
+  let running = false;
+  let again: [text: string, markdown: boolean] | null = null;
+  /** How long the last page took to make: the next is waited for in proportion, so a page that costs
+   *  a second isn't made again at every change. */
+  let took = 0;
+  const backoff = () => Math.min(5000, Math.max(250, took * 4));
+  let settle: ReturnType<typeof setTimeout>;
+  /** The file's last page didn't get drawn (the window went with it): it opens as text, and is
+   *  made again only when Preview is pressed. */
+  let unfinished = $state(false);
+  const warn = $derived(unfinished && !showing && canPreview);
+  /** What the backend notes a page by, outside the page's memory (src/preview.rs `Drawing`). */
+  const noteKey = $derived(remote ? `ring:${remote}:${session.name}` : far ? `far:${where || needs}:${path}` : `file:${path}`);
+  const note = (what: "preview_drawing" | "preview_drawn") => invoke(what, { key: noteKey, page: PAGE }).catch(() => {});
+  /** While a page is being drawn the note is renewed twice a second: a window that is still there
+   *  when the program is quit in the ordinary way says so, and one that has stopped (it crashed)
+   *  doesn't, so only its note is kept (preview.rs `Drawing::quit`). */
+  const notes = drawNote(note);
+  const begin = notes.begin;
+  /** The draw that made the page now in the frame. */
+  let pageOf = 0;
+  /** The note goes (preview.ts `drawNote`): for the draw `id` only while it has the note, for any when none is named. */
+  const end = (id?: number) => notes.end(id) && clearTimeout(settle);
+  /** Loads of the frame, so that only the last one clears the note. */
+  let loads = 0;
+
+  // The first time a file is shown, the setting says whether it opens as its page, unless the page
+  // it made last time never got drawn.
+  $effect(() => {
+    if (!stamp || decided || strings) return;
+    decided = true;
+    untrack(() => void decide());
+  });
+  async function decide() {
+    if (!(opt?.editor_preview && previewable(lang) && text.length <= LIMIT)) return;
+    if (await invoke<boolean>("preview_unfinished", { key: noteKey, page: PAGE }).catch(() => false)) return void (unfinished = true);
+    previewing = true;
+  }
+  // A language the page can't be made from (picked in the bar) takes the text back.
+  $effect(() => {
+    if (stamp && !canPreview) previewing = false;
+  });
+
+  /** The page for `source`: Markdown goes through the backend first. Both are then cleaned. */
+  async function make(source: string, markdown: boolean) {
+    if (running) return void (again = [source, markdown]);
+    running = true;
+    const [mine, began] = [++made, performance.now()];
+    let drawn = false;
+    try {
+      // The note first, written where a crash of this page leaves it: the reading of the page, its
+      // styles and its layout are what can take the window down.
+      await begin(mine);
+      const html = markdown ? await invoke<string>("preview_markdown", { text: source }) : source;
+      if (mine !== made) return;
+      hadKeys = !!frame && document.activeElement === frame;
+      const done = cleanPage(html, markdown ? { head: markdownCss(themeNow()), colour: codeColours, auto: true } : { head: ":root{color-scheme:light}html{background:#fff;color:#000}" });
+      [page, hidden, pageError, drawn, pageOf] = [done.html, done.left, "", true, mine];
+      // Cleared once the page is up and the app answers (framed); this one if it never comes.
+      clearTimeout(settle);
+      settle = setTimeout(() => end(mine), 6000);
+    } catch (e) {
+      if (mine === made) [page, hidden, pageError] = ["", 0, whyNot(e instanceof TooBig ? e.why : typeof e === "string" ? e : "")];
+    } finally {
+      took = performance.now() - began;
+      running = false;
+      if (!drawn) end(mine);
+      const next = again;
+      again = null;
+      if (next && showing) pause = setTimeout(() => void make(...next), backoff());
+    }
+  }
+  /** Why a file that isn't too long for a preview still has none, in words. Whatever else went wrong
+   *  is said in one plain sentence, not as the browser or the backend put it. */
+  const whyNot = (why: string) =>
+    why === "deep" ? _("This file is nested too deeply to preview.")
+    : why === "many" ? _("This file has too many elements to preview.")
+    : why === "cells" ? _("This file has too many table cells to preview.")
+    : why === "slow" ? _("This file takes too long to preview.")
+    : why === "long" ? _("This file is too long to preview.")
+    : _("The preview couldn't be made.");
+  // The page follows the text after a short pause (the first time at once), and the theme.
+  $effect(() => {
+    if (!showing) {
+      // Back to the text: a page still on its way (the pause, Markdown at the backend) is dropped.
+      clearTimeout(pause);
+      made++;
+      again = null;
+      if (untrack(() => running || !!page)) end();
+      [page, pageError] = ["", ""];
+      return;
+    }
+    const [now, markdown] = [text, lang === "markdown"];
+    if (markdown) void themed;
+    clearTimeout(pause);
+    pause = setTimeout(() => void make(now, markdown), untrack(() => (page ? backoff() : 0)));
+  });
+
+  /** The frame's page has loaded: it is put where it was, and what its person does in it is heard here. */
+  function framed() {
+    const [win, doc] = [frame?.contentWindow, frame?.contentDocument];
+    if (!win || !doc) return;
+    // The page is up and the app answers: the note that it was being drawn goes, once its pictures
+    // are decoded and two frames have been painted (a window that never paints, hidden, is not
+    // waited for past three seconds).
+    clearTimeout(settle);
+    const [mine, draw] = [++loads, pageOf];
+    const frames = new Promise<void>((ok) => requestAnimationFrame(() => requestAnimationFrame(() => ok())));
+    const pictures = Promise.all(Array.from(doc.images, (i) => i.decode().catch(() => {})));
+    void Promise.race([Promise.all([frames, pictures]), new Promise((ok) => setTimeout(ok, 3000))]).then(() => mine === loads && end(draw));
+    win.scrollTo(pageAt.x, pageAt.y);
+    win.addEventListener("scroll", () => (pageAt = { x: win.scrollX, y: win.scrollY }));
+    doc.addEventListener("click", linked, true);
+    doc.addEventListener("auxclick", linked, true);
+    doc.addEventListener("keydown", framedKey, true);
+    doc.addEventListener("pointerdown", () => onfocus(), true);
+    // Nothing is dropped on the page, and it has no menu of its own.
+    // Nor is anything dragged out of it (a link or a picture into another pane).
+    for (const type of ["dragover", "drop", "dragstart", "contextmenu"]) doc.addEventListener(type, (e) => e.preventDefault(), true);
+    // The keyboard stays where it was: in the page only if it was there before this one was drawn.
+    if (hadKeys) frame?.focus();
+    hadKeys = false;
+  }
+  /** The page had the keyboard when it was replaced. */
+  let hadKeys = false;
+
+  /** A click, a middle click or an Enter on a link: the page never goes anywhere. A place in the
+   *  page scrolls there; any other address is asked about first. */
+  function linked(e: Event) {
+    const a = (e.target as Element | null)?.closest?.("a[href], area[href]");
+    if (!a) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const href = hrefOf(a.getAttribute("href") ?? "");
+    if (!href) return;
+    if (!href.startsWith("#")) return void (linking = href);
+    const doc = frame?.contentDocument;
+    // (The document's own method, in case the page named something after it.)
+    const target = doc && Document.prototype.getElementById.call(doc, placeOf(href));
+    if (target) target.scrollIntoView({ block: "start" });
+    else if (doc && (href === "#" || href === "#top")) frame?.contentWindow?.scrollTo(0, 0);
+  }
+
+  /** The app's shortcuts are heard in its own page, not in the frame's: what the frame hears of
+   *  them goes on to the window, and Ctrl+S saves. Nothing else the page's person types goes out. */
+  function framedKey(e: KeyboardEvent) {
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && !e.altKey && !e.shiftKey && e.code === "KeyS") {
+      e.preventDefault();
+      if (!remote) void save();
+      return;
+    }
+    if (!(mod || e.altKey || e.key === "Escape" || /^F\d+$/.test(e.key))) return;
+    const copy = new KeyboardEvent("keydown", { key: e.key, code: e.code, ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, altKey: e.altKey, metaKey: e.metaKey, repeat: e.repeat, bubbles: true, cancelable: true });
+    if (!frame?.dispatchEvent(copy)) e.preventDefault();
+  }
+
+  /** The question about a link answered yes: its browser (or mail program) gets it. */
+  function openLink() {
+    const url = linking;
+    linking = "";
+    invoke("preview_open_link", { url }).catch(failed);
+  }
+  const about = $derived(linking ? aboutLink(linking) : null);
+  const openPage = () => invoke("preview_open_page", { path }).catch(failed);
+
   // ---- the "…" menu: the editor's options, which are the app's (Settings), so every editor follows ----
   let opts = $state<{ x: number; y: number } | null>(null);
-  type Flag = "editor_wrap" | "editor_guides" | "editor_marks" | "editor_past_end";
+  type Flag = "editor_wrap" | "editor_guides" | "editor_marks" | "editor_past_end" | "editor_preview";
   const flip = (k: Flag) => app.settings && (app.settings[k] = !app.settings[k]);
   /** Opens under the button, as the sidebar's order menu does: `menu()` moves it back inside the window. */
   function openOptions(e: MouseEvent) {
@@ -597,7 +798,17 @@
 
   let timer: ReturnType<typeof setInterval>;
   let gone2 = false;
+  const cleanups: (() => void)[] = [];
   onMount(() => {
+    // Markdown takes the app's colours: a change of theme or of accent draws it again.
+    let retheme: ReturnType<typeof setTimeout>;
+    // A page that goes away in good order says so (what can't, a crashed one, is left in the note).
+    const goodbye = () => void note("preview_drawn");
+    addEventListener("pagehide", goodbye);
+    cleanups.push(() => removeEventListener("pagehide", goodbye));
+    const seeTheme = new MutationObserver(() => (clearTimeout(retheme), (retheme = setTimeout(() => themed++, 100))));
+    seeTheme.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "style", "class"] });
+    cleanups.push(() => (seeTheme.disconnect(), clearTimeout(retheme)));
     if (remote) return watch();
     if (!far) void load(path);
     // A server is asked less often than the disk.
@@ -617,6 +828,11 @@
     clearTimeout(telling);
     clearTimeout(retry);
     clearTimeout(sending);
+    clearTimeout(pause);
+    made++;
+    again = null;
+    if (running || page) end();
+    for (const f of cleanups) f();
     edits.then((f) => f());
     if (id) invoke("text_tab_close", { id });
     if (remote && channel) invoke("coop_close_remote", { ringTab: remote, channel }).catch(() => {});
@@ -625,11 +841,22 @@
 
 <svelte:window onclick={() => (opts = null)} />
 
+{#snippet modes()}
+  {#if canPreview}
+    <div class="seg" role="group" aria-label={_("Show the file as")}>
+      <button class:selected={!showing} aria-pressed={!showing} onclick={() => (previewing = false)}>{_("Text")}</button>
+      <button class:selected={showing} aria-pressed={showing} disabled={tooLong} title={tooLong ? _("A file over 2 MB can't be previewed.") : _("Shows the file as a page. Scripts don't run and nothing is fetched.")} onclick={() => ((previewing = true), (unfinished = false))}>{_("Preview")}</button>
+    </div>
+  {/if}
+{/snippet}
+
 {#snippet more()}
   <button class="flat icon-only" title={_("Editor options")} aria-label={_("Editor options")} aria-haspopup="menu" aria-expanded={!!opts} onclick={openOptions}><Icon name="dots-vertical-rounded" /></button>
 {/snippet}
 
-<div class="file">
+<!-- Ctrl+S saves from the buttons and the page too (the text has its own handler). -->
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div class="file" onkeydown={(e) => showing && !dialogTakesKeys() && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.code === "KeyS" && (e.preventDefault(), e.stopPropagation(), !remote && void save())}>
   {#if remote}
     <div class="bar">
       <span class="path grow"><span class="where">{where}</span>{session.name}</span>
@@ -638,6 +865,7 @@
         {:else if controller}{_("{name} has control.", { name: nameOf(controller) })}
         {:else}{_("Shared with you to read.")}{/if}
       </span>
+      {@render modes()}
       {#if mine}
         <button class="flat" onclick={() => ask(false)}>{_("Give control back")}</button>
       {:else if asks.some((a) => a.user_id === me)}
@@ -658,6 +886,7 @@
     {#if unsaved}<span class="weak">{gone ? _("deleted on disk, not saved") : _("not saved")}</span>{/if}
     {#if strings}<span class="weak">{_("Text found in this file. You can't change it here.")}</span>{/if}
     {#if stamp && !strings}
+      {@render modes()}
       <select value={lang} title={_("Language for the colours")} aria-label={_("Language for the colours")} onchange={(e) => (chosen = e.currentTarget.value as Lang)}>
         <option value="">{_("Plain text")}</option>
         {#each LANGS as [value, name] (value)}<option {value}>{name}</option>{/each}
@@ -710,9 +939,22 @@
       <button class="flat icon-only" title={_("Close (Esc)")} aria-label={_("Close (Esc)")} onclick={closeFind}><Icon name="x" size={16} /></button>
     </div>
   {/if}
+  {#if warn}
+    <div class="note" role="status">
+      <Icon name="info-circle" /><span class="grow">{_("The preview of this file didn't finish last time, so it is shown as text. Press Preview to try again.")}</span>
+    </div>
+  {/if}
+  {#if showing && (hidden || openable)}
+    <div class="note" role="status">
+      <span class="grow">{hidden ? _("Not shown: {n} pictures, styles or scripts.", { n: hidden }) : ""}</span>
+      {#if openable && unsaved}<span class="weak">{_("The browser shows the file as last saved.")}</span>{/if}
+      {#if openable}<button class="flat" title={_("Opens the saved file in your browser, with its scripts.")} onclick={openPage}>{_("Open in browser")}</button>{/if}
+    </div>
+  {/if}
   {#if stamp}
+   <div class="stage">
     <!-- Left to right whatever the interface's language: the numbers and the colours are laid out so. -->
-    <div class="editor" dir="ltr" style:--line="{lineHeight}px" style:--tab={tab}>
+    <div class="editor" dir="ltr" inert={showing} style:--line="{lineHeight}px" style:--tab={tab}>
       <div class="numbers" aria-hidden="true" style:width="calc({String(lines.length).length}ch + 21px)">
         <div style:transform="translateY({view.y - top}px)">{#each view.numbers as r (r.n)}<div style:height={wrapped ? `${r.h}px` : null}>{r.n}</div>{/each}</div>
       </div>
@@ -747,6 +989,17 @@
         ></textarea>
       </div>
     </div>
+    {#if showing}
+      <div class="preview">
+        {#if pageError}
+          <p class="reason" role="status"><Icon name="x-circle" />{pageError}</p>
+        {/if}
+        {#if page}
+          <iframe bind:this={frame} sandbox={SANDBOX} srcdoc={page} onload={framed} title={_("Preview of {name}", { name: session.name || path.split(/[\\/]/).pop() || "" })}></iframe>
+        {/if}
+      </div>
+    {/if}
+   </div>
   {:else}
     <div class="empty">
       {#if busy || remote}
@@ -766,6 +1019,24 @@
   {/if}
 </div>
 
+{#if linking}
+  <Modal title={_("Open this link?")} onclose={() => (linking = "")}>
+    {#snippet foot()}
+      <button class="primary" onclick={openLink}>{_("Open")}</button>
+      <!-- Cancel has the keyboard: the link is the file's, and the Enter that came here from a link would open it. -->
+      <button data-enter {@attach (el) => el.focus()} onclick={() => (linking = "")}>{_("Cancel")}</button>
+    {/snippet}
+    <p>{_("The file links to this address. It opens outside xtermium.")}</p>
+    {#if about}
+      <div class="form">
+        <span>{about.mail ? _("Writes to") : _("Site")}</span><b class="site">{about.where}</b>
+      </div>
+      {#if about.user}<p class="warn">{_("The text before @ is a user name, not the site.")}</p>{/if}
+    {/if}
+    <pre class="address">{linking}</pre>
+  </Modal>
+{/if}
+
 {#if opts}
   <div class="menu" {@attach menuAt(() => (opts = null), opts.x, opts.y)}>
     <button role="menuitemcheckbox" aria-checked={wrapped} disabled={tooBig} title={tooBig ? _("A file over 1 MB can't wrap.") : ""} onclick={() => flip("editor_wrap")}>
@@ -779,6 +1050,7 @@
     <button class="sep" role="menuitemcheckbox" aria-checked={guidesOn} onclick={() => flip("editor_guides")}>{#if guidesOn}<Icon name="check" />{/if}{_("Indent guides")}</button>
     <button role="menuitemcheckbox" aria-checked={marksOn} title={_("A dot for each space and an arrow for each tab. Copying leaves them out.")} onclick={() => flip("editor_marks")}>{#if marksOn}<Icon name="check" />{/if}{_("Show whitespace")}</button>
     <button role="menuitemcheckbox" aria-checked={pastEnd} onclick={() => flip("editor_past_end")}>{#if pastEnd}<Icon name="check" />{/if}{_("Scroll past end")}</button>
+    <button class="sep" role="menuitemcheckbox" aria-checked={previewOpen} onclick={() => flip("editor_preview")}>{#if previewOpen}<Icon name="check" />{/if}{_("Open HTML and Markdown as preview")}</button>
   </div>
 {/if}
 
@@ -869,6 +1141,64 @@
     position: relative;
     flex: 1;
     min-width: 0;
+  }
+  /* The editor and, over it when the page is shown, the page: the editor stays laid out underneath,
+     so the scroll place, the selection and the undo history are as they were when it comes back. */
+  .stage {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .editor[inert] {
+    visibility: hidden;
+  }
+  /* The page has an edge of its own, so nothing in it passes for the app: a dialog drawn by a page is
+     seen as a picture in the pane, and the app's real questions come up over the whole window. */
+  .preview {
+    position: absolute;
+    inset: var(--gap);
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: var(--r-control);
+  }
+  .reason {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--gap);
+    height: 100%;
+    margin: 0;
+    padding: 21px;
+    color: var(--weak);
+    text-align: center;
+  }
+  .site {
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+  .preview iframe {
+    display: block;
+    width: 100%;
+    height: 100%;
+    border: 0;
+  }
+  .address {
+    margin: 0;
+    padding: 8px 13px;
+    max-height: calc(var(--row) * 6);
+    overflow: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    direction: ltr;
+    unicode-bidi: bidi-override;
+    text-align: left;
+    font-family: var(--mono);
+    font-size: var(--t-s);
+    user-select: text;
+    background: var(--raised);
+    border-radius: var(--r-control);
   }
   /* the same lines as the field's, in colour, exactly under them */
   .paint {

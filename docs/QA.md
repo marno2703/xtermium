@@ -322,6 +322,102 @@ settings kept over a restart. Still to see:
 - A very long file with wrap on near the 1 MB limit on slow computers: typing measured about
   25 ms slower than with wrap off on a 750 KB file of short lines on this one.
 
+## Preview of HTML and Markdown (the Text and Preview buttons of an editor tab)
+
+Seen working on Windows 11 (WebView2) over DevTools, with a server on this computer that records
+every request and connection (`scripts/preview-hostile.mjs` is the page it was tried with; a copy
+served over `https://127.0.0.1` is the one that gets past the app's own content policy, which
+lets `https:` pictures through): a hostile HTML file and a Markdown file holding the same page see
+no request and no connection on first show, after an edit, on a theme change and on clicks (left,
+Ctrl, Shift, middle, double, Enter on a focused link); the same page uncleaned in a frame with
+only the sandbox is caught reaching out (41 connections), so "none" means something. A link asks
+first with its address written out; the backend refuses every other address and file
+(`scripts/preview-dom.test.mjs` runs the cleaning for real in a headless Edge or Chrome). Light
+and dark, Arabic, a narrow pane, corner radius 0 and 21, a second window, going back to the text
+with the caret, the selection, the scroll place and the undo history as they were, a file changed
+on disk while previewed, the 2 MB limit and the setting after a restart. Still to see:
+
+- WebKit on macOS and Linux (WebKitGTK): the same check, with the recorder and the hostile page.
+  The frame's safety rests on three layers (the cleaning, the frame's own policy, the sandbox);
+  what WebKit does with `srcdoc`, a policy in a `meta`, `allow-same-origin` and constructable
+  style sheets (without them every style is left out and counted) is untried. Run
+  `node scripts/preview-dom.test.mjs` with Chrome there too, then open
+  `scripts/preview-hostile.mjs`'s page in the app and watch the recorder.
+- Whether the frame's page keeps the keyboard from the app on WebKit: Ctrl+Shift+P and Ctrl+Shift+F
+  heard from inside the page, Ctrl+S saving, Tab leaving the frame. Seen on Windows only.
+- A tab shared in a Terminal Co-op ring: the guest's Text and Preview buttons and the page
+  following the owner's text (no Open in browser there); no ring has carried one.
+- A server's file: Preview and no Open in browser (the same code as a file here); not opened over
+  a real server.
+- Open in browser itself: the call and its arguments were seen (the answer faked, so the owner's
+  browser stayed shut), and the backend's refusals (`evil.bat`, `page.html.exe`,
+  `page.html:stream`, a folder, a network path, a link to a program) were run for real. Seen
+  once opening a page in the default browser by accident on Windows; not seen on macOS and Linux,
+  where "the system's browser" is whatever opens `.html` there (`xdg-open`, `open`).
+- Fonts: the frame can't use the app's own web fonts (a policy without fonts), so Markdown's
+  code is in the system's mono there (Cascadia or Consolas), not JetBrains Mono.
+- Inline `<svg>` and `<math>` in a page are left out (counted), forms' controls too (a task list's
+  boxes stay, unchangeable). A page built by its scripts looks empty or half done.
+- A file that would freeze the reading is refused with the reason ("nested too deeply", "too many
+  elements", "too many table cells", "takes too long", "too long"), shown in the pane with Text
+  staying. The page is read into an inert document a piece at a time and given up past 100 open
+  elements, 60,000 elements, depths added up over 1,000,000 (refused as "too many elements", not "nested too deeply": 50,000 elements 20 down; a line of text lays out against every
+  box round it: 50,000 line breaks in 100 nested `<sup>` took 6.5 s, `<big>` and `vertical-align`
+  the same), spans over 1,000,000 (a cell costs `colspan × rowspan − 1`, so a plain table is bound by
+  its elements alone), 16 tables inside tables or half a second, reading the page's styles
+  included (the scan for styles too; `BOUNDS` in `ui/lib/preview.ts`); Markdown nesting more than 100 blocks is refused in
+  the backend. A `<style>` is written `<x-style>` (its text as text, up to its real end tag, or the
+  `</svg` that comes first, as a browser ends one in an svg) before the page is read, so no style
+  element exists until `cssDepth` has looked at its text. `shield` follows the browser on where
+  comments end (`<!-->`, `<!--->`, `--!>`) and runs in one pass (`"<style ".repeat(20000)` took 3.3 s
+  and takes 30 ms). Not followed: an svg whose style has no end tag and that a `<p>` or `<div>`
+  cuts off instead of `</svg>` takes the rest of the page as its style; a `<style>` inside a
+  quoted attribute value or an unfinished tag is read as a style; and MathML's. `cssDepth` counts
+  so that being wrong can only mean too deep (a closer only where it plainly is one; a cut string,
+  an open comment, an odd unquoted `url(`, or a backslash before a line end leaves the sheet out).
+  An escape outside a string is read as the parser reads it, so pages saved from Word
+  (`mso-level-text:\F0B7`) and Tailwind pages (`.sm\:flex`) keep their formatting; only a `(`
+  met while an escape is in the name before it (`u\rl(`) leaves the sheet out. A sheet nesting
+  more than 32 levels is left out, counted, because it crashes the renderer (and the window) in
+  Chromium. Spans are clamped to 50; `<li value>` is kept on the first 100 items (20,000 took 16 s);
+  columns, zoom, filters, layers of their own, sticky, long lists of shadows and grids with hundreds
+  of tracks are left out.
+- Pictures in the page: a raster picture is shown only when its size was read from its own bytes and
+  fits (25 million pixels one, 100 million together). Read: PNG, GIF (the screen and every frame),
+  JPEG (past fill bytes and any header length), WebP and BMP, from strict base64 only. Left out and
+  counted: percent-escaped or otherwise odd base64, AVIF, ICO, and a header that isn't whole. An SVG
+  is shown unless it has a `<use>` (any prefix) or declares an entity, or its text isn't plainly read
+  (UTF-16, another character set named): `<use>` inside `<use>` is a tree the page's own thread
+  builds (six levels of ten copies held the renderer for over 40 s, five took 3.5 s), and so is one whose `<style>` nests deeper than a page's sheets may (60,000 levels crashed the renderer; the style is read as XML spells it: CDATA, a prefix, comments, character references; one that can't be read plainly goes too; `style=""` attributes and `@import` were tried and cost nothing); blurs,
+  turbulence, patterns 8 deep, a dash of 0.0001 and a width of 1,000,000 were painted without the
+  page noticing. Sprites that use `<use>` lose their picture.
+- Tests: `scripts/preview-shapes.mjs` has 72 pages, honest ones (a README, a man page, a table
+  of 1,000 by 10, a spreadsheet of 5,000 rows, a table of 20,000 cells, a generated API page, 58,000
+  list items) that are shown whole, the worst that fit the limits, and short style sheets as Word,
+  Tailwind, Font Awesome and Bootstrap write them; `scripts/preview-dom.test.mjs` runs them all in
+  a browser (about 22 s), checks `cssDepth` against the browser's own nesting on 150,000 small random
+  sheets (every shape an escape takes among them), the text of 10,000 small random pages against
+  the browser's own reading, an honest page's pictures (PNG, JPEG with 130 KB of EXIF, WebP, GIF,
+  SVG), and a browser that stops answering fails it. Seen on Windows (debug build): the worst the
+  app stalled, over the pages of `preview-shapes.mjs` that are shown, was 0.65 s (90 nested
+  `vertical-align` spans with 10,500 line breaks), then 0.49 s (100 `<li value>` on a list of
+  55,000) and 0.41 s (floats, flex); 20,000 `<li value>`, 58,000 plain cells, 19,000 cells of 50
+  columns and the repeated `<style ` took 0.36 s, 0.16 s, 0.15 s and 0.03 s, and 2 MB of comments
+  is refused as too slow after 0.6 s. The nested-style pages crash the renderer without the guard
+  (control run, and the exact `<style>p{b:url(x/*);a{\}…` page). Not measured on a slow computer
+  or WebKit, whose parser may be quadratic elsewhere.
+- If a window's renderer dies while a page is drawn, the file opens as text next time with
+  "The preview of this file didn't finish last time…", and Preview must be pressed (the backend
+  keeps a note per file in `preview-drawing.xtm`, set before the page is read, renewed twice a
+  second while it is drawn, and cleared once the page is up, its pictures decoded and two frames
+  painted: `Drawing` in `src/preview.rs`). Quitting in the ordinary way takes away the notes of
+  windows that were heard from in the last 1.5 s (a crashed window's note is kept); seen: quitting
+  mid-draw left no note, and a crash left one (the app process stays up with a window that no longer
+  answers: nothing recovers it, there is no handler for a dead renderer). Not seen: several
+  windows drawing one file at once, a Co-op guest's tab (its key is the ring's tab and its name), a
+  profile switch, closing one window of several mid-draw (its note goes stale after 20 s), the
+  system ending the session.
+
 ## File transfer tabs
 
 Seen working on Windows 11 over the webview's DevTools: a File transfer session over SFTP

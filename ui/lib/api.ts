@@ -246,12 +246,14 @@ export type Settings = {
   strip_paste: boolean;
   /** The file editor's options, from its "…" menu (TextFile.svelte): long lines go on in the next
    *  row; how wide a tab is (2, 4 or 8); lines at each tab stop of the indentation; marks over
-   *  spaces and tabs; the last line can scroll up to the top. */
+   *  spaces and tabs; the last line can scroll up to the top; HTML and Markdown open as a preview. */
   editor_wrap: boolean;
   editor_tab: number;
   editor_guides: boolean;
   editor_marks: boolean;
   editor_past_end: boolean;
+  /** An HTML or Markdown file opens as its preview. */
+  editor_preview: boolean;
   /** Save each terminal tab's output to a text file in the logs folder. */
   log_to_file: boolean;
   /** Seal logs with the data key; off, a log is a plain text file. */
