@@ -1609,7 +1609,7 @@ impl Ring {
         with_tab(&self.handle, tab, |t| match t {
             Tab::Rdp(t) => t.input(ev),
             Tab::Vnc(t) => t.input(ev),
-            Tab::Term(_) => {}
+            Tab::Term(_) | Tab::Files(_) | Tab::Local(_) => {}
         });
     }
 
@@ -2433,6 +2433,8 @@ fn share_tab(t: &Tab, sink: Option<UnboundedSender<Vec<u8>>>) {
         Tab::Term(t) => t.share(sink),
         Tab::Rdp(t) => t.share(sink),
         Tab::Vnc(t) => t.share(sink),
+        // Never shared (`describe` refuses them).
+        Tab::Files(_) | Tab::Local(_) => {}
     }
 }
 
@@ -2472,6 +2474,8 @@ fn describe(handle: &AppHandle, id: u32) -> Res<(ShareInfo, Feed)> {
         }
         Some(Tab::Rdp(t)) => Ok((picture(&t.session.name, t.size()), Feed::Tab)),
         Some(Tab::Vnc(t)) => Ok((picture(&t.session.name, (0, 0)), Feed::Tab)),
+        // Not in this version (the spec, 2026-12-26).
+        Some(Tab::Files(_) | Tab::Local(_)) => Err("A File transfer tab can't be shared yet.".into()),
         None => match web::console(id) {
             // Not `web::listed`: it asks every view for its address, which waits for the main thread
             // while `tabs` is held here (a command on the main thread wanting `tabs` would deadlock it).

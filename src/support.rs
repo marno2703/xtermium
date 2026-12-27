@@ -469,6 +469,8 @@ pub fn troubleshoot_bundle(handle: AppHandle) -> Res<String> {
             ),
             crate::Tab::Rdp(_) => format!("tab {id}: rdp\n"),
             crate::Tab::Vnc(_) => format!("tab {id}: vnc\n"),
+            crate::Tab::Files(_) => format!("tab {id}: files\n"),
+            crate::Tab::Local(_) => format!("tab {id}: files, this computer's column\n"),
         };
     }
     write("data.txt", data)?;

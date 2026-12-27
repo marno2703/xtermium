@@ -6,7 +6,7 @@
   import { onDestroy, tick, untrack } from "svelte";
   import { _ } from "./i18n.svelte";
   import { invoke } from "@tauri-apps/api/core";
-  import { ACTIONS, OS, type Filter, find, isWheel, keysOf, quickConnect, shown as keysShown } from "./actions";
+  import { ACTIONS, addressLabel, OS, type Filter, find, isWheel, keysOf, passwordIn, quickConnect, shown as keysShown } from "./actions";
   import { addressSession, host, KIND_COLOR, KIND_ICON, type SavedLayout, type Session, type Snippet, type TunnelStats } from "./api";
   import Icon from "./Icon.svelte";
   import { portal } from "./menu";
@@ -131,10 +131,13 @@
 
   const shown = $derived.by((): Item[] => {
     const found = find(items, q, filter);
+    // A File transfer address with a password in it connects nowhere, and says why without repeating what was typed.
+    if (!addr && passwordIn(q) && (!filter || filter === "hosts")) return [{ label: _("Leave the password out of the address"), hint: _("xtermium asks for it when it connects"), icon: "lock-alt", color: "var(--weak)", run: () => {} }];
     if (!addr || (filter && filter !== "hosts")) return found.slice(0, 60);
-    const label = `${addr.user ? addr.user + "@" : ""}${addr.host}:${addr.port}`;
     const connect = () => onopen(addressSession(addr));
-    return [{ label: _("Connect to {address}", { address: label }), hint: addr.type.toUpperCase(), icon: KIND_ICON[addr.type], color: KIND_COLOR[addr.type], run: connect }, ...found.slice(0, 59)];
+    // sftp, ftp and s3 open a File transfer tab, which people know by that name and its icon.
+    const kind = addr.type === "sftp" || addr.type === "ftp" || addr.type === "s3" ? "files" : addr.type;
+    return [{ label: _("Connect to {address}", { address: addressLabel(addr) }), hint: kind === "files" ? _("File transfer") : addr.type.toUpperCase(), icon: KIND_ICON[kind], color: KIND_COLOR[kind], run: connect }, ...found.slice(0, 59)];
   });
 
   function pick(it: Item | undefined) {

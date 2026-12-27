@@ -1,5 +1,6 @@
 // Types mirroring the Rust side (src/config.rs, src/settings.rs) and thin command wrappers.
 
+import { type Address, addressLabel } from "./actions";
 import { alphas } from "./backdrop";
 import { invoke } from "@tauri-apps/api/core";
 import type { TabGroup } from "./groups";
@@ -66,14 +67,23 @@ export type Kind =
   | { type: "coop"; tab: number; picture: boolean; /** An editor tab's text, to read (TextFile.svelte). */ file?: boolean; owner: string }
   /** A text file edited in a tab (TextFile.svelte): of this computer ("": the tab asks for it), or
    *  with `on` (a tab's only, never stored) a file on the server that tab's file panel is open on. */
-  | { type: "file"; path: string; on?: number; /** The saved session whose server holds the file, by id; none: this computer. */ session?: string };
+  | { type: "file"; path: string; on?: number; /** The saved session whose server holds the file, by id; none: this computer. */ session?: string }
+  /** A file manager: this computer beside a server reached over SFTP, S3 or FTP (src/config.rs `Kind::Files`). `host`, `port`,
+   *  `user`, `key`, `jump` and `credential` are an SSH session's, for SFTP and FTP; S3's access key id is `user`. A password or
+   *  secret key is never stored: a shared login (`credential`) or a prompt gives it. `endpoint` "" is AWS, `region` "" us-east-1;
+   *  `tls` is FTP's; `start` the folder the right column opens in, `local` the left column's. */
+  | ({ type: "files"; how: FilesHow; jump?: Endpoint | null; endpoint?: string; region?: string; bucket?: string; path_style?: boolean; tls?: FtpTls; start?: string; local?: Portable } & Endpoint);
+/** What a Files session reaches its server by. */
+export type FilesHow = "sftp" | "s3" | "ftp";
+/** How an FTP connection is encrypted: TLS upgraded on the same port, TLS from the first byte, or none. */
+export type FtpTls = "explicit" | "implicit" | "none";
 export type KindName = Kind["type"];
 /** Shown as a picture (Rdp.svelte), not a terminal. */
 export const isDesktop = (k: Kind) => k.type === "rdp" || k.type === "vnc";
 /** Terminal sessions: they get the terminal look and settings. */
 export const broadcasts = (k: Kind) => ["ssh", "shell", "serial", "telnet", "winrm", "agent"].includes(k.type);
 /** Sessions broadcast reaches: terminals, remote desktops and BMC consoles (src/broadcast.rs `joins`). */
-export const joinsBroadcast = (k: Kind) => k.type !== "browser" && k.type !== "coop" && k.type !== "file";
+export const joinsBroadcast = (k: Kind) => k.type !== "browser" && k.type !== "coop" && k.type !== "file" && k.type !== "files";
 /** BMC console vendors (src/config.rs `KVM_VENDORS`) and their names. */
 export const KVM_VENDORS: [string, string][] = [
   ["supermicro", "Supermicro"],
@@ -566,6 +576,8 @@ export function host(k: Kind): string {
       return `co-op ${k.owner}`;
     case "file":
       return k.path;
+    case "files":
+      return k.how === "s3" ? (k.bucket ? `s3://${k.bucket}` : `s3 ${k.endpoint || "amazonaws.com"}`) : `${k.how} ${k.user ? k.user + "@" : ""}${k.host}:${k.port}`;
   }
 }
 
@@ -582,6 +594,7 @@ export const KIND_ICON: Record<KindName, string> = {
   agent: "bot",
   coop: "group",
   file: "file",
+  files: "files",
 };
 
 /** Cable colour per connection type (app.css). */
@@ -598,6 +611,7 @@ export const KIND_COLOR: Record<KindName, string> = {
   agent: "var(--k-agent)",
   coop: "var(--k-coop)",
   file: "var(--k-file)",
+  files: "var(--k-files)",
 };
 
 export const newEndpoint = (): Endpoint => ({ host: "", port: 22, user: "", key: "" });
@@ -637,6 +651,8 @@ export function newKind(t: KindName): Kind {
       return { type: "coop", tab: 0, picture: false, owner: "" };
     case "file":
       return { type: "file", path: "" };
+    case "files":
+      return { type: "files", how: "sftp", ...newEndpoint(), jump: null, endpoint: "", region: "", bucket: "", path_style: false, tls: "explicit", start: "", local: "" };
   }
 }
 
@@ -738,9 +754,14 @@ export const RDP_QUALITY = [
 ];
 
 /** A session for an address typed in the palette (actions.ts `quickConnect`; automation's: src/automation.rs `quick_connect`). */
-export function addressSession(a: { type: "ssh" | "rdp" | "telnet" | "vnc"; host: string; port: number; user: string }): Session {
-  const label = `${a.user ? a.user + "@" : ""}${a.host}:${a.port}`;
-  const s = newSession(a.type, "", label);
+export function addressSession(a: Address): Session {
+  if (a.type === "sftp" || a.type === "ftp" || a.type === "s3") {
+    // A File transfer tab. FTP from here is plain: it asks before a password goes out (src/ftp.rs `agree`).
+    const s = newSession("files", "", addressLabel(a));
+    Object.assign(s.kind, { how: a.type, host: a.host, port: a.port, user: a.user, bucket: a.bucket ?? "", start: a.start ?? "", tls: a.type === "ftp" ? "none" : "explicit" });
+    return s;
+  }
+  const s = newSession(a.type, "", addressLabel(a));
   Object.assign(s.kind, { host: a.host, port: a.port }, "user" in s.kind && { user: a.user });
   return s;
 }

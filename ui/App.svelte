@@ -26,6 +26,7 @@
   import Settings, { openSettings } from "./lib/Settings.svelte";
   import LockScreen from "./lib/LockScreen.svelte";
   import Files from "./lib/Files.svelte";
+  import FilesTab from "./lib/FilesTab.svelte";
   import HandoffEdit from "./lib/HandoffEdit.svelte";
   import Handoffs from "./lib/Handoffs.svelte";
   import Keys from "./lib/Keys.svelte";
@@ -66,6 +67,10 @@
     connected?: boolean;
     /** A Local file tab with changes that aren't saved: closing it asks. */
     unsaved?: boolean;
+    /** A File transfer tab with transfers that run or wait (how many), and the file name of the one
+     *  that is writing straight over a file that was there ("" when none): closing or connecting again asks. */
+    working?: number;
+    over?: string;
     label?: string;
     color?: string;
     /** The tab group it's in, by id. */
@@ -92,7 +97,10 @@
   /** "tiles": a pane for every ticked tab, sized to fit however many there are (broadcast ticks them all).
    *  "dynamic": panes split in two on demand (split.ts, `split`). */
   type Layout = "single" | "columns" | "rows" | "grid" | "tiles" | "dynamic";
-  type Prompt = { id: number; title: string; text: string; input: boolean | null; answer: string; remember: boolean };
+  type Prompt = { id: number; title: string; text: string; input: boolean | null; answer: string; remember: boolean; yes?: string | null; no?: string | null; /** The checkbox's words, when the backend says the answer can be kept. */ keep?: string | null };
+
+  /** Words the backend's questions bring (button labels, a checkbox's words): kept here so they are translated. */
+  const ASKED = [N_("Connect unencrypted"), N_("Remember the secret key"), N_("FTP password"), N_("FTP user"), N_("Secret key")];
 
   /** The layouts to pick from, and their columns and rows. */
   const GRID: Record<Exclude<Layout, "tiles" | "dynamic">, [number, number]> = { single: [1, 1], columns: [2, 1], rows: [1, 2], grid: [2, 2] };
@@ -149,6 +157,31 @@
    *  about one after the other, the first here. */
   let discarding = $state<Tab[]>([]);
   const askDiscard = (t: Tab) => void (discarding.some((x) => x.key === t.key) || discarding.push(t));
+  /** File transfer tabs asked to close or to connect again while transfers run in them: asked about one
+   *  after the other, the first here. */
+  type Stopping = { t: Tab; again: boolean; /** What ran when it was asked: a transfer that ends meanwhile doesn't change the question. */ n: number; over: string };
+  let stopping = $state<Stopping[]>([]);
+  const askStop = (t: Tab, again: boolean) => void (stopping.some((x) => x.t.key === t.key) || stopping.push({ t, again, n: t.working ?? 0, over: t.over ?? "" }));
+  /** Asks for a File transfer tab in its own window (closed from Tasks): what runs is the backend's to say. */
+  async function askDetached(t: Tab) {
+    const [n, over] = await invoke<[number, string]>("files_working", { id: t.id });
+    if (n) stopping.some((x) => x.t.key === t.key) || stopping.push({ t, again: false, n, over });
+    else close(t.key, true);
+  }
+  /** The answer for one: stopped, then closed or connected again; or let be. */
+  function stopFor(s: Stopping, yes: boolean) {
+    stopping = stopping.filter((x) => x.t.key !== s.t.key);
+    if (!yes) return refocus();
+    if (s.again) reconnect(s.t.key, true);
+    else close(s.t.key, true);
+  }
+  /** What the question says of the transfers: the one that overwrites first, else how many there are. */
+  function workingText(list: { n: number; over: string }[]) {
+    const n = list.reduce((a, t) => a + t.n, 0);
+    const over = list.find((t) => t.over)?.over;
+    if (over) return _("{name} is being written straight over a file that was already there. If it stops now, that file stays half written and its old contents are gone.", { name: over });
+    return n === 1 ? _("A transfer is still running. It stops if you go on.") : _("{n} transfers are running or waiting. They stop if you go on.", { n });
+  }
   /** The answer for one: saved and closed, closed without saving, or kept. */
   async function discard(t: Tab, how: "save" | "lose" | "keep") {
     if (how === "lose" || (how === "save" && (await files[t.key]?.save()))) close(t.key, true);
@@ -161,8 +194,15 @@
   let leaving = $state<{ exit: boolean; error: string } | null>(null);
   // (A tab closed without saving, still in its seconds of grace, isn't asked about again.)
   const unsavedTabs = $derived(tabs.filter((t) => t.unsaved && !t.closed));
-  mine<{ exit: boolean }>("unsaved-close", ({ payload }) => {
-    if (unsavedTabs.length) leaving = { exit: payload.exit, error: "" };
+  /** File transfer tabs with transfers that run: quitting stops them (`unsaved_go` does). */
+  const workingTabs = $derived(tabs.filter((t) => t.working && !t.closed));
+  mine<{ exit: boolean }>("unsaved-close", async ({ payload }) => {
+    // Tabs in their own windows: what runs there is the backend's to say.
+    for (const t of tabs.filter((t) => t.detached && !t.closed && t.id && t.session.kind.type === "files")) {
+      const [working, over] = await invoke<[number, string]>("files_working", { id: t.id });
+      update(t.key, { working, over });
+    }
+    if (unsavedTabs.length || workingTabs.length) leaving = { exit: payload.exit, error: "" };
     else invoke("unsaved_go", { exit: payload.exit });
   });
   /** Saves every unsaved editor tab, then goes on with the close; a save that fails stops it. */
@@ -227,6 +267,8 @@
   const desks: Record<number, Rdp | undefined> = $state({});
   /** Website and console views by tab key (one moving to another window is let go of). */
   const pages: Record<number, Web | undefined> = $state({});
+  /** File transfer tabs' views, by tab key (`release` before a move to another window). */
+  const transfers: Record<number, FilesTab | undefined> = $state({});
   let nextKey = 1;
 
   boot().then(() => {
@@ -247,7 +289,10 @@
     Promise.all([opens, takes]).then(() => invoke("window_ready"));
   });
   matchMedia("(prefers-color-scheme: dark)").addEventListener("change", (e) => (systemDark = e.matches));
-  listen<Omit<Prompt, "answer" | "remember">>("prompt", (e) => prompts.push({ ...e.payload, answer: "", remember: false }));
+  listen<Omit<Prompt, "answer" | "remember"> & { remember?: string | null }>("prompt", (e) => {
+    const { remember: keep, ...rest } = e.payload;
+    prompts.push({ ...rest, keep, answer: "", remember: false });
+  });
   // Its tab closed (or its tunnel stopped) first: nobody waits for the answer.
   listen<number>("prompt-gone", ({ payload: id }) => {
     const at = prompts.findIndex((p) => p.id === id);
@@ -592,6 +637,7 @@
   function unshareable(t: Tab) {
     const k = t.session.kind.type;
     if (k === "browser" && app.os !== "windows") return _("Website tabs can be shared on Windows only.");
+    if (k === "files") return _("File transfer tabs can't be shared yet.");
     return "";
   }
 
@@ -943,14 +989,19 @@
    *  by mistake can be taken back; `now` ends it at once, as does closing it again from there.
    *  A remote desktop ends at once: nothing is lost with its connection (the desktop stays as it
    *  was on the server), and one kept running would hold a shared screen for those seconds. Its
-   *  note's Reopen connects again. */
+   *  note's Reopen connects again. So does a File transfer tab with transfers that run: it was
+   *  asked about, and one kept running for those seconds would go on writing over files. */
   function close(key: number, force = false, now = false) {
     const t = tabs.find((t) => t.key === key);
     const heir = nextTo(key);
     // Changes that aren't saved are asked about whatever the setting: closing would lose them.
     if (!force && t?.unsaved) return askDiscard(t);
+    // Transfers that run stop with the tab, the usual question or not (the one writing over a file asks with care).
+    if (!force && t?.working && !t.closed) return askStop(t, false);
+    // A File transfer tab in a window of its own shows no transfers here: the backend says what runs.
+    if (!force && t?.detached && !t.closed && t.id && t.session.kind.type === "files") return void askDetached(t);
     if (!force && t?.alive && app.settings?.confirm_close && !coopTab(t) && t.session.kind.type !== "file") return void (closing = t);
-    const grace = t && isDesktop(t.session.kind) ? 0 : (app.settings?.close_grace ?? 0) * 1000;
+    const grace = t && (isDesktop(t.session.kind) || t.working) ? 0 : (app.settings?.close_grace ?? 0) * 1000;
     if (t && !now && !grace && app.settings?.close_grace && !t.closed && !t.detached && !coopTab(t)) sayClosed(_("Closed {name}.", { name: titleOf(t) }), () => void open(t.session));
     if (t && !now && grace && !t.closed && !t.detached && !coopTab(t)) {
       t.closed = Date.now() + grace;
@@ -1009,7 +1060,8 @@
   function closeAll(gone: Tab[]) {
     // Changes that aren't saved are asked about here too: closing would lose them.
     const unsaved = gone.filter((t) => t.unsaved);
-    gone = gone.filter((t) => !t.unsaved);
+    const working = gone.filter((t) => !t.unsaved && t.working);
+    gone = gone.filter((t) => !t.unsaved && !t.working);
     // Asked for by name from the menu: no "close it anyway?" for each one. What was still
     // connected is named afterwards, with a way to connect again.
     const live = gone.filter((t) => t.alive);
@@ -1021,6 +1073,7 @@
         () => live.forEach((t) => (tabs.includes(t) && t.closed ? reopen(t.key) : open(t.session))),
       );
     unsaved.forEach(askDiscard);
+    working.forEach((t) => askStop(t, false));
   }
 
   // ---- more tabs than the strip shows: it scrolls (the wheel, Ctrl+Tab, Alt+1–9), fades at an end
@@ -1094,13 +1147,13 @@
     unpane(key, heir);
   }
 
-  /** Terminals and RDP desktops move to a window of their own; VNC, websites and consoles don't. */
+  /** Terminals, RDP desktops and File transfer tabs move to a window of their own; VNC, websites and consoles don't. */
   /** Ctrl+Alt+Del on a remote desktop: this computer keeps the real one (Windows always does). */
   async function ctrlAltDel(id: number) {
     const keys = ["ControlLeft", "AltLeft", "Delete"];
     for (const [code, down] of [...keys.map((k) => [k, true] as const), ...keys.reverse().map((k) => [k, false] as const)]) await invoke("rdp_input", { id, ev: { t: "key", code, down } }).catch(() => {});
   }
-  const detachable = (k: Session["kind"]) => k.type === "rdp" || !(isDesktop(k) || k.type === "browser" || k.type === "kvm" || k.type === "coop");
+  const detachable = (k: Session["kind"]) => k.type === "rdp" || k.type === "files" || !(isDesktop(k) || k.type === "browser" || k.type === "kvm" || k.type === "coop");
 
   // ---- detached tabs: a terminal in a window of its own (Detached.svelte), its connection kept.
   // Closing that window, its menu's "Reattach", or Tasks here bring it back.
@@ -1108,7 +1161,7 @@
     const t = tabs.find((t) => t.key === key);
     if (!t) return;
     const k = t.session.kind;
-    if (!t.id || !detachable(k)) return void (app.status = _("Only terminal and RDP tabs can move to a window of their own."));
+    if (!t.id || !detachable(k)) return void (app.status = _("Only terminal, RDP and File transfer tabs can move to a window of their own."));
     const box = document.querySelector(`.view[data-pane="${panes.indexOf(key)}"]`)?.getBoundingClientRect();
     const scale = app.settings?.ui_scale ?? 1;
     // The new window has a title bar of its own over the view: the view keeps its size.
@@ -1124,7 +1177,7 @@
     } catch (e) {
       return void (app.status = String(e));
     }
-    (views[key] ?? desks[key])?.release();
+    (views[key] ?? desks[key] ?? transfers[key])?.release();
     const heir = nextTo(key);
     Object.assign(t, { detached: true, attach: t.id });
     unpane(key, heir);
@@ -1193,7 +1246,7 @@
       list = list.filter((t) => !t.unsaved);
       if (!list.length) return;
     }
-    const held = list.map((t) => views[t.key] ?? desks[t.key] ?? pages[t.key]);
+    const held = list.map((t) => views[t.key] ?? desks[t.key] ?? pages[t.key] ?? transfers[t.key]);
     const web = list.filter((t) => t.id && ["browser", "kvm"].includes(t.session.kind.type)).map((t) => t.id);
     const given: Given = {
       tabs: list.map((t) => {
@@ -1548,18 +1601,20 @@
   /** The number a tab had before it was connected again, by its new key, until it has another (`started`). */
   const renumbered = new Map<number, number>();
   /** Connect again: a new key remounts the tab's view, which drops the old connection. */
-  function reconnect(key: number) {
+  function reconnect(key: number, force = false) {
     const t = tabs.find((t) => t.key === key);
     if (!t) return;
     // An editor tab would read its file again, over what was typed.
     if (t.unsaved) return askDiscard(t);
+    // Transfers in a File transfer tab end with its connection.
+    if (!force && t.working) return askStop(t, true);
     const k = nextKey++;
     const old = t.id || renumbered.get(key);
     if (old) renumbered.set(k, old);
     renumbered.delete(key);
     panes = panes.map((p) => (p === key ? k : p));
     if (pin?.key === key) pin.key = k;
-    Object.assign(t, { key: k, id: 0, alive: true, title: t.session.name, attach: undefined });
+    Object.assign(t, { key: k, id: 0, alive: true, title: t.session.name, attach: undefined, working: 0, over: "" });
   }
 
   /** Shells, agents and SSH sessions open their folder in VS Code; an SSH session's on its host. */
@@ -2810,6 +2865,17 @@
                   onunsaved={(unsaved) => update(t.key, { unsaved })}
                   onfocus={() => (focus = pane)}
                 />
+              {:else if t.session.kind.type === "files"}
+                <FilesTab
+                  bind:this={transfers[t.key]}
+                  session={t.session}
+                  attach={t.attach}
+                  active={pane === focus}
+                  onid={(id) => started(t.key, id)}
+                  onbusy={(working, over) => update(t.key, { working, over })}
+                  onfocus={() => (focus = pane)}
+                  onedit={(path, on) => open({ ...newSession("file", "", path.split(/[\\/]/).pop() || path), kind: on === null ? { type: "file", path } : { type: "file", path, on } })}
+                />
               {:else if t.session.kind.type === "browser" || t.session.kind.type === "kvm"}
                 <Web
                   bind:this={pages[t.key]}
@@ -3254,13 +3320,23 @@
   {#if leaving}
     {@const l = leaving}
     <Modal title={l.exit ? _("Quit xtermium?") : _("Close this window?")} width={377} onclose={keepEditing}>
-      <p>{_("These files have changes that aren't saved: {names}", { names: unsavedTabs.map(titleOf).join(", ") })}</p>
+      {#if unsavedTabs.length}<p>{_("These files have changes that aren't saved: {names}", { names: unsavedTabs.map(titleOf).join(", ") })}</p>{/if}
+      {#if workingTabs.length}<p>{workingText(workingTabs.map((t) => ({ n: t.working ?? 0, over: t.over ?? "" })))}</p>{/if}
       {#if l.error}<p class="error" role="alert">{l.error}</p>{/if}
-      <div class="row wrap">
-        <button class="primary" onclick={() => leave(true)}>{l.exit ? _("Save all and quit") : _("Save all and close")}</button>
-        <button class="danger" onclick={() => leave(false)}>{l.exit ? _("Quit without saving") : _("Close without saving")}</button>
-        <button {@attach (el) => el.focus()} onclick={keepEditing}>{_("Keep editing")}</button>
-      </div>
+      {#if unsavedTabs.length}
+        <div class="row wrap">
+          <button class="primary" onclick={() => leave(true)}>{l.exit ? _("Save all and quit") : _("Save all and close")}</button>
+          <button class="danger" onclick={() => leave(false)}>{l.exit ? _("Quit without saving") : _("Close without saving")}</button>
+          <button {@attach (el) => el.focus()} onclick={keepEditing}>{_("Keep editing")}</button>
+        </div>
+      {:else}
+        <!-- Enter lets the transfers be when one is written over a file that was there: that can't be undone. -->
+        {@const over = workingTabs.some((t) => t.over)}
+        <div class="row">
+          <button class="primary danger" {@attach (el) => void (!over && el.focus())} onclick={() => leave(false)}>{_("Stop anyway")}</button>
+          <button {@attach (el) => void (over && el.focus())} onclick={keepEditing}>{over ? _("Let it finish") : _("Cancel")}</button>
+        </div>
+      {/if}
     </Modal>
   {/if}
   {#if discarding.length}
@@ -3273,6 +3349,21 @@
           <button class="primary" onclick={() => discard(t, "save")}>{_("Save and close")}</button>
           <button class="danger" onclick={() => discard(t, "lose")}>{_("Close without saving")}</button>
           <button data-enter {@attach (el) => el.focus()} onclick={() => discard(t, "keep")}>{_("Keep editing")}</button>
+        </div>
+      {/key}
+    </Modal>
+  {/if}
+  {#if stopping.length}
+    {@const s = stopping[0]}
+    {@const over = !!s.over}
+    <Modal title={s.again ? _("Reconnect {name}?", { name: titleOf(s.t) }) : _("Close {name}?", { name: titleOf(s.t) })} width={377} onclose={() => stopFor(s, false)}>
+      <p>{workingText([s])}</p>
+      <!-- Drawn anew for each tab, so the keyboard starts on the right button every time. -->
+      {#key s.t.key}
+        <div class="row">
+          <!-- Enter lets it be when that can't be undone (a file written over); else it does the obvious thing, as Close tab does. -->
+          <button class="primary danger" {@attach (el) => void (!over && el.focus())} onclick={() => stopFor(s, true)}>{over ? _("Stop anyway") : s.again ? _("Reconnect tab") : _("Close tab")}</button>
+          <button {@attach (el) => void (over && el.focus())} onclick={() => stopFor(s, false)}>{over ? _("Let it finish") : _("Cancel")}</button>
         </div>
       {/key}
     </Modal>
@@ -3324,13 +3415,18 @@
       </div>
       {#if p.input !== null}
         <input type={p.input ? "password" : "text"} bind:value={p.answer} {@attach (el) => el.focus()} onkeydown={(e) => e.key === "Enter" && (e.preventDefault(), answer(true))} />
-        {#if p.input && p.title === "Password"}
+        {#if p.input && p.keep}
+          <label class="check"><input type="checkbox" bind:checked={p.remember} />{_(p.keep)}</label>
+        {:else if p.input && p.title === "Password"}
           <label class="check"><input type="checkbox" bind:checked={p.remember} />{_("Remember the password")}</label>
         {/if}
         <div class="row"><button class="primary" onclick={() => answer(true)}>{_("Continue")}</button><button onclick={() => answer(false)}>{_("Cancel")}</button></div>
       {:else if p.title === "Touch your security key"}
         <!-- Nothing to answer here, only on the key (fido.rs): it closes by itself once touched. -->
         <div class="row"><Icon name="loader-alt" spin /><span class="weak grow">{_("Waiting for the security key…")}</span><button onclick={() => answer(false)}>{_("Cancel")}</button></div>
+      {:else if p.yes && p.no}
+        <!-- A question that sets its own buttons is one where yes costs something: Enter takes the no. -->
+        <div class="row"><button data-enter {@attach (el) => el.focus()} onclick={() => answer(false)}>{_(p.no)}</button><button onclick={() => answer(true)}>{_(p.yes)}</button></div>
       {:else}
         <!-- Enter trusts a host, server or BMC seen for the first time, as ssh's "yes" does (the
              owner's call), and the new key of one that changed, whose question shows the old and

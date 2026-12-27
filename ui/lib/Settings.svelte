@@ -869,12 +869,12 @@
   };
 
   /** `ca`: certificate authorities for SSH servers, by key, with the hosts each may vouch for. */
-  type Known = { ssh: Record<string, string>; rdp: Record<string, string>; https?: Record<string, string>; ca?: Record<string, string> };
+  type Known = { ssh: Record<string, string>; rdp: Record<string, string>; https?: Record<string, string>; ftp?: Record<string, string>; ftp_plain?: string[]; ca?: Record<string, string> };
   let known = $state<Known | null>(null);
   $effect(() => {
     if (page === "security" && !known) invoke<Known>("known_keys").then((k) => (known = k));
   });
-  async function forget(kind: "ssh" | "rdp" | "https" | "ca", id: string) {
+  async function forget(kind: "ssh" | "rdp" | "https" | "ftp" | "ftp_plain" | "ca", id: string) {
     await invoke("forget_key", { kind, id });
     known = await invoke<Known>("known_keys");
   }
@@ -899,6 +899,8 @@
       ...Object.entries(known.ssh).map(([id, k]) => ["ssh", id, k] as const),
       ...Object.entries(known.rdp).map(([id, k]) => ["rdp", id, k] as const),
       ...Object.entries(known.https ?? {}).map(([id, k]) => ["https", id, k] as const),
+      ...Object.entries(known.ftp ?? {}).map(([id, k]) => ["ftp", id, k] as const),
+      ...(known.ftp_plain ?? []).map((id) => ["ftp_plain", id, ""] as const),
     ];
     if (!keyQuery.trim()) return all;
     return all
@@ -910,7 +912,7 @@
   /** Paired computers (Account and sync), a page at a time. */
   let pairPage = $state(0);
   /** Trusted keys: SSH hosts, RDP servers, BMC certificates. */
-  const KEY_LOOK = { ssh: ["lock-alt", "var(--k-ssh)"], rdp: ["desktop", "var(--k-rdp)"], https: ["tv", "var(--k-kvm)"] };
+  const KEY_LOOK = { ssh: ["lock-alt", "var(--k-ssh)"], rdp: ["desktop", "var(--k-rdp)"], https: ["tv", "var(--k-kvm)"], ftp: ["lock-alt", "var(--k-files)"], ftp_plain: ["lock-alt", "var(--warn)"] };
   const short = (k: string) => {
     const [algo, b64] = k.includes(" ") ? k.split(" ") : ["SHA-256", k];
     return `${algo} …${b64.slice(-16)}`;
@@ -2044,7 +2046,7 @@ xtermium close 3`}</pre>
     <h3>{_("Trusted server keys")}</h3>
     <p class="weak">{_("Remembered the first time you connect. Remove a key when a server was reinstalled and its key changed on purpose.")}</p>
     {#if known}
-      {@const total = Object.keys(known.ssh).length + Object.keys(known.rdp).length + Object.keys(known.https ?? {}).length}
+      {@const total = Object.keys(known.ssh).length + Object.keys(known.rdp).length + Object.keys(known.https ?? {}).length + Object.keys(known.ftp ?? {}).length + (known.ftp_plain ?? []).length}
       {#if !total}<p class="weak">{_("None yet.")}</p>{/if}
       {#if total > PER_PAGE}
         <input type="search" placeholder={_("Search hosts and keys")} bind:value={keyQuery} oninput={() => (keyPage = 0)} />
@@ -2055,7 +2057,7 @@ xtermium close 3`}</pre>
           <div class="row key">
             <Icon name={KEY_LOOK[kind][0]} color={KEY_LOOK[kind][1]} />
             <span class="grow">{id}</span>
-            <code class="weak" title={k}>{short(k)}</code>
+            {#if kind === "ftp_plain"}<span class="weak">{_("Sends the password unencrypted")}</span>{:else}<code class="weak" title={k}>{short(k)}</code>{/if}
             <button class="flat icon-only" title={_("Remove")} onclick={() => forget(kind, id)}><Icon name="trash" /></button>
           </div>
         {/each}

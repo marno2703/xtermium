@@ -18,16 +18,19 @@ pub enum Typing<'a> {
     Desktop(&'a Input),
 }
 
-/// Sessions broadcast reaches: every kind but websites.
+/// Sessions broadcast reaches: every kind but websites, and Files tabs, which have nothing to type
+/// into (ui/lib/api.ts `joinsBroadcast`).
 pub fn joins(kind: &Kind) -> bool {
-    !matches!(kind, Kind::Browser { .. })
+    !matches!(kind, Kind::Browser { .. } | Kind::Files { .. })
 }
 
-fn kind(t: &Tab) -> &Kind {
+/// Whether broadcast reaches tab `t`.
+fn joined(t: &Tab) -> bool {
     match t {
-        Tab::Term(t) => &t.session.kind,
-        Tab::Rdp(t) => &t.session.kind,
-        Tab::Vnc(t) => &t.session.kind,
+        Tab::Term(t) => joins(&t.session.kind),
+        Tab::Rdp(t) => joins(&t.session.kind),
+        Tab::Vnc(t) => joins(&t.session.kind),
+        Tab::Files(_) | Tab::Local(_) => false,
     }
 }
 
@@ -36,7 +39,7 @@ static MODS: Mutex<KeyModifiers> = Mutex::new(KeyModifiers::NONE);
 
 /// Passes what was typed in tab `src` (already typed there) on to every other ticked tab.
 pub fn share(app: &App, handle: &AppHandle, tabs: &HashMap<u32, Tab>, src: u32, typed: Typing) {
-    if !tabs.get(&src).is_some_and(|t| joins(kind(t))) {
+    if !tabs.get(&src).is_some_and(joined) {
         return;
     }
     // The ticked tabs of the window it was typed in; none: broadcast is off there, or it isn't ticked.
@@ -54,14 +57,14 @@ pub fn share(app: &App, handle: &AppHandle, tabs: &HashMap<u32, Tab>, src: u32, 
         Typing::Desktop(_) => return,
     };
     for (&id, t) in tabs {
-        if id == src || !joins(kind(t)) || !ticked.contains(&id) {
+        if id == src || !joined(t) || !ticked.contains(&id) {
             continue;
         }
         match t {
             Tab::Term(t) if !keys.is_empty() => t.apply(&keys),
             Tab::Rdp(t) => desk.iter().for_each(|e| t.input(e.clone())),
             Tab::Vnc(t) => desk.iter().for_each(|e| t.input(e.clone())),
-            Tab::Term(_) => {}
+            Tab::Term(_) | Tab::Files(_) | Tab::Local(_) => {}
         }
     }
     if !desk.is_empty() {
