@@ -1797,5 +1797,6 @@
   "Writes to": "写信给",
   "The text before @ is a user name, not the site.": "@ 前面的部分是用户名，不是站点。",
   "The preview couldn't be made.": "无法生成预览。",
-  "The preview of this file didn't finish last time, so it is shown as text. Press Preview to try again.": "此文件的预览上次没有完成，因此以文本显示。按“预览”可重试。"
+  "The preview of this file didn't finish last time, so it is shown as text. Press Preview to try again.": "此文件的预览上次没有完成，因此以文本显示。按“预览”可重试。",
+  "This file has too many table cells to preview.": "此文件的表格单元格过多，无法预览。"
 }

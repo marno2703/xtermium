@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
-import { aboutLink, attributeOf, BOUNDS, cleanStyle, cssDepth, namesAttachment, dataImage, declarationOk, declarations, hrefOf, isPage, lt, markdownCss, placeOf, POLICY, previewable, SANDBOX, valueOk } from "./preview.ts";
+import { aboutLink, attributeOf, BOUNDS, cleanStyle, cssDepth, namesAttachment, PIXELS, pictureFits, pictureSize, shield, dataImage, declarationOk, declarations, hrefOf, isPage, lt, markdownCss, placeOf, POLICY, previewable, SANDBOX, valueOk } from "./preview.ts";
 
 const PIC = "data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=";
 
@@ -167,20 +167,25 @@ test("the question about a link names the site as the browser will read it", () 
 });
 
 test("a style that nests deeper than a real one is found before the browser reads it", () => {
-  assert.ok(cssDepth("a{b:c} @media x{p{d:e(f(g))}}") <= 5);
-  assert.ok(cssDepth("a{".repeat(20000)) > BOUNDS.nest);
-  assert.ok(cssDepth("@media all{".repeat(20000)) > BOUNDS.nest);
-  assert.ok(cssDepth(":is(".repeat(100000)) > BOUNDS.nest);
-  assert.ok(cssDepth("a{b:" + "[".repeat(500000)) > BOUNDS.nest);
-  assert.ok(cssDepth("a{b:" + "calc(".repeat(100000)) > BOUNDS.nest);
-  // Strings, comments and escapes don't hide it from both countings: closers in a string don't take it down...
+  assert.equal(cssDepth("a{b:c} @media x{p{d:e(f(g))}}"), 4);
+  assert.equal(cssDepth("a{b:c}".repeat(100000)), 1);
+  for (const deep of ["a{".repeat(20000), "@media all{".repeat(20000), ":is(".repeat(100000), "a{b:" + "[".repeat(500000), "a{b:" + "calc(".repeat(100000)]) assert.ok(cssDepth(deep) > BOUNDS.nest);
+  // Nothing in a string, a comment or an address takes the depth down, or hides the brackets that follow.
   assert.ok(cssDepth(("a{" + '"' + "}".repeat(40) + '"').repeat(100)) > BOUNDS.nest);
-  // ...nor does a bad string that the parser ends at the line's end and this does not.
-  assert.ok(cssDepth(('a{"x\n' + "{".repeat(20)).repeat(20)) > BOUNDS.nest);
-  assert.ok(cssDepth("/*" + "{".repeat(100) + "*/a{}") > BOUNDS.nest);
-  assert.ok(cssDepth("a{" + "\\{".repeat(100) + "}") > BOUNDS.nest);
-  // A long flat sheet is no deeper than a short one.
-  assert.ok(cssDepth("a{b:c}".repeat(100000)) <= 2);
+  assert.ok(cssDepth("/*" + "}".repeat(100) + "*/" + "a{".repeat(100)) > BOUNDS.nest);
+  // A closer of another kind is a stray the parser doesn't act on.
+  assert.ok(cssDepth("a{".repeat(100) + ")".repeat(100)) > BOUNDS.nest);
+    // What could make a closer something else leaves the sheet out: an escape, a cut string, an open comment,
+  // an unquoted address with a quote, a comment's start, a space, a bracket or no end.
+  for (const odd of ["a{\\}", 'a{"x\n}', "a{b:'x}", "a{/* }", "p{b:url(x/*);} a{}", 'p{b:url(a"b)}', "p{b:url(a b)}", "p{b:url(a(b))}", "p{b:url(x", "p{b:url(a\\)}"]) assert.equal(cssDepth(odd), Infinity, JSON.stringify(odd));
+  // The sheet that crashed a renderer: an open address, then escaped closers.
+  assert.equal(cssDepth("p{b:url(x/*);" + "a{\\}".repeat(40000)), Infinity);
+  // What an honest sheet has is read as it is.
+  assert.equal(cssDepth('a{content:"\\2014 (";background:url(data:image/png;base64,AAAA=) , url("x.png")} /* ) */ @media (min-width:1px){b{c:d}}'), 2);
+  assert.equal(cssDepth("p{b:url( x.png )}"), 1);
+  assert.equal(cssDepth("a{b:url()}"), 1);
+  // ui/app.css is an honest sheet: not left out.
+  assert.ok(cssDepth(readFileSync("ui/app.css", "utf8")) <= BOUNDS.nest);
 });
 
 test("what costs the renderer more than its size is left out of a style", () => {
@@ -204,4 +209,54 @@ test("spans are clamped to what a page uses, and a mail naming an attachment is 
     assert.equal(hrefOf(bad), null, bad);
   }
   assert.ok(!namesAttachment("mailto:a@b.example?subject=hello%20there"));
+});
+
+test("a style becomes an element that means nothing, with its text as it was and nothing after it taken in", () => {
+  const cases: [string, string][] = [
+    ["<style>a>b{c:d}</style><p>after</p>", "<x-style>a>b{c:d}</x-style><p>after</p>"],
+    ['<style>a::before{content:"<b>&amp;"}</style><p>x</p>', '<x-style>a::before{content:"&lt;b>&amp;amp;"}</x-style><p>x</p>'],
+    ["<style><p>a</style><b>vis</b>", "<x-style>&lt;p>a</x-style><b>vis</b>"],
+    ['<STYLE media="a>b" >p{}</STYLE foo>tail', '<x-style media="a>b" >p{}</x-style>tail'],
+    ["<style/>p{}</style>z", "<x-style/>p{}</x-style>z"],
+    ["<style>unclosed", "<x-style>unclosed</x-style>"],
+    ["<p>a</p><style>p{}</style><style>q{}</style><i>b</i>", "<p>a</p><x-style>p{}</x-style><x-style>q{}</x-style><i>b</i>"],
+  ];
+  for (const [from, to] of cases) assert.equal(shield(from), to, from);
+  // A comment and the other raw-text elements are passed over, then whatever is left of a `<style` is renamed.
+  assert.equal(shield("<!-- <style> --><p>x</p>"), "<!-- <x-style> --><p>x</p>");
+  assert.equal(shield("<textarea><style>x</textarea><p>y</p>"), "<textarea><x-style>x</textarea><p>y</p>");
+  assert.equal(shield("<script>var a='<style>'</script><style>p{}</style>"), "<script>var a='<x-style>'</script><x-style>p{}</x-style>");
+  // However a page is made of them, no `<style` is left for the parser.
+  let seed = 7;
+  const next = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+  const bits = ["<style>", "</style>", "<STYLE a='>'>", "</style >", "<!--", "-->", "<textarea>", "</textarea>", "<script>", "</script>", "<p>", "a{", "}", '"', "'", "<", ">", "&amp;", " ", "\n", "<style", "</style", "<title>", "</title>", "<xmp>", "<plaintext>", "<style/>"];
+  for (let i = 0; i < 20000; i++) {
+    const text = Array.from({ length: 1 + Math.floor(next() * 14) }, () => bits[Math.floor(next() * bits.length)]).join("");
+    assert.doesNotMatch(shield(text), /<\/?style(?=[\s/>])/i, JSON.stringify(text));
+  }
+});
+
+test("a picture written into the page is bounded by the size it says it has", () => {
+  const b64 = (bytes: number[]) => Buffer.from(bytes).toString("base64");
+  const png = (w: number, h: number) => `data:image/png;base64,${b64([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, w >>> 24, (w >> 16) & 255, (w >> 8) & 255, w & 255, h >>> 24, (h >> 16) & 255, (h >> 8) & 255, h & 255, 8, 6, 0, 0, 0])}`;
+  assert.deepEqual(pictureSize(png(20000, 30000)), [20000, 30000]);
+  assert.deepEqual(pictureSize("data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA="), [1, 1]);
+  const jpeg = `data:image/jpeg;base64,${b64([0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xc0, 0, 11, 8, 0xea, 0x60, 0xea, 0x60, 1, 1, 0x11, 0, 0, 0, 0])}`;
+  assert.deepEqual(pictureSize(jpeg), [60000, 60000]);
+  const webpL = `data:image/webp;base64,${b64([...Buffer.from("RIFF\0\0\0\0WEBPVP8L\0\0\0\0"), 0x2f, 0xff, 0xff, 0xff, 0x0f, 0, 0, 0, 0, 0])}`;
+  assert.deepEqual(pictureSize(webpL), [16384, 16384]);
+  assert.equal(pictureSize("data:image/svg+xml,%3Csvg%3E"), null);
+  assert.equal(pictureSize("data:image/png;base64,@@@@"), null);
+  const left = { n: 0 };
+  assert.ok(pictureFits(png(100, 100), left));
+  assert.ok(!pictureFits(png(20000, 20000), left));
+  assert.ok(!pictureFits(jpeg, left));
+  assert.equal(attributeOf("img", "src", png(20000, 20000), left), null);
+  assert.equal(left.n, 1);
+  // Together too.
+  const sum = { n: 0 };
+  for (let i = 0; i < 4; i++) assert.ok(pictureFits(png(5000, 5000), sum), "four of 25 million are 100 million");
+  assert.ok(!pictureFits(png(100, 100), sum));
+  assert.equal(cleanStyle(`background: url("${png(20000, 20000)}")`, { n: 0 }), "");
+  assert.ok(PIXELS.one < PIXELS.all);
 });

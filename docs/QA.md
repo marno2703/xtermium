@@ -359,28 +359,39 @@ on disk while previewed, the 2 MB limit and the setting after a restart. Still t
 - Inline `<svg>` and `<math>` in a page are left out (counted), forms' controls too (a task list's
   boxes stay, unchangeable). A page built by its scripts looks empty or half done.
 - A file that would freeze the reading is refused with the reason ("nested too deeply", "too many
-  elements", "takes too long", "too long"), shown in the pane with Text staying. The page is read
-  into an inert document a piece at a time and given up past 200 open elements, 20,000 elements,
-  2,000 table cells, 16 tables inside tables or half a second (`BOUNDS` in `ui/lib/preview.ts`);
-  Markdown nesting more than 100 blocks is refused in the backend. Styles are looked at before the
-  browser's style parser reads them (`<style>` is written `<x-style>` before the text is read, so no
-  style element exists until `cssDepth` has looked at its text): one that nests more than 32 levels
-  deep is left out, counted, because it crashes the renderer (and the window) in Chromium; spans
-  are clamped to 50; columns, zoom, filters, layers of their own, sticky, long lists of shadows and
-  grids with hundreds of tracks are left out. `scripts/preview-shapes.mjs` has 45 such pages;
-  `scripts/preview-dom.test.mjs` runs them all in a browser, and a browser that stops answering
-  fails it. Seen on Windows (debug build): the worst the app stalled was 0.69 s (2 MB of
-  comments, refused as too slow), a 90,000-element page that is refused took 0.09 s; the
-  nested-style pages were measured crashing the renderer without the guard (control run).
-  Not measured on a slow computer or WebKit, whose parser may be quadratic elsewhere.
+  elements", "too many table cells", "takes too long", "too long"), shown in the pane with Text
+  staying. The page is read into an inert document a piece at a time and given up past 200 open
+  elements, 60,000 elements, 20,000 table cells, 16 tables inside tables or half a second (`BOUNDS`
+  in `ui/lib/preview.ts`); Markdown nesting more than 100 blocks is refused in the backend. A
+  `<style>` is written `<x-style>` (its text as text, up to its real end tag) before the page is
+  read, so no style element exists until `cssDepth` has looked at its text; that counts so that
+  being wrong can only mean too deep (a closer only where it plainly is one; an escape, a cut
+  string, an open comment or an odd unquoted `url(` leaves the sheet out, so a Tailwind-style
+  `.sm\:flex` selector costs the sheet). A sheet nesting more than 32 levels is left out, counted,
+  because it crashes the renderer (and the window) in Chromium. Spans are clamped to 50; columns,
+  zoom, filters, layers of their own, sticky, long lists of shadows, grids with hundreds of tracks,
+  and pictures that say they have over 25 million pixels (100 million together) are left out.
+  `scripts/preview-shapes.mjs` has about 70 pages, honest ones (a README, a man page, a table of
+  1,000 by 10, a spreadsheet of 5,000 rows, a table of 20,000 cells, a generated API page, 58,000
+  list items) that are shown whole, and the worst that fit the limits; `scripts/preview-dom.test.mjs`
+  runs them all in a browser, checks `cssDepth` against the browser's own nesting on 150,000 small
+  random sheets, and a browser that stops answering fails it. Seen on Windows (debug build): the
+  worst the app stalled was 0.69 s (2 MB of comments, refused as too slow); the largest page that
+  is shown (58,000 list items, 55,000 floats, 20,000 cells with spans) stalled 0.40 s and took under
+  a second to appear. The nested-style pages crash the renderer without the guard (control run,
+  and the exact `<style>p{b:url(x/*);a{\}…` page). Not measured on a slow computer or WebKit,
+  whose parser may be quadratic elsewhere.
 - If a window's renderer dies while a page is drawn, the file opens as text next time with
   "The preview of this file didn't finish last time…", and Preview must be pressed (the backend
-  keeps a note per file in `preview-drawing.xtm`, set before the page is read and cleared once it is
-  up: `Drawing` in `src/preview.rs`). Seen with a build whose guards were switched off: the page
-  crashed, the app process stayed up with a window that no longer answers (nothing recovers it:
-  there is no handler for a dead renderer), and after a restart the file opened as text with the
-  sentence. Not seen: several windows drawing one file at once, a Co-op guest's tab (its key is
-  the ring's tab and its name), a profile switch.
+  keeps a note per file in `preview-drawing.xtm`, set before the page is read, renewed twice a
+  second while it is drawn, and cleared once the page is up, its pictures decoded and two frames
+  painted: `Drawing` in `src/preview.rs`). Quitting in the ordinary way takes away the notes of
+  windows that were heard from in the last 1.5 s (a crashed window's note is kept); seen: quitting
+  mid-draw left no note, and a crash left one (the app process stays up with a window that no longer
+  answers: nothing recovers it, there is no handler for a dead renderer). Not seen: several
+  windows drawing one file at once, a Co-op guest's tab (its key is the ring's tab and its name), a
+  profile switch, closing one window of several mid-draw (its note goes stale after 20 s), the
+  system ending the session.
 
 ## Bug hunt of 2026-12-26
 

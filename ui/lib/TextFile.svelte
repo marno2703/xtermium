@@ -532,6 +532,18 @@
   /** What the backend notes a page by, outside the page's memory (src/preview.rs `Drawing`). */
   const noteKey = $derived(remote ? `ring:${remote}:${session.name}` : far ? `far:${where || needs}:${path}` : `file:${path}`);
   const note = (what: "preview_drawing" | "preview_drawn") => invoke(what, { key: noteKey, page: PAGE }).catch(() => {});
+  /** While a page is being drawn the note is renewed twice a second: a window that is still there
+   *  when the program is quit in the ordinary way says so, and one that has stopped (it crashed)
+   *  doesn't, so only its note is kept (preview.rs `Drawing::quit`). */
+  let beat: ReturnType<typeof setInterval> | undefined;
+  const begin = async () => {
+    clearInterval(beat);
+    await note("preview_drawing");
+    beat = setInterval(() => void note("preview_drawing"), 500);
+  };
+  const end = () => (clearInterval(beat), clearTimeout(settle), void note("preview_drawn"));
+  /** Loads of the frame, so that only the last one clears the note. */
+  let loads = 0;
 
   // The first time a file is shown, the setting says whether it opens as its page, unless the page
   // it made last time never got drawn.
@@ -559,7 +571,7 @@
     try {
       // The note first, written where a crash of this page leaves it: the reading of the page, its
       // styles and its layout are what can take the window down.
-      await note("preview_drawing");
+      await begin();
       const html = markdown ? await invoke<string>("preview_markdown", { text: source }) : source;
       if (mine !== made) return;
       hadKeys = !!frame && document.activeElement === frame;
@@ -567,13 +579,13 @@
       [page, hidden, pageError, drawn] = [done.html, done.left, "", true];
       // Cleared once the page is up and the app answers (framed); this one if it never comes.
       clearTimeout(settle);
-      settle = setTimeout(() => void note("preview_drawn"), 3000);
+      settle = setTimeout(end, 6000);
     } catch (e) {
       if (mine === made) [page, hidden, pageError] = ["", 0, whyNot(e instanceof TooBig ? e.why : typeof e === "string" ? e : "")];
     } finally {
       took = performance.now() - began;
       running = false;
-      if (!drawn) void note("preview_drawn");
+      if (!drawn) end();
       const next = again;
       again = null;
       if (next && showing) pause = setTimeout(() => void make(...next), backoff());
@@ -584,6 +596,7 @@
   const whyNot = (why: string) =>
     why === "deep" ? _("This file is nested too deeply to preview.")
     : why === "many" ? _("This file has too many elements to preview.")
+    : why === "cells" ? _("This file has too many table cells to preview.")
     : why === "slow" ? _("This file takes too long to preview.")
     : why === "long" ? _("This file is too long to preview.")
     : _("The preview couldn't be made.");
@@ -594,7 +607,7 @@
       clearTimeout(pause);
       made++;
       again = null;
-      if (untrack(() => running || !!page)) void note("preview_drawn");
+      if (untrack(() => running || !!page)) end();
       [page, pageError] = ["", ""];
       return;
     }
@@ -608,9 +621,14 @@
   function framed() {
     const [win, doc] = [frame?.contentWindow, frame?.contentDocument];
     if (!win || !doc) return;
-    // The page is up and the app answers: the note that it was being drawn goes.
+    // The page is up and the app answers: the note that it was being drawn goes, once its pictures
+    // are decoded and two frames have been painted (a window that never paints, hidden, is not
+    // waited for past three seconds).
     clearTimeout(settle);
-    settle = setTimeout(() => void note("preview_drawn"), 300);
+    const mine = ++loads;
+    const frames = new Promise<void>((ok) => requestAnimationFrame(() => requestAnimationFrame(() => ok())));
+    const pictures = Promise.all(Array.from(doc.images, (i) => i.decode().catch(() => {})));
+    void Promise.race([Promise.all([frames, pictures]), new Promise((ok) => setTimeout(ok, 3000))]).then(() => mine === loads && end());
     win.scrollTo(pageAt.x, pageAt.y);
     win.addEventListener("scroll", () => (pageAt = { x: win.scrollX, y: win.scrollY }));
     doc.addEventListener("click", linked, true);
@@ -785,6 +803,10 @@
   onMount(() => {
     // Markdown takes the app's colours: a change of theme or of accent draws it again.
     let retheme: ReturnType<typeof setTimeout>;
+    // A page that goes away in good order says so (what can't, a crashed one, is left in the note).
+    const goodbye = () => void note("preview_drawn");
+    addEventListener("pagehide", goodbye);
+    cleanups.push(() => removeEventListener("pagehide", goodbye));
     const seeTheme = new MutationObserver(() => (clearTimeout(retheme), (retheme = setTimeout(() => themed++, 100))));
     seeTheme.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "style", "class"] });
     cleanups.push(() => (seeTheme.disconnect(), clearTimeout(retheme)));
@@ -808,10 +830,9 @@
     clearTimeout(retry);
     clearTimeout(sending);
     clearTimeout(pause);
-    clearTimeout(settle);
     made++;
     again = null;
-    if (running || page) void note("preview_drawn");
+    if (running || page) end();
     for (const f of cleanups) f();
     edits.then((f) => f());
     if (id) invoke("text_tab_close", { id });

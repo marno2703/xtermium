@@ -1797,5 +1797,6 @@
   "Writes to": "Schreibt an",
   "The text before @ is a user name, not the site.": "Was vor dem @ steht, ist ein Benutzername, nicht die Seite.",
   "The preview couldn't be made.": "Die Vorschau konnte nicht erstellt werden.",
-  "The preview of this file didn't finish last time, so it is shown as text. Press Preview to try again.": "Die Vorschau dieser Datei wurde beim letzten Mal nicht fertig, darum wird sie als Text gezeigt. Drücke auf Vorschau, um es noch einmal zu versuchen."
+  "The preview of this file didn't finish last time, so it is shown as text. Press Preview to try again.": "Die Vorschau dieser Datei wurde beim letzten Mal nicht fertig, darum wird sie als Text gezeigt. Drücke auf Vorschau, um es noch einmal zu versuchen.",
+  "This file has too many table cells to preview.": "Diese Datei hat zu viele Tabellenzellen für eine Vorschau."
 }

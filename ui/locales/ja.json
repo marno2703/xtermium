@@ -1797,5 +1797,6 @@
   "Writes to": "宛先",
   "The text before @ is a user name, not the site.": "@ の前の部分はユーザー名で、サイトではありません。",
   "The preview couldn't be made.": "プレビューを作成できませんでした。",
-  "The preview of this file didn't finish last time, so it is shown as text. Press Preview to try again.": "このファイルのプレビューは前回完了しなかったため、テキストで表示しています。もう一度試すには「プレビュー」を押してください。"
+  "The preview of this file didn't finish last time, so it is shown as text. Press Preview to try again.": "このファイルのプレビューは前回完了しなかったため、テキストで表示しています。もう一度試すには「プレビュー」を押してください。",
+  "This file has too many table cells to preview.": "このファイルは表のセルが多すぎてプレビューできません。"
 }

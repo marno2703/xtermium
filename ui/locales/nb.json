@@ -1797,5 +1797,6 @@
   "Writes to": "Skriver til",
   "The text before @ is a user name, not the site.": "Teksten før @ er et brukernavn, ikke nettstedet.",
   "The preview couldn't be made.": "Forhåndsvisningen kunne ikke lages.",
-  "The preview of this file didn't finish last time, so it is shown as text. Press Preview to try again.": "Forhåndsvisningen av filen ble ikke ferdig forrige gang, så den vises som tekst. Trykk på Forhåndsvisning for å prøve igjen."
+  "The preview of this file didn't finish last time, so it is shown as text. Press Preview to try again.": "Forhåndsvisningen av filen ble ikke ferdig forrige gang, så den vises som tekst. Trykk på Forhåndsvisning for å prøve igjen.",
+  "This file has too many table cells to preview.": "Filen har for mange tabellceller til å forhåndsvises."
 }

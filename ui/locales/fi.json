@@ -1797,5 +1797,6 @@
   "Writes to": "Kirjoittaa osoitteeseen",
   "The text before @ is a user name, not the site.": "Ennen @-merkkiä oleva teksti on käyttäjänimi, ei sivusto.",
   "The preview couldn't be made.": "Esikatselua ei voitu tehdä.",
-  "The preview of this file didn't finish last time, so it is shown as text. Press Preview to try again.": "Tiedoston esikatselu ei valmistunut viime kerralla, joten se näytetään tekstinä. Yritä uudelleen painamalla Esikatselu."
+  "The preview of this file didn't finish last time, so it is shown as text. Press Preview to try again.": "Tiedoston esikatselu ei valmistunut viime kerralla, joten se näytetään tekstinä. Yritä uudelleen painamalla Esikatselu.",
+  "This file has too many table cells to preview.": "Tiedostossa on liian monta taulukon solua esikatselua varten."
 }

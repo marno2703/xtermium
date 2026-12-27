@@ -2941,6 +2941,7 @@ fn main() {
                 wins::show(h);
             }
             if let tauri::RunEvent::Exit = e {
+                preview::drawing_quit();
                 coop::quitting();
                 agent_log::flush();
                 // Closing tabs tells every backend to shut down (remote shells, RDP);

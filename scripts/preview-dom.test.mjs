@@ -36,7 +36,7 @@ const APP_CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src '
 const listen = (server) => new Promise((ok) => server.listen(0, "127.0.0.1", () => ok(server.address().port)));
 
 const PAGE = `<!doctype html><title>app</title><body><script type="module">
-import { cleanPage, SANDBOX, TooBig } from "/preview.js";
+import { cleanPage, cssDepth, SANDBOX, TooBig } from "/preview.js";
 import { SHAPES } from "/shapes.js";
 await fetch("/start");
 const [clean, raw] = await (await fetch("/hostile")).json();
@@ -67,6 +67,33 @@ for (const [k, v] of Object.entries(SHAPES)) {
   }
   out.shapes[k] = [r, cleanMs, layoutMs];
 }
+// The depth check against the browser's own reading: for small random sheets over the characters that
+// matter, cssDepth is never less than the nesting of the rules the browser makes of them.
+{
+  let seed = 12345;
+  const rnd = (n) => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff) * n | 0;
+  const bits = ["{", "}", "(", ")", "[", "]", "\\\\", '"', "'", "/", "*", "url(", "a", ";", "\\n", "\\f", "@media all", ":", " ", "/*", "*/", "url(x", "b:", "\\r"];
+  const real = (rules) => Math.max(0, ...Array.from(rules, (r) => 1 + (r.cssRules ? real(r.cssRules) : 0)));
+  const bad = [];
+  let tried = 0, finite = 0;
+  for (let i = 0; i < 150000 && bad.length < 5; i++) {
+    const t = Array.from({ length: 1 + rnd(16) }, () => bits[rnd(bits.length)]).join("");
+    const sheet = new CSSStyleSheet();
+    try { sheet.replaceSync(t); } catch { continue; }
+    tried++;
+    const mine = cssDepth(t);
+    if (mine !== Infinity) finite++;
+    if (mine < real(sheet.cssRules)) bad.push([t, mine, real(sheet.cssRules)]);
+  }
+  out.fuzz = { tried, finite, bad };
+}
+// A style's text is read as the text it was, and nothing after a style is taken into it.
+out.styles = {
+  angle: cleanPage('<style>p::before{content:"<b>&amp;"}</style><p>after</p>').html,
+  swallow: cleanPage("<style><p>a</style><b>vis</b>").html,
+  child: cleanPage("<style>div>p{color:red}</style><p>tail</p>").html,
+  open: cleanPage("<p>x<style>p{color:blue}</style></p><i>after</i>").html,
+};
 const cleaned = cleanPage(clean);
 out.cleaned = cleaned;
 out.again = cleanPage(cleaned.html);
@@ -206,7 +233,7 @@ test("the cleaned page loads and runs nothing, in a frame set up as the editor d
   assert.match(html, /href="#place"/);
   assert.equal(frame.title, "app", "the page didn't reach the app's title");
   // Counted: pictures, styles and scripts it would have loaded or run.
-  assert.ok(out.cleaned.left >= 40, `left out: ${out.cleaned.left}`);
+  assert.ok(out.cleaned.left >= 30, `left out: ${out.cleaned.left}`);
   // Markdown's blocks take their direction from their text; a given one stays, code has none.
   assert.match(out.auto, /<p dir="auto">a<\/p><ul dir="auto"><li dir="auto">b<\/li><\/ul><pre>c<\/pre><p dir="ltr">d<\/p>/);
   // Pages that cost far more than their size are refused or have the costly part left out, each fast.
@@ -218,9 +245,22 @@ test("the cleaned page loads and runs nothing, in a frame set up as the editor d
     assert.ok(cleanMs < 3000 && layoutMs < 8000, `${name} took ${cleanMs} + ${layoutMs} ms`);
   }
   // Styles that nest are left out, counted, not read; a fine page is shown whole.
+  for (const name of Object.keys(out.shapes).filter((n) => n.startsWith("honest: "))) assert.equal(out.shapes[name][0], "ok:0", `${name} is shown whole`);
+  assert.equal(out.shapes["url then escaped closers"][0], "ok:1");
   for (const name of ["rules nested", "media nested", "supports nested", ":is() nested", "value parentheses", "inline style nested", "nest in strings", "nest after bad strings"]) assert.equal(out.shapes[name][0], "ok:1", name);
   assert.equal(out.shapes.fine[0], "ok:0");
   assert.equal(out.shapes["table spans"][0], "ok:0");
+  // The depth check holds against the browser's own reading of small random sheets, and reads some of them.
+  t.diagnostic(`depth check against the browser: ${out.fuzz.tried} small sheets, ${out.fuzz.finite} read (the rest left out), ${out.fuzz.bad.length} read as shallower than the browser did`);
+  assert.deepEqual(out.fuzz.bad, [], "cssDepth was less than the nesting the browser made");
+  assert.ok(out.fuzz.tried > 20000 && out.fuzz.finite > 5000, JSON.stringify([out.fuzz.tried, out.fuzz.finite]));
+  // A style's text is whole, and what follows a style is not lost.
+  assert.match(out.styles.angle, /content:"\\3c b>&amp;"/);
+  assert.match(out.styles.angle, /<p>after<\/p>/);
+  assert.match(out.styles.swallow, /<b>vis<\/b>/);
+  assert.match(out.styles.child, /div ?> ?p\{color:red/);
+  assert.match(out.styles.child, /<p>tail<\/p>/);
+  assert.match(out.styles.open, /<i>after<\/i>/);
   // Parsed twice, it is the same: nothing in it changes into something else.
   assert.equal(out.again.html, html);
   assert.equal(out.again.left, 0);

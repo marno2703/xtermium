@@ -164,6 +164,8 @@ pub fn page(path: &str) -> Result<PathBuf, String> {
 /// A note older than this, from a window that is still alive, is of one that isn't drawing any more
 /// (a drawing takes seconds): another window opening the file may take the page for dead.
 const DRAWING_STALE_MS: u64 = 20_000;
+/// A window that renews its note (twice a second) and was heard from this lately is alive.
+const DRAWING_LIVE_MS: u64 = 1_500;
 /// Notes are kept this long, and no more than `DRAWING_MOST` of them.
 const DRAWING_KEEP_MS: u64 = 7 * 24 * 3600 * 1000;
 const DRAWING_MOST: usize = 200;
@@ -194,6 +196,15 @@ impl Drawing {
             return true;
         }
         false
+    }
+
+    /// The program is quitting: the notes of this `run` that were renewed a moment ago are of
+    /// windows that are still there, which are going away in good order, and they go. A window that
+    /// had crashed stopped renewing its note, and its note stays.
+    pub fn quit(&mut self, run: &str, now: u64) -> bool {
+        let before = self.0.len();
+        self.0.retain(|_, (r, _, at)| !(r == run && now.saturating_sub(*at) < DRAWING_LIVE_MS));
+        self.0.len() != before
     }
 
     /// Whether `key` has a note that isn't `page`'s own of this `run` and isn't a live drawing: one
@@ -236,6 +247,13 @@ pub fn drawing_set(key: &str, page: &str) {
 /// The page is done drawing a file.
 pub fn drawing_done(key: &str, page: &str) {
     drawing(false, |d| d.done(key, page)).then(|| drawing(true, |_| ()));
+}
+
+/// The program is quitting in the ordinary way: the notes of windows that are still there go.
+pub fn drawing_quit() {
+    if drawing(false, |d| d.quit(run(), crate::config::now_ms())) {
+        drawing(true, |_| ());
+    }
 }
 
 /// Whether the file's last drawing never finished.
@@ -305,6 +323,15 @@ mod tests {
         assert!(d.unfinished("file:a.html", "run2", "pageA", now + 1));
         assert!(d.done("file:a.html", "pageA"));
         assert!(!d.unfinished("file:a.html", "run2", "pageA", now + 1));
+        // Quitting in good order takes away the notes of windows that were heard from lately, not a crashed one's.
+        let mut q = Drawing::default();
+        q.set("file:alive", "run1", "p1", now);
+        q.set("file:crashed", "run1", "p2", now - 10_000);
+        q.set("file:earlier", "run0", "p3", now);
+        assert!(q.quit("run1", now + 500));
+        assert!(!q.unfinished("file:alive", "run2", "p9", now + 1), "the window that was alive left in good order");
+        assert!(q.unfinished("file:crashed", "run2", "p9", now + 1), "the one that stopped renewing is a crash");
+        assert!(q.unfinished("file:earlier", "run2", "p9", now + 1), "another run's note isn't this one's to take away");
         // Old ones are forgotten and the most is kept.
         d.set("file:old", "run1", "p", 1);
         d.set("file:new", "run1", "p", 1 + DRAWING_KEEP_MS + 5);

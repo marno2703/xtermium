@@ -1797,5 +1797,6 @@
   "Writes to": "Pisze do",
   "The text before @ is a user name, not the site.": "Tekst przed @ to nazwa użytkownika, a nie witryna.",
   "The preview couldn't be made.": "Nie udało się utworzyć podglądu.",
-  "The preview of this file didn't finish last time, so it is shown as text. Press Preview to try again.": "Podgląd tego pliku nie dokończył się ostatnim razem, więc plik jest pokazany jako tekst. Naciśnij Podgląd, aby spróbować ponownie."
+  "The preview of this file didn't finish last time, so it is shown as text. Press Preview to try again.": "Podgląd tego pliku nie dokończył się ostatnim razem, więc plik jest pokazany jako tekst. Naciśnij Podgląd, aby spróbować ponownie.",
+  "This file has too many table cells to preview.": "Ten plik ma zbyt wiele komórek tabeli, by go podejrzeć."
 }

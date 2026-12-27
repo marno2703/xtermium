@@ -101,6 +101,53 @@ export function placeOf(href: string): string {
  *  fine as a picture: one drawn as an image runs nothing and loads nothing.) */
 export const dataImage = (v: string) => /^data:image\/(?:png|jpe?g|gif|webp|bmp|avif|svg\+xml|x-icon|vnd\.microsoft\.icon)[;,]/i.test(v.trim());
 
+/** The most pixels one picture in the page may have, and all of them together: a few hundred bytes
+ *  of PNG can say 20,000 by 20,000, which the browser then makes room for. */
+export const PIXELS = { one: 25_000_000, all: 100_000_000 };
+
+/** The width and height a picture written into the page says it has, read from its first bytes
+ *  (PNG, GIF, JPEG, WebP and BMP); null for any other kind, and for one that can't be read. */
+export function pictureSize(url: string): [number, number] | null {
+  const m = /^data:image\/[\w.+-]+(?:;[\w=.+-]+)*?;base64,/i.exec(url.trim());
+  if (!m) return null;
+  let b: string;
+  try {
+    // (64 KB are enough for a JPEG's header, which is where its size is.)
+    b = atob(url.trim().slice(m[0].length, m[0].length + 87_384).replace(/\s/g, "").replace(/=+$/, "").slice(0, 87_380));
+  } catch {
+    return null;
+  }
+  const u = (at: number) => b.charCodeAt(at);
+  const [be16, le16, be32, le32] = [(a: number) => (u(a) << 8) | u(a + 1), (a: number) => u(a) | (u(a + 1) << 8), (a: number) => ((u(a) << 24) | (u(a + 1) << 16) | (u(a + 2) << 8) | u(a + 3)) >>> 0, (a: number) => (u(a) | (u(a + 1) << 8) | (u(a + 2) << 16) | (u(a + 3) << 24)) >>> 0];
+  if (b.startsWith("\x89PNG") && b.length >= 24) return [be32(16), be32(20)];
+  if (b.startsWith("GIF8") && b.length >= 10) return [le16(6), le16(8)];
+  if (b.startsWith("BM") && b.length >= 26) return [le32(18), Math.abs(le32(22) | 0)];
+  if (b.startsWith("RIFF") && b.slice(8, 12) === "WEBP" && b.length >= 30) {
+    const kind = b.slice(12, 16);
+    if (kind === "VP8 ") return [le16(26) & 0x3fff, le16(28) & 0x3fff];
+    if (kind === "VP8L") return [1 + ((u(21) | (u(22) << 8)) & 0x3fff), 1 + (((u(22) >> 6) | (u(23) << 2) | (u(24) << 10)) & 0x3fff)];
+    if (kind === "VP8X") return [1 + (u(24) | (u(25) << 8) | (u(26) << 16)), 1 + (u(27) | (u(28) << 8) | (u(29) << 16))];
+  }
+  if (u(0) === 0xff && u(1) === 0xd8) {
+    for (let at = 2; at + 9 < b.length && u(at) === 0xff; at += 2 + be16(at + 2)) {
+      const marker = u(at + 1);
+      if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) return [be16(at + 7), be16(at + 5)];
+      if (marker === 0xd9 || marker === 0xda) break;
+    }
+  }
+  return null;
+}
+
+/** Whether a picture written into the page is small enough, adding its pixels to `left.px`. */
+export function pictureFits(url: string, left: { n: number; px?: number }): boolean {
+  const size = pictureSize(url);
+  if (!size) return true;
+  const px = size[0] * size[1];
+  if (px > PIXELS.one || (left.px ?? 0) + px > PIXELS.all) return false;
+  left.px = (left.px ?? 0) + px;
+  return true;
+}
+
 // ---- styles ----
 
 /** Functions in a value that name something to load, by address or by what the page says. */
@@ -126,36 +173,54 @@ export function valueOk(value: string): boolean {
   return read === (value.match(/url\(/gi)?.length ?? 0);
 }
 
-/** How deep `{`, `(` and `[` nest in `css`, as the larger of two countings, so that neither a
- *  string nor a comment can hide the nesting from both. One reads strings (to the closing quote or
- *  the line's end, as the style parser does) and comments and skips escapes, the other counts every
- *  bracket as written; a closer never takes a count below 0. The browser's style parser crashes
- *  its renderer on `a{` repeated tens of thousands of times, so a sheet that nests too deep never
- *  reaches it. */
+/** How deep `{`, `(` and `[` nest in `css`, counted so that being wrong can only mean too deep. The
+ *  browser's style parser crashes its renderer on `a{` repeated tens of thousands of times, and a
+ *  count that a string, a comment, an escape or an unquoted `url(` could mislead would let such a
+ *  sheet through. So an opener always counts, and a closer takes one off only where it plainly is
+ *  that closer: outside a string and a comment, and only the closer of the bracket opened last (any
+ *  other is a stray the parser doesn't act on). What could make a closer something else is not
+ *  guessed at: an escape outside a string, a string that a line end or the text's end cuts short, a
+ *  comment that isn't closed, an unquoted `url(` with a quote, a bracket, a backslash or a space
+ *  inside, or one that isn't closed, make the whole sheet `Infinity` deep, which is left out. Real
+ *  sheets hardly ever have those. */
 export function cssDepth(css: string): number {
-  // Every bracket as written, escaped or not, in a string or not.
-  let [plain, peakPlain] = [0, 0];
-  for (let i = 0; i < css.length; i++) {
+  const open: string[] = [];
+  let peak = 0;
+  const n = css.length;
+  for (let i = 0; i < n; i++) {
     const c = css[i];
-    if (c === "{" || c === "(" || c === "[") peakPlain = Math.max(peakPlain, ++plain);
-    else if ((c === "}" || c === ")" || c === "]") && plain > 0) plain--;
+    if (c === "\\") return Infinity;
+    if (c === "/" && css[i + 1] === "*") {
+      const end = css.indexOf("*/", i + 2);
+      if (end < 0) return Infinity;
+      i = end + 1;
+    } else if (c === '"' || c === "'") {
+      let j = i + 1;
+      for (; j < n && css[j] !== c; j++) {
+        if (css[j] === "\\") j++;
+        else if (css[j] === "\n" || css[j] === "\r" || css[j] === "\f") return Infinity;
+      }
+      if (j >= n) return Infinity;
+      i = j;
+    } else if (c === "(" && /url$/i.test(css.slice(Math.max(0, i - 3), i))) {
+      let j = i + 1;
+      while (j < n && /[ \t\n\r\f]/.test(css[j])) j++;
+      if (css[j] === '"' || css[j] === "'") {
+        // url("…"): an ordinary bracket round a string.
+        open.push(")");
+        peak = Math.max(peak, open.length);
+      } else {
+        // An unquoted address runs to the closing bracket and holds nothing that could be read otherwise.
+        const end = css.indexOf(")", j);
+        if (end < 0 || /["'(\\\s]|\/\*/.test(css.slice(j, end).trimEnd())) return Infinity;
+        i = end;
+      }
+    } else if (c === "{" || c === "(" || c === "[") {
+      open.push(c === "{" ? "}" : c === "(" ? ")" : "]");
+      peak = Math.max(peak, open.length);
+    } else if ((c === "}" || c === ")" || c === "]") && open[open.length - 1] === c) open.pop();
   }
-  // Brackets outside strings, comments and escapes.
-  let [deep, peak, quote, comment] = [0, 0, "", false];
-  for (let i = 0; i < css.length; i++) {
-    const c = css[i];
-    if (comment) {
-      if (c === "*" && css[i + 1] === "/") (comment = false), i++;
-    } else if (quote) {
-      if (c === "\\") i++;
-      else if (c === quote || c === "\n") quote = "";
-    } else if (c === "/" && css[i + 1] === "*") (comment = true), i++;
-    else if (c === '"' || c === "'") quote = c;
-    else if (c === "\\") i++;
-    else if (c === "{" || c === "(" || c === "[") peak = Math.max(peak, ++deep);
-    else if ((c === "}" || c === ")" || c === "]") && deep > 0) deep--;
-  }
-  return Math.max(peak, peakPlain);
+  return peak;
 }
 
 /** What costs the renderer more than the text that asks for it: columns (`column-count: 1000`),
@@ -225,11 +290,11 @@ export function declarations(css: string): { prop: string; value: string; import
 
 /** What is left of a style block (`cssText`): its declarations that may stay, written as one;
  *  `left` is raised for each that named something to load. */
-export function cleanStyle(css: string, left: { n: number }): string {
+export function cleanStyle(css: string, left: { n: number; px?: number }): string {
   let out = "";
   for (const d of declarations(css)) {
     if (!/^(?:--[^\s:;{}]+|-?[a-z][a-z0-9-]*)$/i.test(d.prop)) continue;
-    if (!declarationOk(d.prop, d.value)) {
+    if (!declarationOk(d.prop, d.value) || ![...d.value.matchAll(URL_CALL)].every((m) => pictureFits(m[1].replace(/^["']|["']$/g, ""), left))) {
       left.n++;
       continue;
     }
@@ -302,7 +367,7 @@ const TEXT = new Set(["title", "alt", "abbr", "summary", "class"]);
 
 /** What an attribute of a kept element is in the new page, or null when it stays out. `left` is
  *  raised for a picture it names that isn't in the page. (`style` is cleaned by the caller.) */
-export function attributeOf(tag: string, name: string, value: string, left: { n: number }): string | null {
+export function attributeOf(tag: string, name: string, value: string, left: { n: number; px?: number }): string | null {
   const n = name.toLowerCase();
   if (n === "background" || n === "srcset") {
     left.n++;
@@ -313,7 +378,7 @@ export function attributeOf(tag: string, name: string, value: string, left: { n:
   if (n === "src") {
     if (tag !== "img") return null;
     const v = value.replace(/[\t\n\r]/g, "");
-    if (dataImage(v)) return v;
+    if (dataImage(v) && pictureFits(v, left)) return v;
     left.n++;
     return null;
   }
@@ -360,7 +425,7 @@ export function attributeOf(tag: string, name: string, value: string, left: { n:
 /** Why a file isn't previewed though it is small enough: what a page may nest, hold and cost. The
  *  browser's own parser is quadratic on some shapes (20 KB of `>` in Markdown, 200 KB of unclosed
  *  `<div>`), and it would hold the whole app while it is at it. */
-export type Why = "deep" | "many" | "slow" | "long";
+export type Why = "deep" | "many" | "cells" | "slow" | "long";
 export class TooBig extends Error {
   why: Why;
   constructor(why: Why) {
@@ -372,7 +437,7 @@ export class TooBig extends Error {
  *  styles and rules, and the size of what is made of it. */
 export const BOUNDS = {
   depth: 200,
-  elements: 20_000,
+  elements: 60_000,
   ms: 500,
   chunk: 4096,
   css: 1 << 20,
@@ -381,7 +446,7 @@ export const BOUNDS = {
   attributes: 100,
   out: 8 << 20,
   /** Cells of tables, the span of one, and tables inside tables: what a table costs is its cells times its spans. */
-  cells: 2000,
+  cells: 20_000,
   span: 50,
   tables: 16,
   /** How deep brackets may nest in a style (a real one nests a handful), and how long one value or an inline style may be. */
@@ -389,6 +454,47 @@ export const BOUNDS = {
   value: 5000,
   inline: 65_536,
 };
+
+/** The text of a `<style>` as the element's text: `<` and `&` written out, so that it can be read
+ *  as the text it was. */
+const asText = (css: string) => css.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+
+/** `html` with every `<style>` made an `<x-style>` (an element that means nothing), its text
+ *  written out as text up to its real end tag (`<style>` holds raw text, so a `<` or a `&amp;` in it
+ *  is not markup), so that nothing after it is taken into it and nothing in it is lost. Comments and
+ *  the other raw-text elements are passed over as they are. What the scan may have taken for
+ *  something else is then caught by a last, plain renaming of every `<style` left (its text is then
+ *  read as markup, which costs text and nothing else). `cleanPage` reads the style from the new
+ *  element, after `cssDepth` has looked at it. */
+export function shield(html: string): string {
+  const scan = /<!--|<(script|textarea|title|xmp|noembed|noframes|iframe|plaintext|style)(?=[\s/>])/gi;
+  const startTag = /<style(?:[^>"']|"[^"]*"|'[^']*')*>/iy;
+  const endTag = /<\/style(?=[\s/>])[^>]*>?/gi;
+  let [out, at] = ["", 0];
+  for (let m = scan.exec(html); m; m = scan.exec(html)) {
+    const name = m[1]?.toLowerCase();
+    if (!name) {
+      const end = html.indexOf("-->", m.index + 4);
+      scan.lastIndex = end < 0 ? html.length : end + 3;
+    } else if (name === "plaintext") scan.lastIndex = html.length;
+    else if (name !== "style") {
+      const end = new RegExp(`</${name}(?=[\\s/>])`, "gi");
+      end.lastIndex = m.index;
+      scan.lastIndex = end.exec(html)?.index ?? html.length;
+    } else {
+      startTag.lastIndex = m.index;
+      const tag = startTag.exec(html);
+      if (!tag) continue;
+      const from = m.index + tag[0].length;
+      endTag.lastIndex = from;
+      const end = endTag.exec(html);
+      const [bodyEnd, after] = end ? [end.index, end.index + end[0].length] : [html.length, html.length];
+      out += html.slice(at, m.index) + "<x-style" + tag[0].slice(6) + asText(html.slice(from, bodyEnd)) + "</x-style>";
+      at = scan.lastIndex = after;
+    }
+  }
+  return (out + html.slice(at)).replace(/<(\/?)style(?=[\s/>])/gi, "<$1x-style");
+}
 
 /** `html` read into a document that loads and runs nothing, a piece at a time: after each piece
  *  the open elements, the elements and the time are looked at, and a page that goes past any of
@@ -398,11 +504,8 @@ export const BOUNDS = {
 export function parse(html: string): Document {
   if (html.length > BOUNDS.out) throw new TooBig("long");
   // A `<style>` in a document, even one with no window, is read by the style parser at once, and
-  // that one crashes the renderer on a sheet that nests deep: so no style element is made. Each
-  // start and end tag is written as `<x-style>`, an element that means nothing, and its text is
-  // read later, by `cleanPage`, once `cssDepth` has looked at it. (Every `<style` is changed,
-  // wherever it stands: one in a comment or a value is then no longer one, which costs nothing.)
-  html = html.replace(/<(\/?)style(?=[\s/>])/gi, "<$1x-style");
+  // that one crashes the renderer on a sheet that nests deep: so no style element is made (`shield`).
+  html = shield(html);
   const doc = document.implementation.createHTMLDocument("");
   const start = performance.now();
   doc.open();
@@ -434,7 +537,7 @@ export function cleanPage(html: string, o: { head?: string; colour?: Colour; aut
   const src = parse(html);
   const out = document.implementation.createHTMLDocument("");
   out.head.replaceChildren();
-  const left = { n: 0 };
+  const left: { n: number; px?: number } = { n: 0 };
   // An inline style is looked at as written before the browser reads it (it parses it when `.style` is first used).
   const cssOf = (e: Element) => {
     const raw = e.getAttribute("style") ?? "";
@@ -475,7 +578,7 @@ export function cleanPage(html: string, o: { head?: string; colour?: Colour; aut
         if (tag === "svg") left.n++;
         continue;
       }
-      if ((tag === "td" || tag === "th") && ++cells > BOUNDS.cells) throw new TooBig("many");
+      if ((tag === "td" || tag === "th") && ++cells > BOUNDS.cells) throw new TooBig("cells");
       if (tag === "table" && tables >= BOUNDS.tables) throw new TooBig("deep");
       if (KEEP.has(tag)) {
         const made = out.createElement(tag);
