@@ -1936,10 +1936,24 @@ impl PlaceTab {
         r
     }
 
+    /// Whether Podman here is a remote client, asked once for this tab.
+    async fn is_remote(&self, place: &Place) -> Result<bool, String> {
+        let known = *self.remote.lock().unwrap();
+        if let Some(r) = known {
+            return Ok(r);
+        }
+        let done = self.runner.go(argv(place, &Action::Remote, None)?).await?;
+        let r = remote_of(&done.out, &done.err, done.code)?;
+        *self.remote.lock().unwrap() = Some(r);
+        Ok(r)
+    }
+
     /// A remote Podman whose list was made with no default connection (nothing named, `CONTAINER_HOST` or nothing): a default added since
     /// is where a plain `podman` goes now, so what was clicked in that list isn't sent (the page checks before a shell, logs or pin).
     async fn default_moved(&self, place: &Place, context: &str) -> Result<(), String> {
-        if context.is_empty() && self.place.context.is_empty() && place.engine == Engine::Podman && *self.remote.lock().unwrap() == Some(true) {
+        // (A tab that hasn't listed, a tool's own, doesn't know yet whether this Podman is a remote client: it asks, once, and a
+        // Podman that can't say isn't taken for a local one.)
+        if context.is_empty() && self.place.context.is_empty() && place.engine == Engine::Podman && self.is_remote(place).await? {
             let now = self.runner.go(argv(place, &Action::Context, None)?).await?;
             let now = connection_of(&now.out, &now.err, now.code)?;
             if !now.is_empty() {
@@ -2397,7 +2411,12 @@ pub fn details(text: &str) -> Result<String, String> {
 
 /// Whether an image reference carries a login (`user:pass@registry/x`, `https://…`): a digest (`@sha256:…`) isn't one.
 fn plain_image(s: &str) -> bool {
-    !s.contains("://") && s.match_indices('@').all(|(i, _)| s[i + 1..].starts_with("sha"))
+    !s.contains("://") && s.match_indices('@').all(|(i, _)| is_digest(&s[i + 1..]))
+}
+
+/// What follows an `@` in an image reference when it is a digest: `sha256:` or `sha512:` and at least eight hex digits.
+fn is_digest(rest: &str) -> bool {
+    rest.strip_prefix("sha256:").or_else(|| rest.strip_prefix("sha512:")).is_some_and(|h| h.chars().take_while(char::is_ascii_hexdigit).count() >= 8)
 }
 
 /// What a pod's JSON says that the engine made, by key (a person's words aren't here: commands, arguments, probes, messages,
@@ -2428,7 +2447,8 @@ fn hide_logins(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut word = String::new();
     let flush = |word: &mut String, out: &mut String| {
-        if let Some(at) = word.match_indices('@').find(|(i, _)| !word[i + 1..].starts_with("sha")).map(|(i, _)| i) {
+        // the last `@` that isn't a digest's: a password may hold an `@` of its own
+        if let Some((at, _)) = word.rmatch_indices('@').find(|(i, _)| !is_digest(&word[i + 1..])) {
             let from = word.find("://").map_or(0, |i| i + 3);
             if from <= at {
                 out.push_str(&word[..from]);
@@ -4338,7 +4358,10 @@ mod tests {
         for (said, gone) in [
             ("Pulling image \"user:s3cr3tlogin@registry.example.com/app:1\"", "s3cr3tlogin"),
             ("Failed to pull image \"https://u:p4ss@r.example/x\": rpc error", "p4ss"),
-            ("Back-off pulling image \"admin:hunter2@10.0.0.9:5000/team/app@sha256:abcd\"", "hunter2"),
+            ("Back-off pulling image \"admin:hunter2@10.0.0.9:5000/team/app@sha256:abcdef0123456789\"", "hunter2"),
+            ("Pulling image \"u:pwd9@shared-registry/app:1\"", "pwd9"),
+            ("Pulling image \"u:p4@ss9@host.example/app:1\"", "ss9"),
+            ("Pulling image \"u:p4@ss9@host.example/app:1\"", "p4@"),
         ] {
             let events = serde_json::json!({ "items": [{ "type": "Warning", "reason": "Failed", "message": said, "lastTimestamp": "2026-12-27T00:00:00Z" }] }).to_string();
             let d = kube_details(KUBE_POD, &probe_uid(), Ok(&events)).unwrap();
@@ -4347,6 +4370,9 @@ mod tests {
         }
         let events = serde_json::json!({ "items": [{ "type": "Normal", "reason": "Pulled", "message": "Container image \"busybox@sha256:73aaf0\" already present", "lastTimestamp": "2026-12-27T00:00:00Z" }] }).to_string();
         assert!(kube_details(KUBE_POD, &probe_uid(), Ok(&events)).unwrap().contains("busybox@sha256:73aaf0"), "a digest stays");
+        let events = serde_json::json!({ "items": [{ "type": "Normal", "reason": "Pulled", "message": "image \"app@sha512:0123456789abcdef\" and \"app@sha256:73aaf090f3d85aa3\"", "lastTimestamp": "2026-12-27T00:00:00Z" }] }).to_string();
+        let d = kube_details(KUBE_POD, &probe_uid(), Ok(&events)).unwrap();
+        assert!(d.contains("app@sha512:0123456789abcdef") && d.contains("app@sha256:73aaf090f3d85aa3"), "real digests stay: {d}");
     }
 
     /// A pod made again under its name (a StatefulSet's) between the list and the yes is another pod: nothing is done.

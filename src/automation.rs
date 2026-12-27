@@ -1016,6 +1016,10 @@ async fn containers_tool(handle: &AppHandle, tool: &str, args: &Value) -> Result
         }
         // The tab runs by the name: it has to be, still, the container (or service) that was asked about.
         let now = tab.0.list().await?;
+        // The list this tab makes now is of the context the person was asked about, or the tab isn't opened.
+        if now.context != context {
+            return Err(format!("the list is now read in {}, not in {} that the person was asked about, so nothing was opened. Look again with containers.", if now.context.is_empty() { "no context".into() } else { now.context.clone() }, if context.is_empty() { "no context".into() } else { context.clone() }));
+        }
         let same = if kube { c::find_pod(&now.items, &name, &namespace, &now.said).is_ok_and(|i| i.id == id) } else { c::find(&now.items, &name).is_some_and(|i| i.id == id) };
         if !same {
             return Err(gone(&name, &id));
@@ -3094,6 +3098,68 @@ mod tests {
         let said = call(&handle, &caller, "container", &args).await.unwrap_err();
         assert!(said.contains("read only"), "{said}");
         assert!(!dir.join("calls.log").exists(), "a program was started for a call the strictest rule refuses: {}", std::fs::read_to_string(dir.join("calls.log")).unwrap_or_default());
+        handle.state::<App>().store.lock().unwrap().sessions.retain(|s| !s.name.starts_with("xtm-ct8-"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The tool's own path has a tab of its own (nothing open serves the place), which has listed nothing: a Podman whose list was made with
+    /// no default connection (settled), with a default added before the action, is refused for a shell, logs, stop and restart, and no
+    /// `exec`, `logs`, `stop` or `restart` reaches the program. With no default added, and for a local Podman, the same calls go through.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)] // the lock is the point: no other test may lock the app meanwhile
+    async fn a_default_connection_added_before_a_tool_acts_refuses_it() {
+        use crate::agent_guard::{Answer, agent_answer, agent_questions};
+        use crate::config::{AgentRule, Engine, Portable};
+        let _one = crate::lock::TESTING.lock().unwrap();
+        let handle = crate::tests::app();
+        let dir = std::env::temp_dir().join(format!("xtm-ct8-podman-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("podman-ps.json"), include_bytes!("containers/samples/podman-ps.json")).unwrap();
+        let script = |remote: &str| format!("@echo off\r\necho %*>> \"%~dp0calls.log\"\r\nif \"%1\"==\"info\" (echo {remote}& exit /b 0)\r\nif \"%1\"==\"system\" (type \"%~dp0conns.json\"& exit /b 0)\r\nif \"%1\"==\"ps\" (type \"%~dp0podman-ps.json\"& exit /b 0)\r\nif \"%3\"==\"ps\" (type \"%~dp0podman-ps.json\"& exit /b 0)\r\nexit /b 0\r\n");
+        for (name, remote) in [("remote", "true"), ("local", "false")] {
+            std::fs::write(dir.join(format!("{name}.cmd")), script(remote)).unwrap();
+            let program = Portable::One(dir.join(format!("{name}.cmd")).to_string_lossy().into_owned());
+            let kind = Kind::Containers { engine: Engine::Podman, on: String::new(), context: String::new(), namespace: String::new(), program, shell: String::new(), pin: None, via: None };
+            handle.state::<App>().store.lock().unwrap().sessions.push(Session { id: format!("id-xtm-ct8-{name}"), agent_rule: AgentRule::Ask, ..Session::new(format!("xtm-ct8-{name}"), "", kind) });
+        }
+        let caller = Caller { who: "test".into(), hung_up: tokio::sync::watch::channel(false).1 };
+        let log = || std::fs::read_to_string(dir.join("calls.log")).unwrap_or_default();
+        let acted = |l: &str| l.lines().any(|x| ["exec ", "logs ", "stop ", "restart ", "start "].iter().any(|w| x.starts_with(w) || x.contains(&format!(" {w}"))));
+        for (name, add_default) in [("remote", true), ("remote", false), ("local", true)] {
+            for action in ["shell", "logs", "stop", "restart"] {
+                // (a shell or logs that isn't refused waits for a window that isn't here: only the refused ones are run)
+                if !(name == "remote" && add_default) && matches!(action, "shell" | "logs") {
+                    continue;
+                }
+                std::fs::write(dir.join("conns.json"), "[]").unwrap();
+                std::fs::remove_file(dir.join("calls.log")).ok();
+                let args = json!({ "session": format!("xtm-ct8-{name}"), "name": "solo", "action": action });
+                let (result, _) = tokio::join!(call(&handle, &caller, "container", &args), async {
+                    let until = Instant::now() + Duration::from_secs(10);
+                    loop {
+                        assert!(Instant::now() < until, "the person was never asked");
+                        if let Some(q) = agent_questions().iter().map(|q| serde_json::to_value(q).unwrap()).find(|q| q["tool"] == "container") {
+                            if add_default {
+                                std::fs::write(dir.join("conns.json"), "[{\"Name\":\"lab\",\"Default\":true}]").unwrap();
+                            }
+                            agent_answer(q["id"].as_u64().unwrap() as u32, Answer::Once);
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                });
+                if name == "remote" && add_default {
+                    let said = result.unwrap_err();
+                    assert!(said.contains("refresh") && said.contains("lab"), "{action}: {said}");
+                    assert!(!acted(&log()), "{action} reached the program: {}", log());
+                } else {
+                    // went through the check: a stop or restart runs
+                    assert!(result.is_ok() && acted(&log()), "{name} {add_default} {action}: {result:?} {}", log());
+                }
+            }
+        }
         handle.state::<App>().store.lock().unwrap().sessions.retain(|s| !s.name.starts_with("xtm-ct8-"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
