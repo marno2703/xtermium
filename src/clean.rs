@@ -398,6 +398,9 @@ impl Settings {
     pub fn sanitize(&mut self) {
         let d = Settings::default();
         self.ui_scale = finite(self.ui_scale, 0.8, 1.6, d.ui_scale);
+        if ![2, 4, 8].contains(&self.editor_tab) {
+            self.editor_tab = d.editor_tab;
+        }
         // Below 80% the desktop shows through enough to break up the window's own text: over a white
         // desktop the sidebar's text falls under 3:1 (2.7:1 at 70%, 1:1 at 30%).
         self.opacity = finite(self.opacity, 0.8, 1.0, d.opacity);

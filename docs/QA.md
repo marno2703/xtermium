@@ -291,6 +291,37 @@ Still to see:
   saved File session; two people typing in a shared editor tab at once overwrite each other; no
   undo across a reload; no line numbers or syntax colours.
 
+## Editor options (the … menu of an editor tab)
+
+Word wrap, tab size, indent guides, whitespace marks and scrolling past the end. Seen working on
+Windows 11 (WebView2) over DevTools: the layers' rows against the field's own layout in many
+cases (long words, trailing spaces, tabs, CJK, emoji, Arabic and Hebrew), after a resize, a zoom,
+a tab size change and a scrollbar coming; both themes; a second window following a change; the
+settings kept over a restart. Still to see:
+
+- WebKit on macOS and Linux (WebKitGTK): whether the field and the drawn rows break lines at the
+  same places with trailing spaces at a wrap point, emoji (ZWJ sequences), CJK and long words
+  with no space (`overflow-wrap: break-word`), and with a tab at a wrap point. The rows are
+  counted by the browser in a hidden element, so a difference would show as colours, numbers or
+  marks sitting on the wrong row.
+- Overlay scrollbars (macOS): the wrap width is the field's width minus its scrollbar; with an
+  overlay scrollbar that is the whole width, and nothing should shift when it shows.
+- The room at the end of a textarea for Scroll past end: WebView2 counts the bottom padding in
+  the scrollable height; WebKit may not, and the last line then doesn't reach the top.
+- Guides and marks at fractional scales (Settings › Appearance zoom, a 125% or 150% display):
+  the rows were seen aligned at 80%, 125% and 160% on Windows; the marks are gradients and the guides one-pixel
+  elements, which may blur on other systems.
+- Find's centring of a match in a wrapped line, and the caret staying in view while typing with
+  Scroll past end on: seen on Windows; WebKit scrolls a textarea to the caret by its own rules.
+- The keyboard after the menu closes: it goes back to the "…" button; not seen on macOS (focus
+  after a click on a button there) or with a screen reader.
+- An editor tab shared in a Terminal Co-op ring: the "…" button is in the shared tab's bar (the
+  guest sees their own options), but no ring has carried one.
+- A server's file: the button is in its bar (the same code as a file here), not opened over a
+  real server.
+- A very long file with wrap on near the 1 MB limit on slow computers: typing measured about
+  25 ms slower than with wrap off on a 750 KB file of short lines on this one.
+
 ## File transfer tabs
 
 Seen working on Windows 11 over the webview's DevTools: a File transfer session over SFTP
