@@ -959,7 +959,7 @@
   {/if}
   {#if showing && (hidden || openable)}
     <div class="note" role="status">
-      <span class="grow">{hidden ? _("Not shown: {n} pictures, styles or scripts.", { n: hidden }) : ""}</span>
+      <span class="grow">{hidden ? _("Pictures, styles and scripts left out: {n}", { n: hidden }) : ""}</span>
       {#if openable && unsaved}<span class="weak">{_("The browser shows the file as last saved.")}</span>{/if}
       {#if openable}<button class="flat" title={_("Opens the saved file in your browser, with its scripts.")} onclick={openPage}>{_("Open in browser")}</button>{/if}
     </div>

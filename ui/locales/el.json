@@ -1780,7 +1780,7 @@
   "Preview": "Προεπισκόπηση",
   "A file over 2 MB can't be previewed.": "Ένα αρχείο άνω των 2 MB δεν έχει προεπισκόπηση.",
   "Shows the file as a page. Scripts don't run and nothing is fetched.": "Δείχνει το αρχείο ως σελίδα. Τα σενάρια δεν εκτελούνται και τίποτα δεν φορτώνεται.",
-  "Not shown: {n} pictures, styles or scripts.": "Δεν εμφανίζονται (εικόνες, στυλ ή σενάρια): {n}",
+  "Pictures, styles and scripts left out: {n}": "Δεν εμφανίζονται (εικόνες, στυλ ή σενάρια): {n}",
   "The browser shows the file as last saved.": "Το πρόγραμμα περιήγησης δείχνει το αρχείο όπως αποθηκεύτηκε τελευταία φορά.",
   "Opens the saved file in your browser, with its scripts.": "Ανοίγει το αποθηκευμένο αρχείο στο πρόγραμμα περιήγησης, μαζί με τα σενάριά του.",
   "Open in browser": "Άνοιγμα στο πρόγραμμα περιήγησης",

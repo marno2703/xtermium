@@ -1780,7 +1780,7 @@
   "Preview": "Forhåndsvisning",
   "A file over 2 MB can't be previewed.": "En fil over 2 MB kan ikke forhåndsvises.",
   "Shows the file as a page. Scripts don't run and nothing is fetched.": "Viser filen som en side. Skript kjøres ikke, og ingenting hentes.",
-  "Not shown: {n} pictures, styles or scripts.": "Vises ikke: {n} bilder, stiler eller skript.",
+  "Pictures, styles and scripts left out: {n}": "Bilder, stiler og skript som ikke vises: {n}",
   "The browser shows the file as last saved.": "Nettleseren viser filen slik den sist ble lagret.",
   "Opens the saved file in your browser, with its scripts.": "Åpner den lagrede filen i nettleseren, med skriptene.",
   "Open in browser": "Åpne i nettleser",
