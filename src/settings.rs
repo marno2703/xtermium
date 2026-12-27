@@ -62,6 +62,22 @@ impl Quality {
     }
 }
 
+/// Reads the editor's tab size: 2, 4 or 8, and for any other number (a hand-edited or synced file
+/// can hold 300 or -1) 4, so such a value never makes the whole settings file unreadable.
+fn tab_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Number {
+        Int(i128),
+        Float(f64),
+    }
+    Ok(match Number::deserialize(d)? {
+        Number::Int(n @ (2 | 4 | 8)) => n as u8,
+        Number::Float(n) if [2.0, 4.0, 8.0].contains(&n) => n as u8,
+        _ => 4,
+    })
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -107,6 +123,7 @@ pub struct Settings {
     /// The file editor's own: a long line goes on in the next row.
     pub editor_wrap: bool,
     /// How wide a tab is drawn there: 2, 4 or 8 (`clean.rs` makes anything else 4).
+    #[serde(deserialize_with = "tab_size")]
     pub editor_tab: u8,
     /// Thin lines at each tab stop inside a line's indentation.
     pub editor_guides: bool,
@@ -843,6 +860,18 @@ mod tests {
             let mut s = Settings { editor_tab: given, ..Settings::default() };
             s.sanitize();
             assert_eq!(s.editor_tab, kept, "tab size {given}");
+        }
+    }
+
+    /// A tab size that is no number the editor offers, in a synced or hand-edited file (300, -1,
+    /// 2.5), must not fail the whole settings file: it reads as 4.
+    #[test]
+    fn any_number_is_a_tab_size() {
+        for (given, kept) in [("300", 4), ("-1", 4), ("2.5", 4), ("0", 4), ("8", 8), ("2", 2), ("9223372036854775807", 4)] {
+            let s: Settings = toml::from_str(&format!("editor_tab = {given}\nscrollback = 7\n")).unwrap_or_else(|e| panic!("{given}: {e}"));
+            assert_eq!((s.editor_tab, s.scrollback), (kept, 7), "toml {given}");
+            let s: Settings = serde_json::from_str(&format!("{{\"editor_tab\": {given}, \"scrollback\": 7}}")).unwrap_or_else(|e| panic!("{given}: {e}"));
+            assert_eq!((s.editor_tab, s.scrollback), (kept, 7), "json {given}");
         }
     }
 

@@ -226,6 +226,7 @@
   });
   /** Opens the find bar (App calls this for the focused tab), with its text selected. */
   export function find() {
+    opts = null;
     finding = true;
     tick().then(() => findInput?.select());
   }
@@ -278,16 +279,32 @@
   const lines = $derived(text.split("\n"));
   /** How far the field is scrolled, how tall it is and how tall a line in it is. */
   let [top, left, tall, lineHeight] = $state([0, 0, 0, 18]);
-  /** The field's width and height inside its scrollbars: what it wraps at and scrolls in. */
+  /** The field's width and height inside its scrollbars: what it wraps at and scrolls in. 0 wide:
+   *  the tab isn't shown (`display: none`), and nothing can be measured in it. */
   let [wide, high] = $state([0, 0]);
+  /** `wide`, once it has stayed the same for a couple of frames: the lines are measured at this
+   *  width, so dragging a pane's edge doesn't measure all of them at every step. */
+  let steady = $state(0);
+  let settling = 0;
   /** Counts the changes to where the lines are (the ruler took new text) and to how wide they are (a font came). */
   let [epoch, fonts] = $state([0, 0]);
   /** The field's width inside its scrollbar, as the layout has it: the sizes the page reports are
    *  whole pixels, and at a zoom of 80% the field is 1222.93 wide, where a line that just fits
    *  would break one way at 1223 and another at 1222.93. */
   const widthOf = (f: HTMLElement) => f.getBoundingClientRect().width - (f.offsetWidth - f.clientWidth);
+  /** The tab came back after being hidden: its scroll place is put back (`place`). */
+  let comeback = false;
   function measure() {
-    if (field) [wide, high] = [widthOf(field), field.clientHeight];
+    if (!field) return;
+    high = field.clientHeight;
+    const w = widthOf(field);
+    if (w === wide) return;
+    const was = wide;
+    wide = w;
+    cancelAnimationFrame(settling);
+    if (w <= 0) return;
+    if (was <= 0) [steady, comeback] = [w, true];
+    else settling = requestAnimationFrame(() => (settling = requestAnimationFrame(() => (steady = wide))));
   }
   function scrolled() {
     if (!field) return;
@@ -297,19 +314,31 @@
   }
   // A whole number of pixels, which the field and the lines drawn under it then share (`--line`):
   // two layers that each rounded 18.2 px their own way would drift apart down a long file.
-  $effect(() => {
+  function readLine() {
     const around = field?.closest(".editor");
     if (around) lineHeight = Math.round(parseFloat(getComputedStyle(around).lineHeight)) || 18;
-  });
+  }
+  /** A sample of the editor's font, in a box of its own: it changes size when the font or its size
+   *  does (a custom.css, a font setting), which the field's own box doesn't show. A wide character
+   *  and an emoji come from the fallback fonts, whose widths are the font's to change as well. */
+  let sample: HTMLSpanElement | undefined = $state();
   // The field's size changes with the pane, and a font that comes late changes every width.
   $effect(() => {
     if (!field) return;
+    readLine();
     const watch = new ResizeObserver(measure);
     watch.observe(field);
     measure();
-    const later = () => fonts++;
+    let first = true;
+    const typeface = new ResizeObserver(() => {
+      if (first) return void (first = false);
+      readLine();
+      fonts++;
+    });
+    if (sample) typeface.observe(sample);
+    const later = () => (readLine(), fonts++);
     document.fonts.addEventListener("loadingdone", later);
-    return () => (watch.disconnect(), document.fonts.removeEventListener("loadingdone", later));
+    return () => (watch.disconnect(), typeface.disconnect(), document.fonts.removeEventListener("loadingdone", later));
   });
 
   let ruler: HTMLDivElement | undefined = $state();
@@ -318,7 +347,7 @@
   let shown: string[] = [];
   let rowsOf: number[] = [];
   let before = new Int32Array(1);
-  let [measuredWide, measuredTab, measuredFonts] = [-1, -1, -1];
+  let [measuredWide, measuredTab, measuredFonts, measuredLine] = [-1, -1, -1, -1];
   /** The most lines that are measured on their own: more are measured with all the others. */
   const FEW = 2000;
   /** How many rows each of `part`'s lines takes at the ruler's width: laid out there, a block for
@@ -337,16 +366,20 @@
   // size or font measures them all.
   $effect(() => {
     if (!ruler) return;
-    const [now, w, t, f] = [lines, wide, tab, fonts, wrapped];
+    const [now, w, t, f, h] = [lines, steady, tab, fonts, lineHeight, wrapped, wide];
     untrack(() => {
+      // (After the lines are measured, below: the field is then put where it was.)
+      if (comeback || restore !== null) tick().then(place);
       if (!wrapped) {
         if (shown.length) [shown, rowsOf, before] = [[], [], new Int32Array(1)];
         return;
       }
+      // A tab that isn't shown has no size to measure at: that waits for it to come back.
+      if (wide <= 0 || w <= 0) return;
       // Set here, not in the markup: that may land after this runs, and the lines would be
       // measured at the old width.
       Object.assign(ruler!.style, { width: `${w}px`, tabSize: String(t) });
-      const same = w === measuredWide && t === measuredTab && f === measuredFonts && shown.length > 0;
+      const same = w === measuredWide && t === measuredTab && f === measuredFonts && h === measuredLine && shown.length > 0;
       let [p, s] = [0, 0];
       if (same) {
         const most = Math.min(shown.length, now.length);
@@ -357,7 +390,7 @@
       const [gone, came] = [shown.length - p - s, now.length - p - s];
       if (!same || gone > FEW || came > FEW) rowsOf = measureRows(now);
       else rowsOf = [...rowsOf.slice(0, p), ...measureRows(now.slice(p, p + came)), ...rowsOf.slice(rowsOf.length - s)];
-      [shown, measuredWide, measuredTab, measuredFonts] = [now, w, t, f];
+      [shown, measuredWide, measuredTab, measuredFonts, measuredLine] = [now, w, t, f, h];
       before = new Int32Array(rowsOf.length + 1);
       for (let i = 0; i < rowsOf.length; i++) before[i + 1] = before[i] + rowsOf[i];
       epoch++;
@@ -380,37 +413,44 @@
     ruler.replaceChildren();
     return startOf(line) + row * lineHeight;
   }
-  // The line at the top is kept through a change of wrapping, which changes how tall everything is.
-  let [topLine, wasWrapped] = [0, false];
+  // The line at the top is kept through a change of wrapping or of tab size, which change how tall
+  // everything is, also when it changes while the tab is hidden: the line waits (`restore`) until
+  // the tab is shown and measured again. `place` puts the field there.
+  let [wasWrapped, wasTab, restore] = [false, 4, null as number | null];
   $effect.pre(() => {
-    const now = wrapped;
+    const [now, size] = [wrapped, tab];
     untrack(() => {
-      if (now === wasWrapped) return;
-      wasWrapped = now;
-      const keep = topLine;
-      tick().then(() => {
-        if (!field) return;
-        field.scrollTop = startOf(keep);
-        if (now) field.scrollLeft = 0;
-        scrolled();
-      });
+      if (now === wasWrapped && size === wasTab) return;
+      // (The places of the lines are still those of the way the field was laid out.)
+      if (restore === null) restore = wasWrapped && before.length > 1 ? lineAt((i) => before[i] * lineHeight, lines.length, top) : Math.floor(top / lineHeight);
+      [wasWrapped, wasTab] = [now, size];
+      tick().then(place);
     });
   });
+  function place() {
+    if (!field || wide <= 0 || (wrapped && !shown.length)) return;
+    if (restore !== null) {
+      field.scrollTop = startOf(restore);
+      if (wrapped) field.scrollLeft = 0;
+    } else if (comeback) field.scrollTop = top;
+    [restore, comeback] = [null, false];
+    scrolled();
+  }
   // The state each line starts in (highlight.ts `paint`), as far down as was needed so far. A
   // change keeps what's above the first line that differs, so typing at the end of a long file
   // doesn't read it all again.
   let states: string[] = [""];
   let seen: string[] = [];
   let seenLang: Lang = "";
-  /** What a line without a language is drawn with: no more than a minified file's first
-   *  thousands of characters are made into marks. */
-  const PLAIN = 2000;
+  /** The most characters of a line that get marks, and of all the lines drawn at once: a minified
+   *  file is one line of megabytes, and each mark is an element of its own. */
+  const MARKS_ROW = 1000;
+  const MARKS_VIEW = 12000;
   type Row = { n: number; h: number; guides: number[]; spans: [cls: string, text: string, kind?: string][] };
   const view = $derived.by(() => {
     void epoch;
     const n = lines.length;
     const at = wrapped ? lineAt(startOf, n, top) : Math.floor(top / lineHeight);
-    topLine = at;
     const first = Math.max(0, at - 8);
     const last = Math.min(n, (wrapped ? lineAt(startOf, n, top + tall) + 1 : Math.ceil((top + tall) / lineHeight)) + 8);
     const rows: Row[] = [];
@@ -428,14 +468,17 @@
       [seen, seenLang] = [lines, lang];
       for (let i = states.length - 1; i < first; i++) states[i + 1] = paint(lang, lines[i], states[i])[1];
     }
+    let room = MARKS_VIEW;
     for (let i = first; i < last; i++) {
+      const limit = marksOn ? Math.min(MARKS_ROW, room) : 0;
       let spans: [string, string][];
       if (lang) {
         const [made, next] = paint(lang, lines[i], states[i]);
         states[i + 1] = next;
         spans = made;
-      } else spans = marksOn ? [["", lines[i].slice(0, PLAIN)]] : []; // (guides alone need no text)
-      rows.push({ n: i, h: numbers[i - first].h, guides: guidesOn ? guideColumns(lines[i], tab) : [], spans: marksOn ? marked(spans) : spans });
+      } else spans = limit ? [["", lines[i].slice(0, limit)]] : []; // (guides alone need no text)
+      room -= Math.min(lines[i].length, limit);
+      rows.push({ n: i, h: numbers[i - first].h, guides: guidesOn ? guideColumns(lines[i], tab) : [], spans: limit ? marked(spans, limit) : spans });
     }
     return { first, last, rows, y, numbers, drawing };
   });
@@ -444,11 +487,11 @@
   let opts = $state<{ x: number; y: number } | null>(null);
   type Flag = "editor_wrap" | "editor_guides" | "editor_marks" | "editor_past_end";
   const flip = (k: Flag) => app.settings && (app.settings[k] = !app.settings[k]);
-  /** A menu's room: its right edge under the button's, which is at the bar's end. */
+  /** Opens under the button, as the sidebar's order menu does: `menu()` moves it back inside the window. */
   function openOptions(e: MouseEvent) {
     e.stopPropagation();
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    opts = opts ? null : { x: document.documentElement.dir === "rtl" ? r.right : Math.max(4, r.right - 190), y: r.bottom + 3 };
+    opts = opts ? null : { x: document.documentElement.dir === "rtl" ? r.left : r.right, y: r.bottom + 3 };
   }
 
   /** Escape was the last key in the text: the next Tab moves on to the next control, as anywhere
@@ -676,8 +719,9 @@
       <div class="code" bind:clientHeight={tall}>
         <!-- Lines laid out as the field lays them out, to count their rows: never seen. -->
         <div class="ruler" aria-hidden="true" bind:this={ruler}></div>
+        <span class="sample" aria-hidden="true" bind:this={sample}>0000000000汉😀</span>
         {#if view.drawing}
-          <div class="paint" class:wrap={wrapped} class:ghost={!lang} aria-hidden="true" style:width={wrapped ? `${wide}px` : null}>
+          <div class="paint" class:wrap={wrapped} class:ghost={!lang} aria-hidden="true" style:width={wrapped ? `${steady}px` : null}>
             <div style:transform="translate({-left}px, {view.y - top}px)">
               {#each view.rows as r (r.n)}<div style:height={wrapped ? `${r.h}px` : null}>{#each r.guides as g (g)}<i class="guide" style:left="{g}ch"></i>{/each}{#each r.spans as [cls, run, kind], i (i)}<span class="{cls} {kind ? `ws ws-${kind}` : ''}">{run}</span>{/each}</div>{/each}
             </div>
@@ -876,6 +920,13 @@
     overflow-wrap: break-word;
     text-align: left;
     unicode-bidi: normal;
+  }
+  .sample {
+    position: absolute;
+    display: inline-block;
+    visibility: hidden;
+    pointer-events: none;
+    white-space: pre;
   }
   .ruler :global(div) {
     min-height: var(--line);

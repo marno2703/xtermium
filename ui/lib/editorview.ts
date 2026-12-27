@@ -15,21 +15,27 @@ export function tabSize(n: unknown): TabSize {
 export const WRAP_LIMIT = 1024 * 1024;
 export const canWrap = (length: number) => length <= WRAP_LIMIT;
 
-/** How many columns the spaces and tabs at the start of `line` take; a tab goes on to the next
- *  tab stop, as the field draws it. */
-export function indentWidth(line: string, tab: number): number {
+/** Guides are drawn in the first this many columns of a line only: 512 columns is a screen of 4K
+ *  in a small font, so none that could be seen is left out, and a line of a million spaces gets
+ *  a few hundred guides rather than a few hundred thousand. */
+export const MAX_COLUMNS = 512;
+
+/** How many columns the spaces and tabs at the start of `line` take, counted up to `limit`; a tab
+ *  goes on to the next tab stop, as the field draws it. */
+export function indentWidth(line: string, tab: number, limit = Infinity): number {
   let col = 0;
-  for (let i = 0; i < line.length; i++) {
+  for (let i = 0; i < line.length && col < limit; i++) {
     if (line[i] === " ") col++;
     else if (line[i] === "\t") col += tab - (col % tab);
     else break;
   }
-  return col;
+  return Math.min(col, limit);
 }
 
-/** The columns where a guide is drawn: each tab stop inside the line's indentation, from 0. */
+/** The columns where a guide is drawn: each tab stop inside the line's indentation, from 0, up to
+ *  `MAX_COLUMNS`. */
 export function guideColumns(line: string, tab: number): number[] {
-  const width = indentWidth(line, tab);
+  const width = indentWidth(line, tab, MAX_COLUMNS);
   const out: number[] = [];
   for (let c = 0; c < width; c += tab) out.push(c);
   return out;

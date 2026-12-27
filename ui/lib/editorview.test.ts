@@ -2,7 +2,7 @@
 // which line a scroll position falls in.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { canWrap, guideColumns, indentWidth, lineAt, marked, pieces, tabSize, WRAP_LIMIT } from "./editorview.ts";
+import { canWrap, guideColumns, MAX_COLUMNS, indentWidth, lineAt, marked, pieces, tabSize, WRAP_LIMIT } from "./editorview.ts";
 
 test("only 2, 4 and 8 are tab sizes; anything else is 4", () => {
   for (const n of [2, 4, 8]) assert.equal(tabSize(n), n);
@@ -71,4 +71,17 @@ test("marks cut runs at spaces and tabs, and stop after the limit", () => {
   assert.equal(long.map((p) => p[1]).join(""), "a b c d e f");
   assert.ok(long.slice(0, -1).every((p) => p[1].length <= 1 || !p[2]));
   assert.equal(long.at(-1)?.[2], "");
+});
+
+test("a very long indent gets no more guides than a screen could show, and is not read past them", () => {
+  const huge = " ".repeat(1_000_000) + "x";
+  for (const tab of [2, 4, 8]) {
+    const g = guideColumns(huge, tab);
+    assert.equal(g.length, MAX_COLUMNS / tab);
+    assert.equal(g.at(-1), MAX_COLUMNS - tab);
+  }
+  assert.deepEqual(guideColumns("\t".repeat(1_000_000), 8).length, MAX_COLUMNS / 8);
+  // the width of a long indent is only read as far as asked
+  assert.equal(indentWidth(huge, 4, 20), 20);
+  assert.equal(indentWidth("  x", 4, 20), 2);
 });
