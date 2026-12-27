@@ -1805,5 +1805,12 @@
   "empty shows every namespace": "tomt viser alle navnerom",
   "bash, then sh": "bash, deretter sh",
   "Another program works too, such as nerdctl or oc. A sudo in front of it has to work without asking for a password.": "Et annet program går også, for eksempel nerdctl eller oc. En sudo foran må fungere uten å be om passord.",
-  "Pinned container: {name}": "Festet konteiner: {name}"
+  "Pinned container: {name}": "Festet konteiner: {name}",
+  "A transfer is still running. It stops if you go on.": "En overføring pågår fortsatt. Den stoppes hvis du fortsetter.",
+  "{n} transfers are running or waiting. They stop if you go on.": "{n} overføringer pågår eller venter. De stoppes hvis du fortsetter.",
+  "{name} is being written straight over a file that was already there. If it stops now, that file stays half written and its old contents are gone.": "{name} skrives rett over en fil som allerede fantes. Stoppes den nå, blir filen halvskrevet og det gamle innholdet er borte.",
+  "Reconnect {name}?": "Koble til {name} på nytt?",
+  "Ctrl+right-click for xtermium's menu: put back, close": "Ctrl+høyreklikk for xtermiums meny: legg tilbake, lukk",
+  "Stop anyway": "Stopp likevel",
+  "Let it finish": "La den bli ferdig"
 }

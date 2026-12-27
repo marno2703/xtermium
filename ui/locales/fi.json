@@ -1805,5 +1805,12 @@
   "empty shows every namespace": "tyhjä näyttää kaikki nimiavaruudet",
   "bash, then sh": "bash, sitten sh",
   "Another program works too, such as nerdctl or oc. A sudo in front of it has to work without asking for a password.": "Myös toinen ohjelma käy, esimerkiksi nerdctl tai oc. Sen edessä olevan sudon on toimittava kysymättä salasanaa.",
-  "Pinned container: {name}": "Kiinnitetty kontti: {name}"
+  "Pinned container: {name}": "Kiinnitetty kontti: {name}",
+  "A transfer is still running. It stops if you go on.": "Siirto on yhä käynnissä. Se pysähtyy, jos jatkat.",
+  "{n} transfers are running or waiting. They stop if you go on.": "{n} siirtoa on käynnissä tai odottaa. Ne pysähtyvät, jos jatkat.",
+  "{name} is being written straight over a file that was already there. If it stops now, that file stays half written and its old contents are gone.": "{name} kirjoitetaan suoraan jo olemassa olevan tiedoston päälle. Jos se pysäytetään nyt, tiedosto jää puoliksi kirjoitetuksi ja sen vanha sisältö katoaa.",
+  "Reconnect {name}?": "Yhdistetäänkö {name} uudelleen?",
+  "Ctrl+right-click for xtermium's menu: put back, close": "Ctrl+hiiren oikea xtermiumin valikkoon: palauta, sulje",
+  "Stop anyway": "Pysäytä silti",
+  "Let it finish": "Anna valmistua"
 }

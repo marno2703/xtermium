@@ -1,7 +1,8 @@
 <script lang="ts">
   // A terminal, RDP or File transfer tab moved to a window of its own (App.svelte `detach`): just the tab, its
   // connection carried over. Right-click for its menu (Ctrl+right-click on a remote desktop, whose
-  // right button is the desktop's); closing the window puts it back.
+  // right button is the desktop's, and on a File transfer tab, whose right button is its file menu's);
+  // closing the window puts it back.
   import { invoke } from "@tauri-apps/api/core";
   import { emitTo, listen } from "@tauri-apps/api/event";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -16,6 +17,7 @@
   import { menu } from "./menu";
   import { app, lock } from "./state.svelte";
   import LockScreen from "./LockScreen.svelte";
+  import Modal from "./Modal.svelte";
   import Rdp from "./Rdp.svelte";
   import Terminal from "./Terminal.svelte";
   import TitleBar from "./TitleBar.svelte";
@@ -33,8 +35,8 @@
   /** A File transfer tab: two columns of files, no terminal. */
   const transfer = tab.session.kind.type === "files";
   /** A remote desktop's window says once how to reach the menu. */
-  let hint = $state(desktop);
-  if (desktop) setTimeout(() => (hint = false), 5000);
+  let hint = $state(desktop || transfer);
+  if (desktop || transfer) setTimeout(() => (hint = false), 5000);
   let ctx = $state<{ x: number; y: number } | null>(null);
   let systemDark = $state(matchMedia("(prefers-color-scheme: dark)").matches);
   matchMedia("(prefers-color-scheme: dark)").addEventListener("change", (e) => (systemDark = e.matches));
@@ -66,8 +68,17 @@
     view?.release();
     emitTo("main", "reattach", { id: tab.id, zoom });
   }
-  /** Ends the tab (the main window drops it and closes this window). */
-  const close = () => emitTo("main", "detached-close", tab.id);
+  /** Ends the tab (the main window drops it and closes this window). A File transfer tab with
+   *  transfers running asks first, here, where the person is. */
+  const end = () => emitTo("main", "detached-close", tab.id);
+  /** What ran when closing was asked: a transfer that ends meanwhile doesn't change the question. */
+  let stopping = $state<{ n: number; over: string } | null>(null);
+  async function close() {
+    if (!transfer) return end();
+    const [n, over] = await invoke<[number, string]>("files_working", { id: tab.id });
+    if (n) stopping = { n, over };
+    else end();
+  }
   const paste = () =>
     desktop
       ? invoke("rdp_input", { id: tab.id, ev: { t: "paste" } })
@@ -86,9 +97,10 @@
   }
 
   /** The right button opens the menu instead of reaching the terminal (no right-click paste here);
-   *  on a remote desktop, Ctrl+right-click does, and the right button alone is the desktop's. */
+   *  on a remote desktop or a File transfer tab, Ctrl+right-click does, and the right button alone is
+   *  the desktop's, or the file list's menu. */
   function pointer(e: PointerEvent) {
-    if (e.button !== 2 || (desktop && !e.ctrlKey)) return;
+    if (e.button !== 2 || ((desktop || transfer) && !e.ctrlKey)) return;
     hint = false;
     e.preventDefault();
     e.stopPropagation();
@@ -99,7 +111,8 @@
 <svelte:window onkeydowncapture={keydown} onclick={() => (ctx = null)} />
 
 {#if ready}
-  <div class="detached" onpointerdowncapture={pointer} onpointerupcapture={pointer} role="presentation">
+  <!-- (The list's menu opens on the contextmenu that follows a right button: the window's own menu has that one to itself.) -->
+  <div class="detached" onpointerdowncapture={pointer} onpointerupcapture={pointer} oncontextmenucapture={(e) => transfer && e.ctrlKey && (e.preventDefault(), e.stopPropagation())} role="presentation">
     {#if transfer}
       <FilesTab bind:this={view} session={tab.session} attach={tab.id} active onid={() => {}} onfocus={() => {}} />
     {:else if desktop}
@@ -119,7 +132,7 @@
         onzoom={(scope, by) => (scope === "tab" ? (zoom = zoomed(zoom, by)) : emitTo("main", "font-step", by))}
       />
     {/if}
-    {#if hint}<div class="hint" role="status"><Keys bare text={_("Ctrl+right-click for xtermium's menu: put back, paste, close")} /></div>{/if}
+    {#if hint}<div class="hint" role="status"><Keys bare text={transfer ? _("Ctrl+right-click for xtermium's menu: put back, close") : _("Ctrl+right-click for xtermium's menu: put back, paste, close")} /></div>{/if}
   </div>
   {#if ctx}
     <div class="menu" {@attach menu(() => (ctx = null), ctx.x, ctx.y)}>
@@ -128,6 +141,23 @@
       <button onclick={close}><Icon name="x" />{_("Close tab")}</button>
     </div>
   {/if}
+{/if}
+{#if stopping}
+  {@const s = stopping}
+  <Modal title={_("Close {name}?", { name: title })} width={377} onclose={() => (stopping = null)}>
+    <p>
+      {s.over
+        ? _("{name} is being written straight over a file that was already there. If it stops now, that file stays half written and its old contents are gone.", { name: s.over })
+        : s.n === 1
+          ? _("A transfer is still running. It stops if you go on.")
+          : _("{n} transfers are running or waiting. They stop if you go on.", { n: s.n })}
+    </p>
+    <div class="row">
+      <!-- Enter lets it be when that can't be undone (a file written over); else it does the obvious thing, as Close tab does. -->
+      <button class="primary danger" {@attach (el) => void (!s.over && el.focus())} onclick={end}>{s.over ? _("Stop anyway") : _("Close tab")}</button>
+      <button {@attach (el) => void (s.over && el.focus())} onclick={() => (stopping = null)}>{s.over ? _("Let it finish") : _("Cancel")}</button>
+    </div>
+  </Modal>
 {/if}
 <TitleBar title={lock.locked ? "" : title} />
 <LockScreen />

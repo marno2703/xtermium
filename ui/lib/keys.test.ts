@@ -35,6 +35,7 @@ test("every language shows the keys the English does", () => {
     "Type a command on the start screen and press Enter to run it in a shell",
     "R reconnects; Return, Esc, Backspace or Ctrl+C close the tab",
     "Ctrl+right-click for xtermium's menu: put back, paste, close",
+    "Ctrl+right-click for xtermium's menu: put back, close",
     "Search only these; pick again for everything. Tab and Shift+Tab step through the filters.",
     "Click a shortcut, then press the new keys. Backspace removes it, Escape keeps it as it was.",
     "Use ⌘, ⌃, ⌥ or a function key (F1–F12).",

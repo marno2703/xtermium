@@ -81,10 +81,28 @@ pub fn place(endpoint: &str, _region: &str, bucket: &str) -> Option<(String, u16
             let b = parse_endpoint(e).ok()?;
             let port = b.port.unwrap_or(if b.https { 443 } else { 80 });
             // s3.amazonaws.com, s3.eu-west-1.amazonaws.com, s3-eu-west-1.amazonaws.com, dualstack…
-            if b.host.starts_with("s3") && b.host.ends_with(".amazonaws.com") { ("s3.amazonaws.com".into(), port) } else { (b.host, port) }
+            if b.host.starts_with("s3") && b.host.ends_with(".amazonaws.com") {
+                ("s3.amazonaws.com".into(), port)
+            } else if let Some(named) = bucket_host(&b.host).filter(|n| bucket.is_empty() || n == bucket) {
+                // A bucket's own address typed as the server: the bucket it names is the place.
+                return Some((format!("{named}@s3.amazonaws.com"), port));
+            } else {
+                (b.host, port)
+            }
         }
     };
     Some(if bucket.is_empty() { (host, port) } else { (format!("{bucket}@{host}"), port) })
+}
+
+/// The bucket in a virtual-hosted address of Amazon S3 (`logs.s3.amazonaws.com`, `logs.s3.eu-west-1.amazonaws.com`,
+/// `logs.s3-eu-west-1.amazonaws.com`): the labels before the service's own, which a name with dots has several of.
+// ponytail: only the usual regions (`xx-xxxx-1`); `us-gov-west-1` and the dualstack names stay as the host, and
+// the rule for the bucket doesn't hold for them. Written out when it is felt.
+fn bucket_host(host: &str) -> Option<String> {
+    let labels: Vec<&str> = host.strip_suffix(".amazonaws.com")?.split('.').collect();
+    let service = |l: &str| l == "s3" || l.strip_prefix("s3-").is_some_and(|r| r.split('-').count() == 3 && r.ends_with(|c: char| c.is_ascii_digit()));
+    let at = labels.iter().position(|l| service(l))?;
+    (at > 0).then(|| labels[..at].join("."))
 }
 
 /// What a listing holds: a file or a folder (a prefix).
@@ -1340,13 +1358,23 @@ mod tests {
 
     #[test]
     fn places_are_one_whatever_the_style() {
-        let at = |endpoint, region, bucket| place(endpoint, region, bucket);
+        let at = |endpoint: &str, region: &str, bucket: &str| place(endpoint, region, bucket);
         let aws = Some(("logs@s3.amazonaws.com".to_string(), 443));
         assert_eq!(at("", "eu-west-1", "logs"), aws);
         assert_eq!(at("", "", "logs"), aws);
         assert_eq!(at("https://s3.amazonaws.com", "", "logs"), aws);
         assert_eq!(at("https://s3.eu-central-1.amazonaws.com/", "x", "logs"), aws);
         assert_eq!(at("", "", ""), Some(("s3.amazonaws.com".into(), 443)));
+        // A bucket's own address typed as the server is the same place as the bucket (named, or not).
+        for host in ["logs.s3.amazonaws.com", "logs.s3.eu-west-1.amazonaws.com", "logs.s3-eu-west-1.amazonaws.com"] {
+            assert_eq!(at(&format!("https://{host}"), "", ""), aws, "{host}");
+            assert_eq!(at(&format!("https://{host}"), "", "logs"), aws, "{host}");
+        }
+        assert_eq!(at("https://my.logs.s3.amazonaws.com", "", ""), Some(("my.logs@s3.amazonaws.com".into(), 443)));
+        // Another bucket named beside it, or a host that is not a bucket's, stays as it is written.
+        assert_eq!(at("https://logs.s3.amazonaws.com", "", "other"), Some(("other@logs.s3.amazonaws.com".into(), 443)));
+        assert_eq!(at("https://s3.amazonaws.com", "", ""), Some(("s3.amazonaws.com".into(), 443)));
+        assert_eq!(at("https://logs.example.amazonaws.com", "", ""), Some(("logs.example.amazonaws.com".into(), 443)));
         assert_eq!(at("http://MinIO.lan:9000", "", "my.bucket"), Some(("my.bucket@minio.lan".into(), 9000)));
         assert_eq!(at("http://[::1]:3900", "", "b"), Some(("b@[::1]".into(), 3900)));
         assert_eq!(at("minio.lan", "", ""), Some(("minio.lan".into(), 443)));

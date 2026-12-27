@@ -71,7 +71,8 @@
     else if (k.type === "files") {
       const c = login(k.credential);
       add(_("How"), { sftp: "SFTP", s3: "S3", ftp: "FTP" }[k.how]);
-      add(_("User"), c ? _("{user} (shared login “{name}”)", { user: c.user, name: c.name }) : k.user || _("asked when connecting"));
+      // (An S3 key's ID is what a shared login or the session holds as its user.)
+      add(k.how === "s3" ? _("Access key ID") : _("User"), c ? _("{user} (shared login “{name}”)", { user: c.user, name: c.name }) : k.user || _("asked when connecting"));
       if (k.how === "s3") {
         add(_("Bucket"), k.bucket || _("all your buckets"));
         add(_("Server"), k.endpoint || _("Amazon S3"));

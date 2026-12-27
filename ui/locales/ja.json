@@ -1805,5 +1805,12 @@
   "empty shows every namespace": "空欄なら全ネームスペースを表示",
   "bash, then sh": "bash、なければ sh",
   "Another program works too, such as nerdctl or oc. A sudo in front of it has to work without asking for a password.": "nerdctl や oc など、別のプログラムも使えます。前に付ける sudo は、パスワードを聞かれずに動く必要があります。",
-  "Pinned container: {name}": "ピン留めしたコンテナー: {name}"
+  "Pinned container: {name}": "ピン留めしたコンテナー: {name}",
+  "A transfer is still running. It stops if you go on.": "転送がまだ実行中です。続けると停止します。",
+  "{n} transfers are running or waiting. They stop if you go on.": "{n} 件の転送が実行中または待機中です。続けると停止します。",
+  "{name} is being written straight over a file that was already there. If it stops now, that file stays half written and its old contents are gone.": "{name} は、すでにあるファイルの上に直接書き込まれています。今止めると、そのファイルは書きかけのままになり、元の内容は失われます。",
+  "Reconnect {name}?": "{name} を再接続しますか?",
+  "Ctrl+right-click for xtermium's menu: put back, close": "Ctrl+右クリックで xtermium のメニュー: 戻す、閉じる",
+  "Stop anyway": "それでも停止",
+  "Let it finish": "終わらせる"
 }

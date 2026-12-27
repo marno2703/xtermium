@@ -241,8 +241,8 @@
   });
   /** The picked names in the list's order. */
   const chosen = () => names.filter((n) => picked.chosen.has(n));
-  /** How many rows are picked. */
-  export const count = () => picked.chosen.size;
+  /** How many rows are picked that can be taken somewhere (none among the drives, shares or buckets). */
+  export const count = () => (bare ? 0 : picked.chosen.size);
   /** The one picked file an editor tab can open: not a folder, and not from the list of shares. */
   const editable = $derived.by(() => {
     if (!onedit || shares || drives || picked.chosen.size !== 1) return "";
@@ -281,7 +281,8 @@
   export function send() {
     const of = chosen();
     const to = other === undefined ? undefined : folders.get(other);
-    if (!of.length || other === undefined) return;
+    // The same guard Cut, Copy, a drag and Delete have: nothing is taken from the list of drives, shares or buckets.
+    if (!of.length || other === undefined || bare) return;
     if (!to) return void problem(_("Open a folder on the other side first."));
     arrive({ op: "paste", tab: other, from: tab, to, cut: false, paths: paths(here, of), clash: [] });
   }
@@ -417,6 +418,8 @@
     {#if !snap || !snap.connected}
       {#if snap?.error}
         <div class="error" role="alert">{snap.error}</div>
+        <!-- A server column of a File transfer tab that couldn't connect (a refused login, a question said no to) connects again from here. -->
+        {#if other !== undefined && !local}<div class="row"><button onclick={() => invoke("files_open", { id: tab }).catch(failed)}><Icon name="refresh" />{_("Try again")}</button></div>{/if}
         {#if onreauth}<div class="row"><button onclick={onreauth}>{_("Use another account")}</button></div>{/if}
       {:else}
         <div class="row"><Icon name="loader-alt" spin /> {how === "sftp" ? _("opening SFTP…") : how === "local" ? _("opening…") : _("connecting…")}</div>

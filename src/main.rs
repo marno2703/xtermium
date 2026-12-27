@@ -1686,6 +1686,9 @@ fn text_tab_unsaved(app: State<App>, id: u32, unsaved: bool) {
     }
 }
 
+/// The windows asked whether to stop their transfers by quitting, and that said yes.
+static WORKING_ASKED: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
+
 /// A window with unsaved editor tabs (`only`: that one, if it has any), for the question before
 /// they'd be lost.
 pub(crate) fn unsaved_in(handle: &AppHandle, only: Option<&str>) -> Option<String> {
@@ -1694,10 +1697,36 @@ pub(crate) fn unsaved_in(handle: &AppHandle, only: Option<&str>) -> Option<Strin
     texts.values().filter(|t| t.unsaved && !t.asked && only.is_none_or(|l| l == t.window)).map(|t| t.window.clone()).min()
 }
 
+/// A window (`only`: that one) with a File transfer that runs, for the question before quitting
+/// stops it (a window that hands its tabs over doesn't stop them). Takes the windows' list of tabs
+/// (`wins::tabs_in`), so it is never asked while that is held.
+pub(crate) fn working_in(handle: &AppHandle, only: Option<&str>) -> Option<String> {
+    let app = handle.state::<App>();
+    let busy = |id: &u32| file_columns(&app, *id).iter().any(files::Browser::working);
+    wins::tabs_in(only).into_iter().filter(|(l, ids)| !WORKING_ASKED.lock().unwrap().contains(l) && ids.iter().any(busy)).map(|(l, _)| l).min()
+}
+
+/// What running transfers a File transfer tab has (`files::Browser::running`), added over its two
+/// columns: how many, and the file written over one that was there. The page asks it for a tab in
+/// a window of its own, which no page here shows.
+#[tauri::command]
+fn files_working(app: State<App>, id: u32) -> (usize, String) {
+    file_columns(&app, id).iter().map(files::Browser::running).fold((0, String::new()), |(n, over), (m, o)| (n + m, if over.is_empty() { o } else { over }))
+}
+
+/// The two columns of the File transfer tab `id` (none for any other tab).
+fn file_columns(app: &App, id: u32) -> Vec<files::Browser> {
+    let tabs = app.tabs.lock().unwrap();
+    match tabs.get(&id) {
+        Some(Tab::Files(t)) => t.files.iter().cloned().chain(tabs.get(&t.local).and_then(|c| if let Tab::Local(b) = c { Some(b.clone()) } else { None })).collect(),
+        _ => vec![],
+    }
+}
+
 /// Quits, unless an editor tab has changes that aren't saved: its window comes up and asks
 /// (App.svelte `unsaved-close`), and `unsaved_go` comes back here.
 pub(crate) fn quit(handle: &AppHandle) {
-    match unsaved_in(handle, None) {
+    match unsaved_in(handle, None).into_iter().chain(working_in(handle, None)).min() {
         Some(window) => {
             if let Some(w) = handle.get_window(&window) {
                 let _ = w.show();
@@ -1716,6 +1745,8 @@ pub(crate) fn quit(handle: &AppHandle) {
 fn unsaved_go(app: State<App>, handle: AppHandle, window: tauri::Window, exit: bool) {
     let label = window.label().to_string();
     app.texts.lock().unwrap().values_mut().filter(|t| t.window == label).for_each(|t| t.asked = true);
+    // Quitting stops the transfers as a Stop does (`RunEvent::Exit`), once this has been said yes to.
+    WORKING_ASKED.lock().unwrap().insert(label);
     if exit {
         quit(&handle);
     } else {
@@ -1726,6 +1757,7 @@ fn unsaved_go(app: State<App>, handle: AppHandle, window: tauri::Window, exit: b
 /// "Keep editing": the close or quit is off, and what was answered for other windows with it.
 #[tauri::command]
 fn unsaved_keep(app: State<App>) {
+    WORKING_ASKED.lock().unwrap().clear();
     app.texts.lock().unwrap().values_mut().for_each(|t| t.asked = false);
 }
 
@@ -2182,6 +2214,8 @@ fn close_tab(app: State<App>, handle: AppHandle, id: u32) {
         };
         (tab, column)
     };
+    // What its file panels still do ends (a File transfer tab's two columns, or the panel beside a tab).
+    tab.iter().chain(column.iter()).for_each(end_files);
     // A tab shared with a Terminal Co-op ring stops being shared.
     coop::forget(id);
     // Nor does it keep the keyboard (an RDP tab's Windows keys).
@@ -2192,6 +2226,21 @@ fn close_tab(app: State<App>, handle: AppHandle, id: u32) {
     }
     // Shuts the backend down, off the UI thread: a stuck session must not freeze the window.
     std::thread::spawn(move || drop((tab, column)));
+}
+
+/// Ends what the file panels of `tab` are doing: their jobs as a Stop does, a connection being
+/// opened and its question (`files::Browser::close`). For a tab that is going away.
+fn end_files(tab: &Tab) {
+    let panel = match tab {
+        Tab::Term(t) => t.files.as_ref(),
+        Tab::Rdp(t) => t.files.as_ref(),
+        Tab::Vnc(t) => t.files.as_ref(),
+        Tab::Files(t) => t.files.as_ref(),
+        Tab::Local(b) => Some(b),
+    };
+    if let Some(b) = panel {
+        b.close();
+    }
 }
 
 /// A window with xtermium's own title bar (ui/lib/TitleBar.svelte) instead of the system's, so it
@@ -3022,6 +3071,7 @@ fn main() {
             containers_tab_close,
             containers_list,
             containers_do,
+            files_working,
             files_local,
             tunnel_start,
             tunnel_stop,
@@ -3084,6 +3134,8 @@ fn main() {
                 // give those background threads a moment before the process goes away.
                 let tabs = std::mem::take(&mut *h.state::<App>().tabs.lock().unwrap());
                 if !tabs.is_empty() {
+                    // Transfers stop as a Stop stops them: their half files are cleaned up within this moment.
+                    tabs.values().for_each(end_files);
                     drop(tabs);
                     std::thread::sleep(std::time::Duration::from_millis(600));
                 }
@@ -3317,6 +3369,98 @@ pub(crate) mod tests {
         assert_eq!(store.lock().unwrap()["b/site"], b"file");
         files_tab_close(state(), handle.clone(), ids.id);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Closing a File transfer tab ends what it was doing, as a Stop does: the download that runs is
+    /// cleaned up, what waited in the queue never starts, a connection being opened is given up and
+    /// the question it waited on is taken away. Nothing is left running with nothing to watch it.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closing_a_files_tab_ends_its_jobs_its_opening_and_its_question() {
+        use super::*;
+        use crate::ftp::tests::{stub, Opts};
+        use files::Cmd;
+        let handle = app();
+        let state = || handle.state::<App>();
+        // A slow download (about three seconds), with a delete behind it.
+        let size = 8 << 20;
+        let lines = vec![format!("-rw-r--r-- 1 u g {size} Jan  5 12:01 a.bin"), "-rw-r--r-- 1 u g 1 Jan  5 12:01 b.txt".to_string()];
+        let s = stub(Opts { list_lines: lines, retr_len: size, retr_pause: std::time::Duration::from_millis(25), ..Default::default() }).await;
+        config::plain_allow(&format!("127.0.0.1:{}", s.port)).unwrap();
+        let dir = config::dir().join("files-tab-close-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = config::Endpoint { host: "127.0.0.1".into(), port: s.port, credential: "files-test".into(), ..Default::default() };
+        let kind = Kind::Files { how: config::FilesHow::Ftp, target, jump: None, endpoint: String::new(), region: String::new(), bucket: String::new(), path_style: false, tls: config::FtpTls::None, start: String::new(), local: dir.to_string_lossy().to_string().into() };
+        let ids = super::files_tab(state(), handle.clone(), Session::new("ftp close test", "", kind)).unwrap();
+        shown(ids.id, |s| s["connected"] == true).await;
+        files(state(), ids.id, Cmd::Download { paths: vec!["/a.bin".into()], to: Some(dir.to_string_lossy().into_owned()) }).unwrap();
+        let busy = || std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().ends_with(".part"));
+        until("the download started", busy).await;
+        // (Queued once the first has its turn: two tasks started together may take theirs in either order.)
+        files(state(), ids.id, Cmd::Delete { paths: vec!["/b.txt".into()] }).unwrap();
+        files_tab_close(state(), handle.clone(), ids.id);
+        // Longer than it needs to end, and than the rest of the download would have taken.
+        tokio::time::sleep(std::time::Duration::from_millis(4500)).await;
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert!(left.is_empty(), "the download went on, or left half a file: {left:?}");
+        assert_eq!(s.said("DELE"), 0, "the delete behind it started");
+        assert_eq!(s.said("RETR"), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Nothing on this computer's column is downloaded: a file there is where it is, and "opening" or
+    /// "downloading" it would only copy it into Downloads (or another folder here).
+    #[cfg(any(windows, target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn this_computers_column_downloads_nothing() {
+        use super::*;
+        use files::Cmd;
+        let handle = app();
+        let port = crate::ssh::tests::echo_server(russh::Preferred::DEFAULT).await;
+        let dir = config::dir().join("files-tab-local-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let name = format!("xt-local-open-{}.txt", std::process::id());
+        std::fs::write(dir.join(&name), "here").unwrap();
+        let at = dir.to_string_lossy().into_owned();
+        let (id, local) = open_files_tab(&handle, port, "/", &at, config::AgentRule::Default);
+        let state = || handle.state::<App>();
+        shown(local, |s| s["cwd"] == at.as_str()).await;
+        let file = dir.join(&name).to_string_lossy().into_owned();
+        files(state(), local, Cmd::Open { path: file.clone() }).unwrap();
+        files(state(), local, Cmd::Download { paths: vec![file], to: Some(dir.join("sub").to_string_lossy().into_owned()) }).unwrap();
+        let said = shown(local, |s| s["error"].as_str().is_some_and(|e| e.contains("on this computer already"))).await;
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        let downloads = directories::UserDirs::new().and_then(|d| d.download_dir().map(|p| p.join(&name)));
+        if let Some(copy) = downloads.as_ref().filter(|p| p.exists()) {
+            let _ = std::fs::remove_file(copy);
+            panic!("the file was copied into Downloads");
+        }
+        assert!(std::fs::read_dir(dir.join("sub")).unwrap().next().is_none(), "a copy came into the folder: {said}");
+        files_tab_close(state(), handle.clone(), id);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A column still connecting asks its question (a password, a certificate) and waits; closed, it
+    /// gives up, and nothing waits for the answer any more, which is how the page lets it go.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closing_a_column_that_is_still_connecting_takes_its_question_away() {
+        let handle = app();
+        let (prompt, asked) = crate::prompt::Prompter::new();
+        let b = crate::files::Browser::new(
+            async move {
+                let _ = prompt.ask("Password", "Password for x:".into(), true).await;
+                Ok(crate::files::Fs::Local)
+            },
+            handle,
+            4_000_000,
+        );
+        let question = tokio::task::spawn_blocking(move || asked.recv_timeout(std::time::Duration::from_secs(10)).unwrap()).await.unwrap();
+        assert!(!question.reply.is_closed(), "somebody waits for the answer");
+        b.close();
+        until("nobody waits for the answer any more", || question.reply.is_closed()).await;
     }
 
     /// A Files tab over SFTP: each column opens in its folder, a paste between them uploads or

@@ -426,33 +426,40 @@ pub(crate) fn asked_session(store: &Store, args: &Value) -> Result<(Session, boo
         let address = text("address").ok_or("give a session, a shell, a url or an address")?;
         // Not repeated: it is a password.
         if holds_password(address) {
-            return Err("an address can't hold a password, and a ':' before an '@' is taken for one: leave it out, and the person is asked for it when xtermium connects".into());
+            return Err("an address can't hold a password, and a ':' before an '@' is taken for one, and so is a '%' in a File transfer address's user: leave it out, and the person is asked for it when xtermium connects".into());
         }
         quick_connect(address).ok_or("not an address xtermium can connect to")?
     };
     Ok((session, false))
 }
 
-/// Whether `q` is a File transfer address (`sftp://`, `ftp://`, `s3://`, or the word and a space) with a
-/// password in it. Fails closed: a ':' before the last '@' is one, whatever it holds (a '/', an '@', a
-/// space, a '%'), so `ftp://me:pa/ss@host` is. A port before an '@' in a folder (`sftp://host:2222/a@b`)
-/// is taken for one too, and refused in the same words.
+/// Whether `q`, whatever kind of address (`ssh://`, `sftp://`, a word and a space, or none), has a password
+/// in it. Fails closed: a ':' before the last '@' is one, whatever it holds (a '/', an '@', a space, a
+/// '%'), so `ftp://me:pa/ss@host` and `ssh://me:pw@host` are (the older kinds read the latter as a user
+/// named `me:pw`, and `open` would have shown it in its question). A File transfer address's user holding
+/// a '%' is one too: `ftp://me%3Apw@host` may be a colon, written so. A port before an '@' in a folder
+/// (`sftp://host:2222/a@b`) is taken for one as well, and refused in the same words.
 pub(crate) fn holds_password(q: &str) -> bool {
-    static WORD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^\s*(?:sftp|ftp|s3)(?:://|\s+)").unwrap());
-    WORD.find(q).is_some_and(|w| colon_before_last_at(&q[w.end()..]))
+    static WORD: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^\s*(?:([a-z][a-z0-9+.-]*)://|((?:sftp|ftp|s3|ssh|rdp|telnet|vnc))\s+)").unwrap());
+    let (rest, files) = match WORD.captures(q) {
+        Some(c) => {
+            let word = c.get(1).or_else(|| c.get(2)).map_or("", |w| w.as_str()).to_lowercase();
+            (&q[c.get(0).map_or(0, |w| w.end())..], matches!(word.as_str(), "sftp" | "ftp" | "s3"))
+        }
+        None => (q, false),
+    };
+    // (The user is what stands before the first '@', if nothing there is a folder's '/'.)
+    colon_before_last_at(rest) || (files && rest.split_once('@').is_some_and(|(user, _)| !user.contains('/') && user.contains('%')))
 }
 
 fn colon_before_last_at(rest: &str) -> bool {
     rest.rfind('@').is_some_and(|i| rest[..i].contains(':'))
 }
 
-/// An address as the activity log may write it: as typed, unless a ':' stands before its last '@',
-/// which may be a password (any scheme: `ssh://me:pw@host` is read as a user "me:pw", but isn't written).
+/// An address as the activity log may write it: as typed, unless it holds a password (`holds_password`).
 pub(crate) fn address_for_log(q: &str) -> String {
-    static WORD: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^\s*(?:[a-z][a-z0-9+.-]*://|(?:sftp|ftp|s3|ssh|rdp|telnet|vnc)\s+)").unwrap());
-    let rest = WORD.find(q).map_or(q, |w| &q[w.end()..]);
-    if colon_before_last_at(rest) { "(address withheld)".into() } else { q.into() }
+    if holds_password(q) { "(address withheld)".into() } else { q.into() }
 }
 
 /// A File transfer session for `sftp://me@host:2222/folder`, `ftp://host` or `s3://bucket/prefix` (or
@@ -2337,9 +2344,25 @@ mod tests {
             assert!(asked_session(&store, &json!({ "address": q })).is_ok(), "{q}");
             assert_eq!(address_for_log(q), q);
         }
-        // An old address with one is parsed as ever, but the log doesn't write it.
-        assert!(!holds_password("ssh://me:hunter2@web1") && !address_for_log("ssh://me:hunter2@web1").contains("hunter2"));
-        assert!(!address_for_log("me:hunter2@web1").contains("hunter2"));
+        // The older kinds too (they read `me:hunter2` as a user, and the question would show it), written with
+        // a scheme, a word, or neither: refused without being repeated, and the log has nothing of it.
+        for q in ["ssh://me:hunter2@web1", "rdp://me:hunter2@dc1:3389", "telnet me:hunter2@sw1", "vnc://me:hunter2@kiosk", "me:hunter2@web1", "ssh me:hunter2@web1:2222"] {
+            assert!(holds_password(q), "{q}");
+            let Err(said) = asked_session(&store, &json!({ "address": q })) else { panic!("{q} was taken") };
+            assert!(said.contains("password") && !said.contains("hunter2"), "{q}: {said}");
+            assert!(!address_for_log(q).contains("hunter2") && !crate::agent_log::summed_up("open", &json!({ "address": q })).contains("hunter2"), "{q}");
+        }
+        // A '%' in a File transfer address's user may be a ':' written so (`%3A`): refused the same way. Elsewhere in it, or
+        // in the older kinds' addresses, it is just a character.
+        for q in ["ftp://me%3Apw@host", "ftp://me%3apw@host:2121/x", "sftp://me%40corp%3Apw@web1", "s3://k%3As@bucket", "sftp me%3Apw@web1"] {
+            assert!(holds_password(q), "{q}");
+            let Err(said) = asked_session(&store, &json!({ "address": q })) else { panic!("{q} was taken") };
+            assert!(said.contains("password") && !said.contains("pw"), "{q}: {said}");
+            assert!(!address_for_log(q).contains("pw"), "{q}");
+        }
+        for q in ["sftp://host/a%20b@c", "ftp://host/dir%3Apw@x", "ssh://me%40corp@web1", "ftp://files.example/a%3Ab"] {
+            assert!(!holds_password(q), "{q}");
+        }
         let s = asked_session(&store, &json!({ "address": "ftp://me@files.example/in" })).unwrap();
         assert!(!s.1, "it's no saved session");
         // Kept as a session the way an address tab is (`session_save` with what the tab was opened as), it's
