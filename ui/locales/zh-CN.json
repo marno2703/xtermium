@@ -1788,5 +1788,12 @@
   "Preview of {name}": "{name} 的预览",
   "Open this link?": "打开此链接？",
   "The file links to this address. It opens outside xtermium.": "文件链接到此地址。它会在 xtermium 之外打开。",
-  "Open HTML and Markdown as preview": "将 HTML 和 Markdown 作为预览打开"
+  "Open HTML and Markdown as preview": "将 HTML 和 Markdown 作为预览打开",
+  "This file is nested too deeply to preview.": "此文件嵌套过深，无法预览。",
+  "This file has too many elements to preview.": "此文件元素过多，无法预览。",
+  "This file takes too long to preview.": "此文件预览耗时过长。",
+  "This file is too long to preview.": "此文件过长，无法预览。",
+  "Site": "站点",
+  "Writes to": "写信给",
+  "The text before @ is a user name, not the site.": "@ 前面的部分是用户名，不是站点。"
 }

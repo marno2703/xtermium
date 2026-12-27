@@ -1788,5 +1788,12 @@
   "Preview of {name}": "Vista previa de {name}",
   "Open this link?": "¿Abrir este enlace?",
   "The file links to this address. It opens outside xtermium.": "El archivo enlaza a esta dirección. Se abre fuera de xtermium.",
-  "Open HTML and Markdown as preview": "Abrir HTML y Markdown como vista previa"
+  "Open HTML and Markdown as preview": "Abrir HTML y Markdown como vista previa",
+  "This file is nested too deeply to preview.": "Este archivo tiene un anidamiento demasiado profundo para una vista previa.",
+  "This file has too many elements to preview.": "Este archivo tiene demasiados elementos para una vista previa.",
+  "This file takes too long to preview.": "La vista previa de este archivo tarda demasiado.",
+  "This file is too long to preview.": "Este archivo es demasiado largo para una vista previa.",
+  "Site": "Sitio",
+  "Writes to": "Escribe a",
+  "The text before @ is a user name, not the site.": "Lo que va antes de @ es un nombre de usuario, no el sitio."
 }

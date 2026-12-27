@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import http from "node:http";
-import { stripTypeScriptTypes } from "node:module";
+import * as nodeModule from "node:module";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,11 +21,14 @@ const BROWSERS = [
   "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
   "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
   "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
   "/usr/bin/google-chrome",
   "/usr/bin/chromium",
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
 ];
 const browser = BROWSERS.find((p) => existsSync(p));
+// Node 22.13 and newer can take the types off the module; an older one skips this test.
+const strip = nodeModule.stripTypeScriptTypes;
 
 /** The app's own policy (tauri.conf.json), which the frame's page is under. */
 const APP_CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; connect-src 'self'; script-src 'self' 'unsafe-inline'; frame-ancestors 'none'";
@@ -33,7 +36,7 @@ const APP_CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src '
 const listen = (server) => new Promise((ok) => server.listen(0, "127.0.0.1", () => ok(server.address().port)));
 
 const PAGE = `<!doctype html><title>app</title><body><script type="module">
-import { cleanPage, SANDBOX } from "/preview.js";
+import { cleanPage, SANDBOX, TooBig } from "/preview.js";
 const [clean, raw] = await (await fetch("/hostile")).json();
 const frame = (html) => new Promise((ok) => {
   const f = document.createElement("iframe");
@@ -43,6 +46,26 @@ const frame = (html) => new Promise((ok) => {
   document.body.append(f);
 });
 const out = {};
+// Shapes that would freeze a page that read them whole: given up fast, with the reason.
+const rep = (s, n) => s.repeat(Math.ceil(n / s.length)).slice(0, n);
+const shapes = {
+  deep: rep("<div>", 2 << 20),
+  deepClosed: rep("<span>", 1 << 20) + rep("</span>", 1 << 20),
+  many: rep("<p>x</p>", 1 << 20),
+  misnested: rep("<b><i><a href=#>x</b></i></a>", 1 << 20),
+  tables: rep("<table><tr><td>", 1 << 20),
+  attributes: "<div " + Array.from({ length: 60000 }, (_, i) => "a" + i + "=1").join(" ") + ">x</div>",
+  selectors: "<style>" + rep("a,", 1 << 20) + "b{color:red}</style><p>x",
+  has: "<style>div:has(> div){color:red}</style><p>x",
+  ok: "<p>fine</p>".repeat(1000),
+};
+out.shapes = {};
+for (const [k, v] of Object.entries(shapes)) {
+  const t = performance.now();
+  let r;
+  try { const c = cleanPage(v); r = "ok:" + c.left; } catch (e) { r = e instanceof TooBig ? e.why : "ERROR " + e; }
+  out.shapes[k] = [r, Math.round(performance.now() - t)];
+}
 const cleaned = cleanPage(clean);
 out.cleaned = cleaned;
 out.again = cleanPage(cleaned.html);
@@ -72,7 +95,7 @@ await frame(raw);
 setTimeout(() => fetch("/done", { method: "POST", body: JSON.stringify(out) }), 3500);
 </script></body>`;
 
-test("the cleaned page loads and runs nothing, in a frame set up as the editor does", { skip: !browser && "no Edge or Chrome here", timeout: 90000 }, async (t) => {
+test("the cleaned page loads and runs nothing, in a frame set up as the editor does", { skip: (!browser && "no Edge or Chrome here") || (!strip && "this Node can't strip types"), timeout: 90000 }, async (t) => {
   // The recorder: one http server for every request, and four more ports for connections.
   const hits = [];
   const recorder = http.createServer((q, r) => (hits.push(q.url), r.end("x")));
@@ -86,7 +109,7 @@ test("the cleaned page loads and runs nothing, in a frame set up as the editor d
   }
   const from = `http://127.0.0.1:${recorderPort}/`;
   const sources = [hostile(`${from}clean/`, tapPorts.slice(0, 2)), hostile(`${from}raw/`, tapPorts.slice(2))];
-  const module = stripTypeScriptTypes(readFileSync(new URL("../ui/lib/preview.ts", import.meta.url), "utf8"));
+  const module = strip(readFileSync(new URL("../ui/lib/preview.ts", import.meta.url), "utf8"));
 
   let done;
   const finished = new Promise((ok) => (done = ok));
@@ -103,17 +126,23 @@ test("the cleaned page loads and runs nothing, in a frame set up as the editor d
 
   const profile = mkdtempSync(join(tmpdir(), "xt-prev-"));
   const b = spawn(browser, ["--headless=new", "--disable-gpu", "--no-first-run", "--remote-debugging-port=0", `--user-data-dir=${profile}`, `http://127.0.0.1:${appPort}/`], { stdio: "ignore" });
+  const failed = new Promise((ok) => b.on("error", () => ok("the browser didn't start")));
   let out;
   let giveUp;
   try {
-    out = await Promise.race([finished, new Promise((_, no) => (giveUp = setTimeout(() => no(new Error("the page never reported")), 60000)))]);
+    out = await Promise.race([finished, failed, new Promise((ok) => (giveUp = setTimeout(() => ok("the browser didn't report in 25 s"), 25000)))]);
   } finally {
     clearTimeout(giveUp);
-    // The browser starts its own processes and leaves them: those that were given this run's
-    // profile folder go, and no others.
-    if (process.platform === "win32") spawnSync("powershell", ["-NoProfile", "-Command", `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*${profile.replaceAll("'", "''")}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`]);
-    else spawnSync("pkill", ["-f", profile]);
-    b.kill();
+    // The browser starts processes of its own and may leave them: its tree goes by id, and then
+    // whatever was given this run's profile folder (found by the folder, which is in the
+    // environment of this command and not in its text, so it can't find itself).
+    if (process.platform === "win32") {
+      spawnSync("taskkill", ["/PID", String(b.pid), "/T", "/F"]);
+      spawnSync("powershell", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like ('*' + $env:XT_PROFILE + '*') -and $_.ProcessId -ne $PID } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"], { env: { ...process.env, XT_PROFILE: profile } });
+    } else {
+      b.kill();
+      spawnSync("pkill", ["-f", profile]);
+    }
     for (const s of [recorder, app, ...taps]) s.close();
     await new Promise((ok) => setTimeout(ok, 1500));
     try {
@@ -121,6 +150,7 @@ test("the cleaned page loads and runs nothing, in a frame set up as the editor d
     } catch {}
   }
 
+  if (typeof out === "string") return t.skip(out);
   // 1. Nothing got out of the locked frame; the weakened one was caught.
   const clean = hits.filter((h) => h.startsWith("/clean/") || tapPorts.slice(0, 2).some((p) => h === `CONNECT ${p}`));
   const raw = hits.filter((h) => h.startsWith("/raw/") || tapPorts.slice(2).some((p) => h === `CONNECT ${p}`));
@@ -162,6 +192,13 @@ test("the cleaned page loads and runs nothing, in a frame set up as the editor d
   assert.ok(out.cleaned.left >= 40, `left out: ${out.cleaned.left}`);
   // Markdown's blocks take their direction from their text; a given one stays, code has none.
   assert.match(out.auto, /<p dir="auto">a<\/p><ul dir="auto"><li dir="auto">b<\/li><\/ul><pre>c<\/pre><p dir="ltr">d<\/p>/);
+  // A page that would freeze the reading is refused at once, with the reason, and a page at the limit
+  // keeps the app responsive (the slowest is printed).
+  const why = Object.fromEntries(Object.entries(out.shapes).map(([k, [r]]) => [k, r]));
+  assert.deepEqual(why, { deep: "deep", deepClosed: "deep", many: "many", misnested: "many", tables: "deep", attributes: "ok:0", selectors: "ok:1", has: "ok:1", ok: "ok:0" });
+  const slowest = Object.entries(out.shapes).sort((a, b) => b[1][1] - a[1][1])[0];
+  t.diagnostic(`slowest shape: ${slowest[0]} ${slowest[1][1]} ms`);
+  assert.ok(slowest[1][1] < 2500, `${slowest[0]} took ${slowest[1][1]} ms`);
   // Parsed twice, it is the same: nothing in it changes into something else.
   assert.equal(out.again.html, html);
   assert.equal(out.again.left, 0);

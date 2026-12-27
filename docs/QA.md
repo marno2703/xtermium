@@ -358,8 +358,15 @@ on disk while previewed, the 2 MB limit and the setting after a restart. Still t
   code is in the system's mono there (Cascadia or Consolas), not JetBrains Mono.
 - Inline `<svg>` and `<math>` in a page are left out (counted), forms' controls too (a task list's
   boxes stay, unchangeable). A page built by its scripts looks empty or half done.
-- A page over a few hundred kilobytes: the cleaning runs on the page's own thread a moment after
-  the typing stops; measured only on a 2 MB file of short lines on a fast computer.
+- A file that would freeze the reading is refused with the reason ("nested too deeply", "too many
+  elements", "takes too long", "too long"), the Text button staying: the page is read into an inert
+  document a piece at a time and given up past 200 open elements, 100,000 elements or half a second
+  (`BOUNDS` in `ui/lib/preview.ts`), and Markdown that nests more than 100 blocks is refused in the
+  backend. Seen on Windows (debug build) with 2 MB files of `>`, `<div>`, misnested `<b><i><a>`,
+  tables in tables, 60,000 attributes on a tag, a megabyte of selectors, `:has()` over 90,000
+  elements, 2 MB of comments: the worst the app stalled was about 1 s (comments), a 90,000-element
+  page that is shown took 0.2 s. Not measured on a slow computer or WebKit, whose parser may be
+  quadratic elsewhere.
 
 ## Bug hunt of 2026-12-26
 

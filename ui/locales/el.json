@@ -1788,5 +1788,12 @@
   "Preview of {name}": "Προεπισκόπηση του {name}",
   "Open this link?": "Να ανοίξει αυτός ο σύνδεσμος;",
   "The file links to this address. It opens outside xtermium.": "Το αρχείο παραπέμπει σε αυτή τη διεύθυνση. Ανοίγει έξω από το xtermium.",
-  "Open HTML and Markdown as preview": "Άνοιγμα HTML και Markdown ως προεπισκόπηση"
+  "Open HTML and Markdown as preview": "Άνοιγμα HTML και Markdown ως προεπισκόπηση",
+  "This file is nested too deeply to preview.": "Αυτό το αρχείο έχει πολύ βαθιά εμφωλευμένα στοιχεία για προεπισκόπηση.",
+  "This file has too many elements to preview.": "Αυτό το αρχείο έχει πάρα πολλά στοιχεία για προεπισκόπηση.",
+  "This file takes too long to preview.": "Η προεπισκόπηση αυτού του αρχείου διαρκεί πολύ.",
+  "This file is too long to preview.": "Αυτό το αρχείο είναι πολύ μεγάλο για προεπισκόπηση.",
+  "Site": "Ιστότοπος",
+  "Writes to": "Γράφει σε",
+  "The text before @ is a user name, not the site.": "Το κείμενο πριν από το @ είναι όνομα χρήστη, όχι ο ιστότοπος."
 }

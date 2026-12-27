@@ -1788,5 +1788,12 @@
   "Preview of {name}": "Tiedoston {name} esikatselu",
   "Open this link?": "Avataanko tämä linkki?",
   "The file links to this address. It opens outside xtermium.": "Tiedosto linkittää tähän osoitteeseen. Se avautuu xtermiumin ulkopuolella.",
-  "Open HTML and Markdown as preview": "Avaa HTML ja Markdown esikatseluna"
+  "Open HTML and Markdown as preview": "Avaa HTML ja Markdown esikatseluna",
+  "This file is nested too deeply to preview.": "Tiedosto on sisäkkäin liian syvällä esikatselua varten.",
+  "This file has too many elements to preview.": "Tiedostossa on liian monta elementtiä esikatselua varten.",
+  "This file takes too long to preview.": "Tiedoston esikatselu kestää liian kauan.",
+  "This file is too long to preview.": "Tiedosto on liian pitkä esikatselua varten.",
+  "Site": "Sivusto",
+  "Writes to": "Kirjoittaa osoitteeseen",
+  "The text before @ is a user name, not the site.": "Ennen @-merkkiä oleva teksti on käyttäjänimi, ei sivusto."
 }

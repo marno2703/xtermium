@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
-import { attributeOf, cleanStyle, dataImage, declarationOk, declarations, hrefOf, isPage, lt, markdownCss, placeOf, POLICY, previewable, SANDBOX, valueOk } from "./preview.ts";
+import { aboutLink, attributeOf, cleanStyle, dataImage, declarationOk, declarations, hrefOf, isPage, lt, markdownCss, placeOf, POLICY, previewable, SANDBOX, valueOk } from "./preview.ts";
 
 const PIC = "data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=";
 
@@ -45,6 +45,8 @@ test("only a place in the page, http, https and mailto are links", () => {
   for (const bad of ["javascript:alert(1)", " JaVaScRiPt:alert(1)", "java\tscript:alert(1)", "data:text/html,x", "file:///C:/x.bat", "vbscript:x", "ftp://a.example/", "tel:1", "other.html", "/x", "//a.example/", "\\\\host\\x", "", "#a\u0000b"]) {
     assert.equal(hrefOf(bad), null, JSON.stringify(bad));
   }
+  // A mail that names an attachment isn't a link.
+  for (const bad of ["mailto:a@b.example?attach=C:/x", "mailto:a@b.example?Attachment=x", "MAILTO:a@b.example?subject=x&attachments=y"]) assert.equal(hrefOf(bad), null, bad);
   assert.equal(placeOf("#a%20b"), "a b");
   assert.equal(placeOf("#%E0%A4%A"), "%E0%A4%A");
 });
@@ -154,4 +156,12 @@ test("markdown's style takes the app's colours and loads nothing", () => {
   const css = markdownCss({ dark: true, fg: "rgb(1, 1, 1)", weak: "rgb(2, 2, 2)", line: "rgb(3, 3, 3)", raised: "rgb(4, 4, 4)", gold: "rgb(5, 5, 5)", ui: "Segoe UI", mono: "Consolas", syntax: { k: "rgb(9, 9, 9)" } });
   for (const want of ["color:rgb(1, 1, 1)", "color-scheme:dark", "overflow-wrap:anywhere", "overflow-x:auto", ".hl-k{color:rgb(9, 9, 9)}"]) assert.ok(css.includes(want), want);
   assert.doesNotMatch(css, /url\(|@import|<|expression/);
+});
+
+test("the question about a link names the site as the browser will read it", () => {
+  assert.deepEqual(aboutLink("https://google.com@evil.example/x"), { mail: false, where: "evil.example", user: true });
+  assert.deepEqual(aboutLink("https://user:pw@a.example:8443/"), { mail: false, where: "a.example:8443", user: true });
+  assert.deepEqual(aboutLink("https://a.example/"), { mail: false, where: "a.example", user: false });
+  assert.deepEqual(aboutLink(hrefOf("https://bücher.example/")!), { mail: false, where: "xn--bcher-kva.example", user: false });
+  assert.deepEqual(aboutLink("mailto:me%40a.example@b.example?subject=x"), { mail: true, where: "me@a.example@b.example", user: false });
 });

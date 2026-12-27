@@ -45,7 +45,23 @@ export function hrefOf(raw: string): string | null {
   } catch {
     return null;
   }
-  return ["http:", "https:", "mailto:"].includes(u.protocol) ? u.href : null;
+  if (u.protocol === "mailto:") return /attach/i.test(u.href) ? null : u.href;
+  return ["http:", "https:"].includes(u.protocol) ? u.href : null;
+}
+
+/** What a link's question says besides the address: for the web, the site (what comes after any
+ *  `name@`, so `https://google.com@evil.com` is read as evil.com), and whether the address starts
+ *  with a user name; for mail, who it writes to. */
+export function aboutLink(href: string): { mail: boolean; where: string; user: boolean } {
+  const u = new URL(href);
+  if (u.protocol === "mailto:") {
+    let to = u.pathname;
+    try {
+      to = decodeURIComponent(to);
+    } catch {}
+    return { mail: true, where: to, user: false };
+  }
+  return { mail: false, where: u.host, user: !!(u.username || u.password) };
 }
 
 /** The id a `#place` link names, as the page's elements spell it. */
@@ -256,6 +272,44 @@ export function attributeOf(tag: string, name: string, value: string, left: { n:
 
 // ---- the page ----
 
+/** Why a file isn't previewed though it is small enough: what a page may nest, hold and cost. The
+ *  browser's own parser is quadratic on some shapes (20 KB of `>` in Markdown, 200 KB of unclosed
+ *  `<div>`), and it would hold the whole app while it is at it. */
+export type Why = "deep" | "many" | "slow" | "long";
+export class TooBig extends Error {
+  why: Why;
+  constructor(why: Why) {
+    super(why);
+    this.why = why;
+  }
+}
+/** What a page may be: open elements at once, elements, time for reading it, the text of its
+ *  styles and rules, and the size of what is made of it. */
+export const BOUNDS = { depth: 200, elements: 100_000, ms: 500, chunk: 4096, css: 1 << 20, rules: 10_000, selector: 1000, attributes: 100, out: 8 << 20 };
+
+/** `html` read into a document that loads and runs nothing, a piece at a time: after each piece
+ *  the open elements, the elements and the time are looked at, and a page that goes past any of
+ *  them is given up at once (`TooBig`) instead of being read to its end. (A document made by
+ *  `createHTMLDocument` has no window, so nothing is fetched and no script runs, as with
+ *  `DOMParser`; scripts/preview-dom.test.mjs proves it with the hostile page.) */
+export function parse(html: string): Document {
+  if (html.length > BOUNDS.out) throw new TooBig("long");
+  const doc = document.implementation.createHTMLDocument("");
+  const start = performance.now();
+  doc.open();
+  for (let at = 0; at < html.length; at += BOUNDS.chunk) {
+    doc.write(html.slice(at, at + BOUNDS.chunk));
+    // The open elements are the last children down from the root.
+    let depth = 0;
+    for (let e: Element | null = doc.documentElement; e; e = e.lastElementChild) depth++;
+    if (depth > BOUNDS.depth) throw new TooBig("deep");
+    if (doc.getElementsByTagName("*").length > BOUNDS.elements) throw new TooBig("many");
+    if (performance.now() - start > BOUNDS.ms) throw new TooBig("slow");
+  }
+  doc.close();
+  return doc;
+}
+
 /** A page as the frame shows it, and how many pictures, styles and scripts were left out of it. */
 export type Cleaned = { html: string; left: number };
 
@@ -268,7 +322,7 @@ export type Colour = (lang: string, code: string) => [cls: string, text: string]
  *  each block take its direction from its own text, as a Markdown file in Arabic needs: a table, a
  *  list and a quote then run right to left with it. */
 export function cleanPage(html: string, o: { head?: string; colour?: Colour; auto?: boolean } = {}): Cleaned {
-  const src = new DOMParser().parseFromString(html, "text/html");
+  const src = parse(html);
   const out = document.implementation.createHTMLDocument("");
   out.head.replaceChildren();
   const left = { n: 0 };
@@ -276,6 +330,9 @@ export function cleanPage(html: string, o: { head?: string; colour?: Colour; aut
 
   // The page's own element and body keep a few attributes; its head is read for its styles only.
   const give = (from: Element, to: Element, tag: string) => {
+    // (Reading the attributes of a tag that has tens of thousands is quadratic: seconds. No page needs
+    // more than a few dozen, so such a tag has none.)
+    if (from.attributes.length > BOUNDS.attributes) return;
     for (const a of Array.from(from.attributes)) {
       const name = a.name.toLowerCase();
       const v = name === "style" ? cssOf(from) || null : attributeOf(tag, name, a.value, left);
@@ -288,14 +345,16 @@ export function cleanPage(html: string, o: { head?: string; colour?: Colour; aut
     if (COUNTED.has(tag) || (tag === "link" && /stylesheet/.test(rel)) || (tag === "input" && (e.getAttribute("type") ?? "").toLowerCase() === "image")) left.n++;
   };
 
+  let nodes = 0;
   const walk = (from: Node, to: Node, depth: number) => {
-    if (depth > 400) return;
+    if (depth > BOUNDS.depth) throw new TooBig("deep");
     for (let n = from.firstChild; n; n = n.nextSibling) {
       if (n.nodeType === 3) {
         to.appendChild(out.createTextNode((n as Text).data));
         continue;
       }
       if (n.nodeType !== 1) continue;
+      if (++nodes > BOUNDS.elements) throw new TooBig("many");
       const e = n as Element;
       const tag = e.localName;
       if (e.namespaceURI !== NS) {
@@ -334,9 +393,15 @@ export function cleanPage(html: string, o: { head?: string; colour?: Colour; aut
   out.head.append(meta);
   const sheets: string[] = [];
   if (o.head) sheets.push(o.head);
+  let cssText = 0;
   for (const e of Array.from(src.querySelectorAll("style"))) {
     if (e.namespaceURI !== NS || (e.getAttribute("type") && !/^text\/css$/i.test(e.getAttribute("type")!))) continue;
     const text = e.textContent ?? "";
+    // What the styles hold is bounded as the page is: the rest is left out.
+    if ((cssText += text.length) > BOUNDS.css) {
+      left.n++;
+      continue;
+    }
     left.n += text.match(/@import\b/gi)?.length ?? 0;
     const css = sheetText(text, left);
     const media = e.getAttribute("media") ?? "";
@@ -370,7 +435,9 @@ export function cleanPage(html: string, o: { head?: string; colour?: Colour; aut
   if (o.auto) for (const e of Array.from(out.body.querySelectorAll("p, li, h1, h2, h3, h4, h5, h6, ul, ol, dl, table, blockquote, details"))) if (!e.hasAttribute("dir")) e.setAttribute("dir", "auto");
 
   const doctype = src.compatMode === "CSS1Compat" ? "<!doctype html>" : "";
-  return { html: doctype + out.documentElement.outerHTML, left: left.n };
+  const made = doctype + out.documentElement.outerHTML;
+  if (made.length > BOUNDS.out) throw new TooBig("long");
+  return { html: made, left: left.n };
 }
 
 /** A style sheet's text, rebuilt rule by rule from what the browser's own parser made of it (a
@@ -386,10 +453,19 @@ function sheetText(text: string, left: { n: number }): string {
     left.n++;
     return "";
   }
+  let count = 0;
   const rules = (list: CSSRuleList): string => {
     let out = "";
     for (const r of Array.from(list)) {
-      if (r instanceof CSSStyleRule) {
+      // A rule that is dropped counts as left out, whatever it was (`@layer`, animations…), and
+      // so does one that is too long or asks the style engine for more than it should (`:has()`
+      // looks down the page from every element: quadratic on a deep page).
+      if (++count > BOUNDS.rules) {
+        left.n++;
+        break;
+      }
+      if (r instanceof CSSStyleRule && (r.selectorText.length > BOUNDS.selector || /:has\(/i.test(r.selectorText))) left.n++;
+      else if (r instanceof CSSStyleRule) {
         const nested = r.cssRules?.length ? rules(r.cssRules) : "";
         const body = cleanStyle(r.style.cssText, left) + nested;
         if (body && r.selectorText) out += `${lt(r.selectorText)}{${body}}`;
@@ -399,7 +475,7 @@ function sheetText(text: string, left: { n: number }): string {
       } else if (r instanceof CSSSupportsRule) {
         const inner = rules(r.cssRules);
         if (inner) out += `@supports ${lt(r.conditionText)}{${inner}}`;
-      } else if (typeof CSSFontFaceRule !== "undefined" && r instanceof CSSFontFaceRule) left.n++;
+      } else left.n++;
     }
     return out;
   };

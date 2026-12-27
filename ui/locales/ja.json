@@ -1788,5 +1788,12 @@
   "Preview of {name}": "{name} のプレビュー",
   "Open this link?": "このリンクを開きますか？",
   "The file links to this address. It opens outside xtermium.": "このファイルは次のアドレスへのリンクです。xtermium の外で開きます。",
-  "Open HTML and Markdown as preview": "HTML と Markdown をプレビューで開く"
+  "Open HTML and Markdown as preview": "HTML と Markdown をプレビューで開く",
+  "This file is nested too deeply to preview.": "このファイルは入れ子が深すぎてプレビューできません。",
+  "This file has too many elements to preview.": "このファイルは要素が多すぎてプレビューできません。",
+  "This file takes too long to preview.": "このファイルのプレビューには時間がかかりすぎます。",
+  "This file is too long to preview.": "このファイルは長すぎてプレビューできません。",
+  "Site": "サイト",
+  "Writes to": "宛先",
+  "The text before @ is a user name, not the site.": "@ の前の部分はユーザー名で、サイトではありません。"
 }

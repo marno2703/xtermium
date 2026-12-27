@@ -1788,5 +1788,12 @@
   "Preview of {name}": "Forhåndsvisning av {name}",
   "Open this link?": "Åpne denne lenken?",
   "The file links to this address. It opens outside xtermium.": "Filen lenker til denne adressen. Den åpnes utenfor xtermium.",
-  "Open HTML and Markdown as preview": "Åpne HTML og Markdown som forhåndsvisning"
+  "Open HTML and Markdown as preview": "Åpne HTML og Markdown som forhåndsvisning",
+  "This file is nested too deeply to preview.": "Filen er for dypt nøstet til å forhåndsvises.",
+  "This file has too many elements to preview.": "Filen har for mange elementer til å forhåndsvises.",
+  "This file takes too long to preview.": "Forhåndsvisningen av filen tar for lang tid.",
+  "This file is too long to preview.": "Filen er for lang til å forhåndsvises.",
+  "Site": "Nettsted",
+  "Writes to": "Skriver til",
+  "The text before @ is a user name, not the site.": "Teksten før @ er et brukernavn, ikke nettstedet."
 }

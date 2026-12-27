@@ -1788,5 +1788,12 @@
   "Preview of {name}": "{name} का पूर्वावलोकन",
   "Open this link?": "यह लिंक खोलें?",
   "The file links to this address. It opens outside xtermium.": "फ़ाइल इस पते से जुड़ी है। यह xtermium के बाहर खुलेगा।",
-  "Open HTML and Markdown as preview": "HTML और Markdown को पूर्वावलोकन के रूप में खोलें"
+  "Open HTML and Markdown as preview": "HTML और Markdown को पूर्वावलोकन के रूप में खोलें",
+  "This file is nested too deeply to preview.": "यह फ़ाइल बहुत गहराई तक नेस्टेड है, इसका पूर्वावलोकन नहीं हो सकता।",
+  "This file has too many elements to preview.": "इस फ़ाइल में बहुत ज़्यादा एलिमेंट हैं, इसका पूर्वावलोकन नहीं हो सकता।",
+  "This file takes too long to preview.": "इस फ़ाइल का पूर्वावलोकन बहुत देर लेता है।",
+  "This file is too long to preview.": "यह फ़ाइल पूर्वावलोकन के लिए बहुत लंबी है।",
+  "Site": "साइट",
+  "Writes to": "इन्हें लिखता है",
+  "The text before @ is a user name, not the site.": "@ से पहले का हिस्सा उपयोगकर्ता नाम है, साइट नहीं।"
 }

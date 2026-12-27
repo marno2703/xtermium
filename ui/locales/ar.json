@@ -1788,5 +1788,12 @@
   "Preview of {name}": "معاينة {name}",
   "Open this link?": "هل تريد فتح هذا الرابط؟",
   "The file links to this address. It opens outside xtermium.": "يشير الملف إلى هذا العنوان. سيُفتح خارج xtermium.",
-  "Open HTML and Markdown as preview": "فتح HTML وMarkdown كمعاينة"
+  "Open HTML and Markdown as preview": "فتح HTML وMarkdown كمعاينة",
+  "This file is nested too deeply to preview.": "هذا الملف متداخل بعمق شديد للمعاينة.",
+  "This file has too many elements to preview.": "في هذا الملف عناصر كثيرة جدًا للمعاينة.",
+  "This file takes too long to preview.": "معاينة هذا الملف تستغرق وقتًا طويلًا.",
+  "This file is too long to preview.": "هذا الملف أطول من أن يُعاين.",
+  "Site": "الموقع",
+  "Writes to": "يكتب إلى",
+  "The text before @ is a user name, not the site.": "ما قبل @ اسم مستخدم وليس الموقع."
 }

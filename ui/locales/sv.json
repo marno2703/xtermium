@@ -1788,5 +1788,12 @@
   "Preview of {name}": "Förhandsvisning av {name}",
   "Open this link?": "Öppna den här länken?",
   "The file links to this address. It opens outside xtermium.": "Filen länkar till den här adressen. Den öppnas utanför xtermium.",
-  "Open HTML and Markdown as preview": "Öppna HTML och Markdown som förhandsvisning"
+  "Open HTML and Markdown as preview": "Öppna HTML och Markdown som förhandsvisning",
+  "This file is nested too deeply to preview.": "Filen är för djupt nästlad för en förhandsvisning.",
+  "This file has too many elements to preview.": "Filen har för många element för en förhandsvisning.",
+  "This file takes too long to preview.": "Förhandsvisningen av filen tar för lång tid.",
+  "This file is too long to preview.": "Filen är för lång för en förhandsvisning.",
+  "Site": "Webbplats",
+  "Writes to": "Skriver till",
+  "The text before @ is a user name, not the site.": "Texten före @ är ett användarnamn, inte webbplatsen."
 }

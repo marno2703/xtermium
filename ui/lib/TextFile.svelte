@@ -15,7 +15,7 @@
   import Icon from "./Icon.svelte";
   import { menu as menuAt } from "./menu";
   import Modal, { dialogTakesKeys } from "./Modal.svelte";
-  import { cleanPage, hrefOf, isPage, LIMIT, markdownCss, placeOf, previewable, SANDBOX, themeNow } from "./preview";
+  import { aboutLink, cleanPage, hrefOf, isPage, LIMIT, markdownCss, placeOf, previewable, SANDBOX, themeNow, TooBig } from "./preview";
   import { app, failed, fileTabs, toast } from "./state.svelte";
 
   type Eol = "lf" | "crlf";
@@ -535,16 +535,27 @@
     try {
       const html = markdown ? await invoke<string>("preview_markdown", { text: source }) : source;
       if (mine !== made) return;
+      hadKeys = !!frame && document.activeElement === frame;
       const done = cleanPage(html, markdown ? { head: markdownCss(themeNow()), colour: codeColours, auto: true } : { head: ":root{color-scheme:light}html{background:#fff;color:#000}" });
       [page, hidden, pageError] = [done.html, done.left, ""];
     } catch (e) {
-      if (mine === made) pageError = String(e);
+      if (mine === made) [page, hidden, pageError] = ["", 0, whyNot(e instanceof TooBig ? e.why : String(e))];
     }
   }
+  /** Why a file that isn't too long for a preview still has none: the words, for the line on top. */
+  const whyNot = (why: string) =>
+    why === "deep" ? _("This file is nested too deeply to preview.")
+    : why === "many" ? _("This file has too many elements to preview.")
+    : why === "slow" ? _("This file takes too long to preview.")
+    : why === "long" ? _("This file is too long to preview.")
+    : why;
   // The page follows the text after a short pause (the first time at once), and the theme.
   $effect(() => {
     if (!showing) {
-      page = "";
+      // Back to the text: a page still on its way (the pause, Markdown at the backend) is dropped.
+      clearTimeout(pause);
+      made++;
+      [page, pageError] = ["", ""];
       return;
     }
     const [now, markdown] = [text, lang === "markdown"];
@@ -564,10 +575,14 @@
     doc.addEventListener("keydown", framedKey, true);
     doc.addEventListener("pointerdown", () => onfocus(), true);
     // Nothing is dropped on the page, and it has no menu of its own.
-    for (const type of ["dragover", "drop", "contextmenu"]) doc.addEventListener(type, (e) => e.preventDefault(), true);
-    // (Not under a dialog: a page that is drawn again must not take the keyboard from a question or Settings.)
-    if (active && !dialogTakesKeys()) frame?.focus();
+    // Nor is anything dragged out of it (a link or a picture into another pane).
+    for (const type of ["dragover", "drop", "dragstart", "contextmenu"]) doc.addEventListener(type, (e) => e.preventDefault(), true);
+    // The keyboard stays where it was: in the page only if it was there before this one was drawn.
+    if (hadKeys) frame?.focus();
+    hadKeys = false;
   }
+  /** The page had the keyboard when it was replaced. */
+  let hadKeys = false;
 
   /** A click, a middle click or an Enter on a link: the page never goes anywhere. A place in the
    *  page scrolls there; any other address is asked about first. */
@@ -606,6 +621,7 @@
     linking = "";
     invoke("preview_open_link", { url }).catch(failed);
   }
+  const about = $derived(linking ? aboutLink(linking) : null);
   const openPage = () => invoke("preview_open_page", { path }).catch(failed);
 
   // ---- the "…" menu: the editor's options, which are the app's (Settings), so every editor follows ----
@@ -939,6 +955,12 @@
       <button data-enter {@attach (el) => el.focus()} onclick={() => (linking = "")}>{_("Cancel")}</button>
     {/snippet}
     <p>{_("The file links to this address. It opens outside xtermium.")}</p>
+    {#if about}
+      <div class="form">
+        <span>{about.mail ? _("Writes to") : _("Site")}</span><b class="site">{about.where}</b>
+      </div>
+      {#if about.user}<p class="warn">{_("The text before @ is a user name, not the site.")}</p>{/if}
+    {/if}
     <pre class="address">{linking}</pre>
   </Modal>
 {/if}
@@ -1060,10 +1082,18 @@
   .editor[inert] {
     visibility: hidden;
   }
+  /* The page has an edge of its own, so nothing in it passes for the app: a dialog drawn by a page is
+     seen as a picture in the pane, and the app's real questions come up over the whole window. */
   .preview {
     position: absolute;
-    inset: 0;
+    inset: var(--gap);
     overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: var(--r-control);
+  }
+  .site {
+    font-weight: 600;
+    overflow-wrap: anywhere;
   }
   .preview iframe {
     display: block;
