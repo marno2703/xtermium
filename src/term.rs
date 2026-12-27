@@ -810,6 +810,18 @@ fn redact(row: &mut String, in_key: &mut bool, own: &[regex::Regex]) {
     }
 }
 
+/// `text` with what a log would leave out left out (`redact`), line by line.
+pub fn redacted(text: &str) -> String {
+    let mut in_key = false;
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let mut row = line.to_string();
+        redact(&mut row, &mut in_key, &[]);
+        out.push_str(&row);
+    }
+    out
+}
+
 /// The first line of `text`, from 1, that holds what a log would leave out (`redact`).
 pub fn secret_line(text: &str) -> Option<usize> {
     let mut in_key = false;
@@ -1296,8 +1308,35 @@ impl Tab {
             Kind::Rdp { .. } | Kind::Vnc { .. } | Kind::Browser { .. } | Kind::Kvm { .. } | Kind::File { .. } | Kind::Files { .. } => {
                 unreachable!("remote desktops are rdp::RdpTab, vnc::VncTab; websites and consoles are web.rs views; a file is the page's own (TextFile.svelte), and so is a Files tab")
             }
-            // The page says a Containers session can't be opened yet and never asks for a tab; the shell and logs tabs come with the tab.
-            Kind::Containers { .. } => unreachable!("a Containers session has no terminal yet"),
+            // A pinned container: its shell or its logs, run as the argv of `containers::argv`, here or on the server `via` names.
+            // A place has no terminal: the page opens it with `containers_tab`.
+            Kind::Containers { pin: None, .. } => unreachable!("a place is the page's own list (containers_tab), not a terminal"),
+            kind @ Kind::Containers { .. } => {
+                let ran = crate::containers::pinned(&kind);
+                let (argv, server, program) = match ran {
+                    Ok(r) => r,
+                    Err(e) => return done(Err(anyhow::anyhow!(e))),
+                };
+                match server {
+                    Some(ssh) => {
+                        let (prompt, link) = (self.prompt.clone(), self.link.clone());
+                        tauri::async_runtime::spawn(async move {
+                            let r = ssh::exec_pty(&ssh, &argv, &style_term, size, &prompt, link, rx, feed).await;
+                            done(r.map_err(|e| crate::containers::there_ended(e, &program, &ssh.target.host)))
+                        });
+                    }
+                    None => {
+                        std::thread::spawn(move || {
+                            let path = std::env::var_os("PATH").unwrap_or_default();
+                            if let Err(e) = through_cmd_whole(argv.clone(), &path) {
+                                return done(Err(anyhow::anyhow!(e)));
+                            }
+                            let r = run_argv(argv, vec![], "", &style_term, size, rx, feed);
+                            done(r.map_err(|e| crate::containers::here_ended(e, &program)))
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -2666,7 +2705,7 @@ fn say_utf8(cmd: &mut portable_pty::CommandBuilder) {
 /// that folder, to go first on the program's PATH (`run_argv`). Folders are read as
 /// `split_paths` reads them, one in quotes too. Anything else, and every other system, runs as
 /// it is.
-fn through_cmd(mut argv: Vec<String>, path: &std::ffi::OsStr) -> (Vec<String>, Option<std::path::PathBuf>) {
+pub(crate) fn through_cmd(mut argv: Vec<String>, path: &std::ffi::OsStr) -> (Vec<String>, Option<std::path::PathBuf>) {
     if !cfg!(windows) {
         return (argv, None);
     }
@@ -2682,6 +2721,29 @@ fn through_cmd(mut argv: Vec<String>, path: &std::ffi::OsStr) -> (Vec<String>, O
         }
     }
     (argv, None)
+}
+
+/// `through_cmd`, for a command line that must reach the program as it is written. cmd.exe reads
+/// `&`, `|`, `<`, `>`, `^` and `%` as its own where a word isn't in double quotes, and the line's
+/// own quotes can't carry a quote or a `%` (it expands those inside quotes too), so a program
+/// found as a `.cmd` or `.bat` is given a word only when it can be quoted whole: one with a quote,
+/// a `%` or a control character is refused with words, and one with a cmd character but no space
+/// (which nothing would quote) is too. A word with a space is quoted whole, `&&` and `>` inside.
+pub(crate) fn through_cmd_whole(argv: Vec<String>, path: &std::ffi::OsStr) -> Result<(Vec<String>, Option<std::path::PathBuf>), String> {
+    let first = argv.first().cloned();
+    let (out, beside) = through_cmd(argv, path);
+    if beside.is_some() {
+        let program = first.unwrap_or_default();
+        for w in out.iter().skip(2) {
+            let special = w.contains(['&', '|', '<', '>', '^', '(', ')']);
+            if w.contains(['"', '%']) || w.chars().any(char::is_control) || (special && !w.contains(char::is_whitespace)) {
+                return Err(format!(
+                    "{program} is a .cmd script here, and cmd.exe can't be given the word {w:?} whole: use the path of a {program}.exe as the session's program"
+                ));
+            }
+        }
+    }
+    Ok((out, beside))
 }
 
 /// Console programs started from the GUI must not flash a console window.
@@ -3194,6 +3256,151 @@ mod tests {
         let argv: &[&str] = if cfg!(windows) { &["cmd", "/c", "exit", "2"] } else { &["sh", "-c", "exit 2"] };
         let e = run_argv(argv.iter().map(|s| s.to_string()).collect(), vec![], "", "xterm-256color", (80, 24), rx, feed).unwrap_err();
         assert_eq!(e.downcast_ref::<Exited>().map(|e| e.0), Some(WINRM_REFUSED), "{e:#}");
+    }
+
+    /// A pinned container's tab runs the argv of `containers::argv` through the same path as a shell
+    /// does: a `docker.cmd` (found on the PATH, started by cmd.exe) gets the shell line whole, `&&`
+    /// and `>` in it, and the tab's own words are said when one can't be given whole.
+    #[cfg(windows)]
+    #[test]
+    fn a_pinned_containers_tab_gives_a_cmd_script_its_line_whole() {
+        use crate::config::{Engine, Kind, Pin, PinOpen, Portable};
+        let dir = std::env::temp_dir().join(format!("xtm-ct3-term-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("docker.cmd"), "@echo ARGS %*\r\n").unwrap();
+        let kind = |shell: &str| Kind::Containers {
+            engine: Engine::Docker,
+            on: String::new(),
+            context: String::new(),
+            namespace: String::new(),
+            program: Portable::default(),
+            shell: shell.into(),
+            pin: Some(Pin { name: "web".into(), container: String::new(), open: PinOpen::Shell }),
+            via: None,
+        };
+        let (argv, server, program) = crate::containers::pinned(&kind("")).unwrap();
+        assert!(server.is_none() && program == "docker");
+        let path = std::env::join_paths(std::iter::once(dir.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+        let (_, beside) = through_cmd_whole(argv.clone(), &path).unwrap();
+        assert!(beside.is_some(), "found as a .cmd");
+        let (tx, rx) = unbounded_channel();
+        let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let o = out.clone();
+        let feed = move |b: &[u8]| {
+            if b.windows(4).any(|w| w == b"\x1b[6n") {
+                let _ = tx.send(Ctl::Input(b"\x1b[1;1R".to_vec()));
+            }
+            o.lock().unwrap().extend_from_slice(b);
+        };
+        run_argv(argv, vec![("PATH".into(), path.to_string_lossy().into_owned())], "", "xterm-256color", (200, 24), rx, feed).unwrap();
+        let text = String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
+        assert!(text.contains("ARGS exec -it web sh -c \"command -v bash >/dev/null 2>&1 && exec bash || exec sh\""), "{text:?}");
+        // a shell of the session that cmd.exe could take as its own is refused, with words
+        let (argv, ..) = crate::containers::pinned(&kind("sh -c a|b")).unwrap();
+        let e = through_cmd_whole(argv, &path).unwrap_err();
+        assert!(e.contains(".cmd script"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Docker on this computer: the list, a shell, the logs, start, stop and details, on containers
+    /// the test makes itself (`xtm-ct3-…`, from images already here, ports on 127.0.0.1 only) and
+    /// removes with their volumes. Never touches another container.
+    /// `cargo test live_docker_here -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs Docker, and the images nginx:alpine and debian:12"]
+    fn live_docker_here() {
+        use crate::containers::{ItemKind, PlaceTab, Runner, Target};
+        let docker = |args: &[&str]| {
+            let o = std::process::Command::new("docker").args(args).output().unwrap();
+            (o.status.success(), String::from_utf8_lossy(&o.stdout).trim().to_string())
+        };
+        struct Clean;
+        impl Drop for Clean {
+            fn drop(&mut self) {
+                for n in ["xtm-ct3-web", "xtm-ct3-env", "xtm-ct3-done"] {
+                    let _ = std::process::Command::new("docker").args(["rm", "-f", "-v", n]).output();
+                }
+            }
+        }
+        let _clean = Clean;
+        assert!(docker(&["run", "-d", "--name", "xtm-ct3-web", "-p", "127.0.0.1:18383:80", "nginx:alpine"]).0);
+        assert!(docker(&["run", "-d", "--name", "xtm-ct3-env", "-e", "POSTGRES_PASSWORD=abc", "debian:12", "sleep", "300"]).0);
+        assert!(docker(&["run", "--name", "xtm-ct3-done", "debian:12", "echo", "xtm-logged-line"]).0);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (place, _) = crate::containers::place_of(&Kind::Containers {
+            engine: crate::config::Engine::Docker,
+            on: String::new(),
+            context: String::new(),
+            namespace: String::new(),
+            program: Default::default(),
+            shell: String::new(),
+            pin: None,
+            via: None,
+        })
+        .unwrap();
+        let tab = PlaceTab::new(place, Runner::here());
+        let t = |n: &str| Target { kind: ItemKind::Container, name: n.into(), container: String::new(), namespace: String::new() };
+        let listed = rt.block_on(tab.list()).unwrap();
+        println!("context {:?}, {} containers, said {:?}", listed.context, listed.items.len(), listed.said);
+        let web = listed.items.iter().find(|i| i.name == "xtm-ct3-web").unwrap();
+        assert!(web.running && web.ports == "18383→80", "{web:?}");
+        assert!(!listed.context.is_empty());
+        // stop, start: through the program, in the context the list came with
+        assert_eq!(rt.block_on(tab.act(&t("xtm-ct3-web"), "stop", &listed.context)).unwrap(), "xtm-ct3-web");
+        let after = rt.block_on(tab.list()).unwrap();
+        assert!(!after.items.iter().find(|i| i.name == "xtm-ct3-web").unwrap().running, "the list after an action is fresh");
+        assert_eq!(rt.block_on(tab.act(&t("xtm-ct3-web"), "start", &listed.context)).unwrap(), "xtm-ct3-web");
+        // details: the engine's text, the password's value left out
+        let d = rt.block_on(tab.act(&t("xtm-ct3-env"), "details", &listed.context)).unwrap();
+        assert!(d.contains("POSTGRES_PASSWORD=[left out]") && !d.contains("=abc"), "{d}");
+        assert!(d.contains("\"Image\": \"debian:12\"") || d.contains("debian:12"), "the rest stays");
+        // a shell and the logs, as the tabs run them (a pseudo console, the terminal answering its first question)
+        let run = |argv: Vec<String>, typed: &str| {
+            let (tx, rx) = unbounded_channel();
+            let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let o = out.clone();
+            let (feed_tx, typed) = (tx.clone(), typed.to_string());
+            let sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let feed = move |b: &[u8]| {
+                if b.windows(4).any(|w| w == b"\x1b[6n") {
+                    let _ = feed_tx.send(Ctl::Input(b"\x1b[1;1R".to_vec()));
+                }
+                o.lock().unwrap().extend_from_slice(b);
+                if !typed.is_empty() && !sent.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    let (tx, typed) = (feed_tx.clone(), typed.clone());
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        let _ = tx.send(Ctl::Input(typed.into_bytes()));
+                    });
+                }
+            };
+            let r = run_argv(argv, vec![], "", "xterm-256color", (200, 24), rx, feed);
+            drop(tx);
+            (r, String::from_utf8_lossy(&out.lock().unwrap()).into_owned())
+        };
+        let pin = |name: &str, open| {
+            crate::containers::pinned(&Kind::Containers {
+                engine: crate::config::Engine::Docker,
+                on: String::new(),
+                context: listed.context.clone(),
+                namespace: String::new(),
+                program: Default::default(),
+                shell: String::new(),
+                pin: Some(crate::config::Pin { name: name.into(), container: String::new(), open }),
+                via: None,
+            })
+            .unwrap()
+            .0
+        };
+        let (r, text) = run(pin("xtm-ct3-done", crate::config::PinOpen::Logs), "");
+        r.unwrap();
+        assert!(text.contains("xtm-logged-line"), "{text:?}");
+        let (r, text) = run(pin("xtm-ct3-env", crate::config::PinOpen::Shell), "echo shell-says-$((6*7)) && exit\r");
+        r.unwrap();
+        assert!(text.contains("shell-says-42"), "{text:?}");
+        // a container that isn't there ends the tab with docker's words and a code
+        let (r, text) = run(pin("xtm-ct3-nothing", crate::config::PinOpen::Shell), "");
+        assert!(r.is_err() && text.contains("No such container"), "{r:?} {text:?}");
     }
 
     /// A program that isn't there, or a folder that isn't, says so plainly.

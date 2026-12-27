@@ -465,8 +465,8 @@
       .slice(0, 5),
   );
   function open(session: Session, from?: Tab): number | undefined {
-    // A Containers session is saved, shown and edited; its tab comes later.
-    if (session.kind.type === "containers") {
+    // A pinned container is a terminal tab. The place's own tab (its list) comes later.
+    if (session.kind.type === "containers" && !session.kind.pin) {
       toast(_("Container sessions can't be opened yet."));
       return;
     }

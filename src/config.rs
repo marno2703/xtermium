@@ -248,6 +248,14 @@ impl Portable {
         }
     }
 
+    /// The value for a server reached over SSH: Linux's, the system nearly every one runs.
+    pub fn there(&self) -> &str {
+        match self {
+            Self::One(s) => s,
+            Self::Each { linux, .. } => linux,
+        }
+    }
+
     /// Empty on this computer (another system's value may still be set).
     pub fn is_empty(&self) -> bool {
         self.here().is_empty()

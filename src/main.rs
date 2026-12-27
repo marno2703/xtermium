@@ -108,6 +108,10 @@ pub struct App {
     /// How a tab's file panel reaches files when that was switched in the panel (`files_use`):
     /// "sftp" or "smb", for as long as the tab is open.
     pub files_how: Mutex<HashMap<u32, &'static str>>,
+    /// The Containers tabs' places (`containers_tab`), by the number each took. Kept apart from
+    /// `tabs` on purpose: no terminal or file tool finds one by its number, so none of them can
+    /// act on a place without the rules of the tools that are made for it.
+    places: Mutex<HashMap<u32, Arc<containers::PlaceTab>>>,
     /// The tabs broadcast types into, by window (wins.rs): the ones ticked in its tab strip, empty
     /// while it's off there.
     broadcast: Mutex<HashMap<String, HashSet<u32>>>,
@@ -2106,6 +2110,52 @@ fn files_tab_close(app: State<App>, handle: AppHandle, id: u32) {
     close_tab(app, handle, id);
 }
 
+/// A Containers place's tab (the list of what runs there): nothing runs until `containers_list`.
+/// A pinned container is a terminal (`open_term`) instead. The place on a server gets a
+/// connection of its own, when first needed, with the SSH session's login, jump host, gateway and
+/// host key rules, and the app's prompts; `containers_tab_close` ends it with the running program.
+#[tauri::command]
+fn containers_tab(app: State<App>, mut session: Session) -> Res<u32> {
+    app.store.lock().unwrap().resolve(&mut session.kind);
+    if matches!(&session.kind, Kind::Containers { pin: Some(_), .. }) {
+        return Err("a pinned container opens as a terminal".into());
+    }
+    let (place, _) = containers::place_of(&session.kind)?;
+    if place.engine != config::Engine::Docker {
+        return Err("only Docker can be opened yet".into());
+    }
+    let runner = match &session.kind {
+        Kind::Containers { via: Some(ssh), .. } => containers::Runner::on((**ssh).clone(), app.prompter.clone()),
+        _ => containers::Runner::here(),
+    };
+    let id = app.next_id.fetch_add(1, Relaxed);
+    app.places.lock().unwrap().insert(id, Arc::new(containers::PlaceTab::new(place, runner)));
+    Ok(id)
+}
+
+/// Ends a place's tab: the program running for it, its connection and any question it was asking.
+#[tauri::command]
+fn containers_tab_close(app: State<App>, id: u32) {
+    if let Some(p) = app.places.lock().unwrap().remove(&id) {
+        p.close();
+    }
+}
+
+/// What runs in the place now. A second ask while one is being read gets that one's answer.
+#[tauri::command]
+async fn containers_list(app: State<'_, App>, id: u32) -> Res<containers::Listed> {
+    let place = app.places.lock().unwrap().get(&id).cloned().ok_or("this tab is closed")?;
+    place.list().await
+}
+
+/// `start`, `stop`, `restart` or `details` on `target`, in the context the list it was clicked in
+/// came with (`Listed.context`; a session that names its own context uses that).
+#[tauri::command]
+async fn containers_do(app: State<'_, App>, id: u32, target: containers::Target, action: String, context: String) -> Res<String> {
+    let place = app.places.lock().unwrap().get(&id).cloned().ok_or("this tab is closed")?;
+    place.act(&target, &action, &context).await
+}
+
 /// Saves a terminal's scrollback and screen as text; the path, or None if cancelled.
 #[tauri::command]
 async fn save_output(handle: AppHandle, window: tauri::Window, id: u32) -> Res<Option<String>> {
@@ -2720,6 +2770,7 @@ fn main() {
         next_id: AtomicU32::new(1),
         texts: Mutex::new(HashMap::new()),
         files_how: Mutex::new(HashMap::new()),
+        places: Default::default(),
         broadcast: Mutex::default(),
         open_tabs: Mutex::default(),
         tunnels: Mutex::new(HashMap::new()),
@@ -2967,6 +3018,10 @@ fn main() {
             files_clash,
             files_tab,
             files_tab_close,
+            containers_tab,
+            containers_tab_close,
+            containers_list,
+            containers_do,
             files_local,
             tunnel_start,
             tunnel_stop,
@@ -3134,6 +3189,7 @@ pub(crate) mod tests {
                     next_id: AtomicU32::new(1),
                     texts: Default::default(),
                     files_how: Default::default(),
+                    places: Default::default(),
                     broadcast: Default::default(),
                     open_tabs: Default::default(),
                     tunnels: Default::default(),

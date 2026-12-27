@@ -1,11 +1,16 @@
-//! Container sessions, the pure part: the command line of every action, and what a program's
-//! output says. Nothing here starts a program (the runner does, `docs/superpowers/specs/
+//! Container sessions: the command line of every action, what a program's output says, and the
+//! runner that starts the program here or on a server (`docs/superpowers/specs/
 //! 2026-12-26-containers-design.md`).
-#![allow(dead_code)] // the runner and the tab that use these come in the next tasks
+#![allow(dead_code)] // the place's tab (task 4) and the tools use the rest
 
-use crate::config::Engine;
-use serde::Serialize;
+use crate::config::{Engine, Kind, Ssh};
+use crate::prompt::Prompter;
+use crate::ssh;
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+#[derive(Clone)]
 pub struct Place {
     pub engine: Engine,
     pub program: Vec<String>,
@@ -15,6 +20,8 @@ pub struct Place {
 
 pub enum Action {
     List,
+    /// Which context Docker is using (`docker context show`): never given a context itself.
+    Context,
     Shell { shell: String },
     Logs,
     Start,
@@ -23,7 +30,7 @@ pub enum Action {
     Details,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ItemKind {
     Container,
@@ -32,14 +39,17 @@ pub enum ItemKind {
     Pod,
 }
 
+#[derive(Clone, Deserialize)]
 pub struct Target {
     pub kind: ItemKind,
     pub name: String,
+    #[serde(default)]
     pub container: String,
+    #[serde(default)]
     pub namespace: String,
 }
 
-#[derive(Serialize, Debug, PartialEq)]
+#[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Item {
     pub kind: ItemKind,
     pub name: String,
@@ -109,7 +119,7 @@ pub fn named(name: &str) -> Result<&str, String> {
 }
 
 /// Docker's context names: `[A-Za-z0-9][A-Za-z0-9_.+-]*`, so never an option.
-fn context(c: &str) -> Result<(), String> {
+pub fn context(c: &str) -> Result<(), String> {
     let mut chars = c.chars();
     if chars.next().is_some_and(|c| c.is_ascii_alphanumeric()) && chars.all(|c| c.is_ascii_alphanumeric() || "_.+-".contains(c)) {
         Ok(())
@@ -138,25 +148,34 @@ pub fn argv(place: &Place, action: &Action, target: Option<&Target>) -> Result<V
         return Err("not yet".into());
     }
     let mut out = if place.program.is_empty() { program_words(place.engine, "") } else { place.program.clone() };
+    if out[0].is_empty() {
+        return Err("the program is empty: name it in the session, or leave it blank for docker".into());
+    }
     if out[0].starts_with('-') || out.iter().any(|w| w.chars().any(char::is_control)) {
         return Err(format!("the program \"{}\" can't be used", shown(&cut(&out.join(" "), 64), false)));
+    }
+    let words = |rest: &[&str]| rest.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    if matches!(action, Action::Context) {
+        out.extend(words(&["context", "show"]));
+        return Ok(out);
     }
     if !place.context.is_empty() {
         context(&place.context)?;
         out.extend(["--context".into(), place.context.clone()]);
     }
-    let words = |rest: &[&str]| rest.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    if matches!(action, Action::List) {
-        out.extend(words(&["ps", "-a", "--no-trunc", "--format", "json"]));
-        return Ok(out);
-    }
-    let t = target.ok_or("no container was chosen")?;
+    let t = match action {
+        Action::List => {
+            out.extend(words(&["ps", "-a", "--no-trunc", "--format", "json"]));
+            return Ok(out);
+        }
+        _ => target.ok_or("no container was chosen")?,
+    };
     if t.kind != ItemKind::Container {
         return Err("not yet".into()); // Swarm services and tasks come with Podman and Swarm
     }
     let name = named(&t.name)?;
     match action {
-        Action::List => unreachable!(),
+        Action::List | Action::Context => {}
         Action::Shell { shell } => {
             out.extend(words(&["exec", "-it", name]));
             out.extend(shell_words(shell)?);
@@ -262,48 +281,690 @@ fn container(v: &serde_json::Value) -> Option<Item> {
     })
 }
 
-/// What a program's list says; `out` is its standard output, `err` its standard error.
-/// - Nothing on either is an empty list.
-/// - Words on `err` beside a good list are a warning and ignored; beside nothing, or beside
-///   lines that aren't containers, they are the answer (the program's own words, as the error).
-/// - A line that isn't a container is never dropped: it makes the whole answer an error naming
-///   the line, so a list is never shown with a hole in it.
+/// A program's own words: standard error, else standard output, trimmed, bounded, with what
+/// doesn't show written out. None when there are none (blanks aren't words).
+fn words_of(err: &[u8], out: &[u8]) -> Option<String> {
+    [err, out].into_iter().find_map(|b| {
+        let text = String::from_utf8_lossy(b);
+        let text = text.trim_matches(|c: char| c.is_whitespace() || c.is_control());
+        (!text.is_empty()).then(|| cut(&shown(text, true), MAX_SAID))
+    })
+}
+
+/// What a program that ended with `code` (not 0) says went wrong: its own words, bounded; with
+/// none, the code. A `sudo` that wanted a password gets what to do about it.
+pub fn failure(program: &str, code: u32, out: &[u8], err: &[u8]) -> String {
+    let Some(said) = words_of(err, out) else {
+        return format!("{program} ended with exit code {code} and said nothing");
+    };
+    let lower = said.to_lowercase();
+    let hint = if program.rsplit(['/', '\\']).next() == Some("sudo") && (lower.contains("password") || lower.contains("terminal is required")) {
+        "\nsudo has to work without asking for a password (NOPASSWD) here: xtermium can't type one."
+    } else {
+        ""
+    };
+    format!("{said}{hint}")
+}
+
+fn name_of(engine: Engine) -> &'static str {
+    match engine {
+        Engine::Docker => "docker",
+        Engine::Podman => "podman",
+        Engine::Kubernetes => "kubectl",
+    }
+}
+
+/// What a program's list says; `out` is its standard output, `err` its standard error, `code` how
+/// it ended (0 is well). Returns the items and what else was said, for the page to show beside them.
+/// - A program that ended badly is an error: its own words (`failure`).
+/// - Nothing on `out` is an empty list, with `err`'s words (a warning) as the note.
+/// - A line that isn't a container is never dropped silently: it is counted in the note ("1 line
+///   of docker's list couldn't be read"). When no line is one, that is the error: `err`'s words,
+///   else that the program answered with something that isn't a list.
 /// - More than 4 MiB of output isn't read.
-pub fn read(engine: Engine, out: &[u8], err: &[u8]) -> Result<Vec<Item>, String> {
+pub fn read(engine: Engine, out: &[u8], err: &[u8], code: u32) -> Result<(Vec<Item>, String), String> {
     if engine != Engine::Docker {
         return Err("not yet".into());
     }
-    let said = || cut(&shown(String::from_utf8_lossy(err).trim(), true), MAX_SAID);
+    let name = name_of(engine);
+    if code != 0 {
+        return Err(failure(name, code, out, err));
+    }
     if out.len() > MAX_OUT {
-        return Err("docker answered with a list too long to read (over 4 MiB)".into());
+        return Err(format!("{name} answered with a list too long to read (over 4 MiB)"));
     }
     let text = String::from_utf8_lossy(out);
     let mut items = vec![];
-    let mut bad: Option<(usize, &str)> = None;
-    for (n, l) in text.lines().enumerate().map(|(n, l)| (n + 1, l.trim())).filter(|(_, l)| !l.is_empty()) {
+    let (mut unread, mut first): (usize, Option<&str>) = (0, None);
+    for l in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         match serde_json::from_str::<serde_json::Value>(l).ok().as_ref().and_then(container) {
             Some(i) => items.push(i),
-            None => bad = bad.or(Some((n, l))),
+            None => {
+                unread += 1;
+                first = first.or(Some(l));
+            }
         }
     }
-    let err_words = !err.iter().all(u8::is_ascii_whitespace);
-    match bad {
-        None if items.is_empty() && err_words => Err(said()),
-        None => {
-            items.sort_by_key(|i| !i.running); // stable: running first, Docker's order within
-            Ok(items)
-        }
-        Some(_) if err_words => Err(said()),
-        Some((_, l)) if items.is_empty() => {
-            Err(format!("docker answered with something that isn't a list: {}", shown(&cut(l, 200), false)))
-        }
-        Some((n, l)) => Err(format!("line {n} of docker's list isn't a container: {}", shown(&cut(l, 200), false))),
+    let warning = words_of(err, b"");
+    if items.is_empty()
+        && let Some(l) = first
+    {
+        return Err(warning.unwrap_or_else(|| format!("{name} answered with something that isn't a list: {}", shown(&cut(l, 200), false))));
     }
+    items.sort_by_key(|i| !i.running); // stable: running first, Docker's order within
+    let mut said = vec![];
+    said.extend(warning);
+    if unread > 0 {
+        said.push(format!("{unread} line{} of {name}'s list couldn't be read", if unread == 1 { "" } else { "s" }));
+    }
+    Ok((items, said.join("\n")))
+}
+
+/// What the program printed so far, when it stopped at a question: its last line has no line
+/// break and ends like one (`Password: `, `Continue? [y/N] `). That is all that is known of a
+/// program that waits for input, since its own input is closed and a question can be asked
+/// through the terminal or a browser instead; anything else is "took too long".
+fn question(out: &[u8], err: &[u8]) -> Option<String> {
+    [err, out].into_iter().find_map(|b| {
+        let text = String::from_utf8_lossy(b);
+        let last = text.rsplit('\n').next().unwrap_or("");
+        let end = last.trim_end();
+        let asks = !last.is_empty() && !text.ends_with('\n') && end.ends_with([':', '?', ']', '>']) && last.chars().count() <= 200;
+        asks.then(|| shown(end.trim_start(), false))
+    })
+}
+
+/// The tab says a program couldn't be found: the command looked for, and on a server why a
+/// shell there might not find what a login would.
+fn missing(program: &str, host: Option<&str>) -> String {
+    match host {
+        None => format!("{program} isn't installed or isn't on the PATH"),
+        Some(h) => format!(
+            "{program} isn't installed or isn't on the PATH of {h}. A command run over SSH doesn't read the login files that may add /usr/local/bin: give its full path as the session's program"
+        ),
+    }
+}
+
+/// Whether the words of a program that ended with `code` on a server say that the shell there
+/// couldn't find (127) or couldn't run (126) `program`, rather than the program itself failing:
+/// they have to name it, and the engine's own errors (`OCI runtime`, `Error response`) aren't that.
+pub fn lacks(program: &str, host: &str, code: u32, said: &str) -> Option<String> {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let l = said.to_lowercase();
+    if !matches!(code, 126 | 127) || !l.contains(&name.to_lowercase()) || l.contains("oci runtime") || l.contains("error response") {
+        return None;
+    }
+    // A Windows server's cmd.exe or PowerShell, and a shell that isn't POSIX, answer in their own words.
+    let not_posix = l.contains("is not recognized") || l.contains("the term '");
+    let note = " This server's shell doesn't look like a POSIX one (sh, bash, zsh): the words are sent quoted for those.";
+    if code == 127 || not_posix {
+        return Some(format!("{}{}", missing(program, Some(host)), if not_posix { note } else { "" }));
+    }
+    if l.contains("permission denied") || l.contains("cannot execute") {
+        return Some(format!("{program} can't be run on {host}: it may not be run by this user"));
+    }
+    None
+}
+
+/// A pinned container's tab, here: a program that wasn't found is told as the runner tells it.
+pub fn here_ended(e: anyhow::Error, program: &str) -> anyhow::Error {
+    if e.to_string().contains("wasn't found") { anyhow::anyhow!(missing(program, None)) } else { e }
+}
+
+/// A pinned container's tab, on `host`: what the program ended with, told as the runner tells it.
+pub fn there_ended(e: anyhow::Error, program: &str, host: &str) -> anyhow::Error {
+    match e.downcast_ref::<ssh::Ended>().and_then(|n| lacks(program, host, n.code, &n.tail)) {
+        Some(m) => anyhow::anyhow!(m),
+        None => e,
+    }
+}
+
+/// The place's engine and the words of its program, for the tab of a Containers session.
+pub fn place_of(kind: &Kind) -> Result<(Place, String), String> {
+    let Kind::Containers { engine, on, context, namespace, program, shell, via, .. } = kind else { return Err("not a Containers session".into()) };
+    if !on.is_empty() && via.is_none() {
+        return Err("the server this runs on isn't in this workspace (its saved SSH session was removed or changed): pick the server again".into());
+    }
+    let program = program_words(*engine, if via.is_some() { program.there() } else { program.here() });
+    Ok((Place { engine: *engine, program, context: context.clone(), namespace: namespace.clone() }, shell.clone()))
+}
+
+/// The words a pinned container's tab runs, the server (with its login filled in) it runs them on,
+/// and the command looked for (for what is said when it isn't there). Always by the pin's name,
+/// never an id kept from a list.
+pub fn pinned(kind: &Kind) -> Result<(Vec<String>, Option<Ssh>, String), String> {
+    let Kind::Containers { pin: Some(pin), via, .. } = kind else { return Err("not a pinned container".into()) };
+    let (place, shell) = place_of(kind)?;
+    let target = Target { kind: ItemKind::Container, name: pin.name.clone(), container: pin.container.clone(), namespace: place.namespace.clone() };
+    let action = match pin.open {
+        crate::config::PinOpen::Shell => Action::Shell { shell },
+        crate::config::PinOpen::Logs => Action::Logs,
+    };
+    let words = argv(&place, &action, Some(&target))?;
+    let looked_for = words[0].clone();
+    Ok((words, via.as_deref().cloned(), looked_for))
+}
+
+// ---- running
+
+/// What a program answered when it ended: its output, its error text and its exit code.
+pub struct Done {
+    pub out: Vec<u8>,
+    pub err: Vec<u8>,
+    pub code: u32,
+}
+
+/// How a start failed, before it is said in words (`Runner::go` knows the program).
+enum Fail {
+    Start(String),
+    Missing,
+    Closed,
+    TooLong(Vec<u8>, Vec<u8>),
+}
+
+/// The 20 seconds a list or an action is given.
+const LIMIT: Duration = Duration::from_secs(20);
+
+/// Starts a place's programs: here, or on the server of a saved SSH session over a connection of
+/// its own, kept for the next one and ended with the runner (`close`). Every program has its input
+/// closed and `limit` to answer, and is ended, with what it started, when that runs out or the
+/// runner is closed. Has no `Debug`: the server's login can hold a password.
+pub struct Runner {
+    how: How,
+    limit: Duration,
+    closed: tokio::sync::watch::Sender<bool>,
+}
+
+enum How {
+    Here,
+    On(Box<Remote>),
+}
+
+struct Remote {
+    ssh: Ssh,
+    prompt: Prompter,
+    conn: tokio::sync::Mutex<Option<Arc<ssh::Conn>>>,
+}
+
+impl Runner {
+    fn new(how: How, closed: tokio::sync::watch::Sender<bool>) -> Self {
+        Self { how, limit: LIMIT, closed }
+    }
+
+    /// Programs of this computer, found as a local shell's are (`term.rs` `run_argv`).
+    pub fn here() -> Self {
+        Self::new(How::Here, tokio::sync::watch::channel(false).0)
+    }
+
+    /// Programs of `ssh`'s host, on a connection opened when first needed, with its login, jump host,
+    /// gateway and host key rules; its questions go to `prompt` and are taken away when the runner is closed.
+    pub fn on(ssh: Ssh, prompt: Prompter) -> Self {
+        let closed = tokio::sync::watch::channel(false).0;
+        let prompt = prompt.until(closed.subscribe());
+        Self::new(How::On(Box::new(Remote { ssh, prompt, conn: Default::default() })), closed)
+    }
+
+    pub fn with_limit(mut self, limit: Duration) -> Self {
+        self.limit = limit;
+        self
+    }
+
+    /// Ends what runs (and what waits for a question or a connection) and the connection; nothing runs after.
+    pub fn close(&self) {
+        self.closed.send_replace(true);
+    }
+
+    fn host(&self) -> Option<&str> {
+        match &self.how {
+            How::Here => None,
+            How::On(r) => Some(&r.ssh.target.host),
+        }
+    }
+
+    /// The connection to the server, opened when there isn't a live one. Several asks at once
+    /// open one (and ask its questions once).
+    async fn conn(&self, r: &Remote) -> Result<Arc<ssh::Conn>, String> {
+        let mut slot = r.conn.lock().await;
+        if let Some(c) = slot.as_ref().filter(|c| !c.handle.is_closed()) {
+            return Ok(c.clone());
+        }
+        *slot = None;
+        let opts = ssh::Options { agent: false, ..ssh::Options::of(Some(&r.ssh)) };
+        let mut closed = self.closed.subscribe();
+        let connecting = ssh::connect(&r.ssh.target, r.ssh.jump.as_ref(), &opts, &r.prompt, None);
+        let conn = tokio::select! {
+            c = connecting => c.map_err(|e| format!("couldn't connect to {}: {e:#}", r.ssh.target.label()))?,
+            _ = closed.wait_for(|c| *c) => return Err("the tab was closed".into()),
+        };
+        let conn = Arc::new(conn);
+        *slot = Some(conn.clone());
+        Ok(conn)
+    }
+
+    /// Runs `words`; the program's answer whatever its exit code, an error when it can't be started,
+    /// isn't found, takes longer than the limit or is closed on.
+    pub async fn go(&self, words: Vec<String>) -> Result<Done, String> {
+        let program = words.first().cloned().unwrap_or_default();
+        let limit = self.limit;
+        if *self.closed.borrow() {
+            return Err("the tab was closed".into());
+        }
+        let ran = match &self.how {
+            How::Here => {
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let _end = Stopper(stop.clone());
+                // The runner's close reaches the program's thread through the same flag.
+                let (mut closed, watch) = (self.closed.subscribe(), stop.clone());
+                let relay = tokio::spawn(async move {
+                    let _ = closed.wait_for(|c| *c).await;
+                    watch.store(true, std::sync::atomic::Ordering::Relaxed);
+                });
+                let r = tokio::task::spawn_blocking({
+                    let words = words.clone();
+                    move || run_here(words, limit, None, &stop)
+                })
+                .await;
+                relay.abort();
+                r.unwrap_or_else(|_| Err(Fail::Start("the program couldn't be waited for".into())))
+            }
+            How::On(r) => {
+                let conn = self.conn(r).await?;
+                let mut closed = self.closed.subscribe();
+                let ran = tokio::select! {
+                    ran = ssh::run_on(&conn, &words, limit) => ran,
+                    _ = closed.wait_for(|c| *c) => return Err("the tab was closed".into()),
+                };
+                match ran {
+                    Ok((out, err, code)) => Ok(Done { out, err, code }),
+                    Err(e) => match e.downcast::<ssh::TimedOut>() {
+                        Ok(t) => Err(Fail::TooLong(t.out, t.err)),
+                        Err(e) if e.is::<ssh::Lost>() => {
+                            *r.conn.lock().await = None;
+                            return Err(format!("the connection to {} was lost", r.ssh.target.host));
+                        }
+                        Err(e) => return Err(format!("{program} couldn't be run on {}: {e:#}", r.ssh.target.host)),
+                    },
+                }
+            }
+        };
+        let done = ran.map_err(|f| match f {
+            Fail::Start(why) => why,
+            Fail::Missing => missing(&program, None),
+            Fail::Closed => "the tab was closed".into(),
+            Fail::TooLong(out, err) => match question(&out, &err) {
+                Some(q) => format!("{program} waited for input and was ended after {} seconds: {q}", limit.as_secs().max(1)),
+                None => format!("{program} took longer than {} seconds and was ended", limit.as_secs().max(1)),
+            },
+        })?;
+        if let Some(host) = self.host()
+            && let Some(m) = lacks(&program, host, done.code, &words_of(&done.err, b"").unwrap_or_default())
+        {
+            return Err(m);
+        }
+        Ok(done)
+    }
+
+    /// Runs `words`; its output and error text when it ended well, an error with its own words when it didn't.
+    pub async fn run(&self, words: Vec<String>) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let program = words.first().cloned().unwrap_or_default();
+        let d = self.go(words).await?;
+        match d.code {
+            0 => Ok((d.out, d.err)),
+            code => Err(failure(&program, code, &d.out, &d.err)),
+        }
+    }
+}
+
+/// Tells a program's thread to stop when the call waiting for it is dropped.
+struct Stopper(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Stopper {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The most of a stream that is kept: a hair over what `read` takes, so it can say it was too long.
+const MAX_OUT_RAW: usize = MAX_OUT + 1;
+
+/// Starts `words` here and waits for it, on this thread: input closed, output kept (4 MiB of each
+/// stream), ended with what it started at `limit` or when `stop` is set. `path` is where a
+/// program is looked for (a test's); else the shell's PATH, else the app's.
+fn run_here(words: Vec<String>, limit: Duration, path: Option<&std::ffi::OsStr>, stop: &std::sync::atomic::AtomicBool) -> Result<Done, Fail> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let path = path
+        .map(std::ffi::OsString::from)
+        .or_else(|| crate::support::shell_env().iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.into()))
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    let (argv, beside) = crate::term::through_cmd_whole(words, &path).map_err(Fail::Start)?;
+    let mut cmd = std::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
+    crate::support::with_shell_env(&mut cmd);
+    // cmd looks a `.cmd` up again by its name: the folder it was found in goes first, plainly.
+    if let Some(dir) = beside
+        && let Ok(p) = std::env::join_paths(std::iter::once(dir).chain(std::env::split_paths(&path)))
+    {
+        cmd.env("PATH", p);
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    crate::term::no_window(&mut cmd);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // A session of its own: no terminal for a program to ask on, and one group to end.
+        // SAFETY: setsid is safe to call between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            })
+        };
+    }
+    let mut child = cmd.spawn().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => Fail::Missing,
+        std::io::ErrorKind::PermissionDenied => Fail::Start(format!("{} may not be run here: {e}", argv[0])),
+        _ if e.raw_os_error() == Some(193) => {
+            Fail::Start(format!("{} on your PATH is a script Windows can't start: give the path of a .exe as the session's program", argv[0]))
+        }
+        _ => Fail::Start(format!("{} couldn't be started: {e}", argv[0])),
+    })?;
+    let read = |mut from: Box<dyn Read + Send>| {
+        let (buf, done) = (Arc::new(Mutex::new(Vec::<u8>::new())), Arc::new(AtomicBool::new(false)));
+        let (b, d) = (buf.clone(), done.clone());
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n @ 1..) = from.read(&mut chunk) {
+                let mut b = b.lock().unwrap();
+                let room = MAX_OUT_RAW.saturating_sub(b.len());
+                b.extend_from_slice(&chunk[..n.min(room)]);
+            }
+            d.store(true, Relaxed);
+        });
+        (buf, done)
+    };
+    let (out, out_done) = read(Box::new(child.stdout.take().unwrap()));
+    let (err, err_done) = read(Box::new(child.stderr.take().unwrap()));
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if stop.load(Relaxed) => {
+                end_tree(&mut child);
+                return Err(Fail::Closed);
+            }
+            Ok(None) if started.elapsed() >= limit => {
+                // What it printed so far, for telling a question from a slow answer.
+                let (o, e) = (out.lock().unwrap().clone(), err.lock().unwrap().clone());
+                end_tree(&mut child);
+                return Err(Fail::TooLong(o, e));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => return Err(Fail::Start(format!("{} couldn't be waited for: {e}", argv[0]))),
+        }
+    };
+    // The rest of what it wrote is on its way; a program it left running may keep the pipes open.
+    let waited = std::time::Instant::now();
+    while !(out_done.load(Relaxed) && err_done.load(Relaxed)) && waited.elapsed() < Duration::from_millis(500) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let taken = |b: &Arc<Mutex<Vec<u8>>>| std::mem::take(&mut *b.lock().unwrap());
+    Ok(Done { out: taken(&out), err: taken(&err), code: status.code().map_or(1, |c| c as u32) })
+}
+
+/// Ends the program and what it started. Windows: `taskkill /T` (the child of a `.cmd` shim, which
+/// killing the shim alone leaves running). Elsewhere the program's own session (`setsid`) gets
+/// TERM, which `sudo` passes on, and KILL two seconds later if anything is still there.
+fn end_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let mut kill = std::process::Command::new("taskkill");
+        kill.args(["/PID", &child.id().to_string(), "/T", "/F"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        crate::term::no_window(&mut kill);
+        let _ = kill.status();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    #[cfg(unix)]
+    {
+        let group = -(child.id() as i32);
+        // SAFETY: a signal to the group this program started.
+        unsafe { libc::kill(group, libc::SIGTERM) };
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < until && !matches!(child.try_wait(), Ok(Some(_))) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // SAFETY: as above.
+        unsafe { libc::kill(group, libc::SIGKILL) };
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+// ---- what a place's tab does
+
+/// What the page's list shows: the items, the context they came from (to hand back with every
+/// action and tab opened from it), what else was said beside them, and for each item whether an
+/// action may be offered (`Item::actionable`).
+#[derive(Serialize, Clone, Debug)]
+pub struct Listed {
+    pub items: Vec<Item>,
+    pub actionable: Vec<bool>,
+    pub context: String,
+    pub said: String,
+}
+
+type Answer = Option<Result<Listed, String>>;
+
+/// A place's tab: its engine, its program and the runner that starts it. One list runs at a time:
+/// a second ask while one runs gets that one's answer, unless an action finished since (then it
+/// starts a fresh list). No `Debug`: the runner may hold a password.
+pub struct PlaceTab {
+    place: Place,
+    runner: Runner,
+    /// Counted up each time an action ends: a list that began before it isn't joined after it.
+    epoch: std::sync::atomic::AtomicU64,
+    seq: std::sync::atomic::AtomicU64,
+    listing: Mutex<Option<(u64, u64, tokio::sync::watch::Receiver<Answer>)>>,
+}
+
+/// Takes the running list out of its slot when the one running it ends, however it ends.
+struct Slot<'a>(&'a PlaceTab, u64);
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        let mut l = self.0.listing.lock().unwrap();
+        if l.as_ref().is_some_and(|(seq, ..)| *seq == self.1) {
+            *l = None;
+        }
+    }
+}
+
+impl PlaceTab {
+    pub fn new(place: Place, runner: Runner) -> Self {
+        Self { place, runner, epoch: 0.into(), seq: 0.into(), listing: Mutex::new(None) }
+    }
+
+    /// Ends the running program and the connection; the tab's asks end with an error.
+    pub fn close(&self) {
+        self.runner.close();
+    }
+
+    /// The place's containers. A second ask while one runs gets its answer.
+    pub async fn list(&self) -> Result<Listed, String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let epoch = self.epoch.load(Relaxed);
+        // The lock is held only in here, never across an await.
+        let ask = {
+            let mut slot = self.listing.lock().unwrap();
+            match slot.as_ref().filter(|(_, e, _)| *e == epoch) {
+                Some((_, _, rx)) => Err(rx.clone()),
+                None => {
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    let seq = self.seq.fetch_add(1, Relaxed) + 1;
+                    *slot = Some((seq, epoch, rx));
+                    Ok((tx, seq))
+                }
+            }
+        };
+        let (tx, seq) = match ask {
+            Ok(mine) => mine,
+            Err(mut rx) => {
+                let got = rx.wait_for(|a| a.is_some()).await.map_err(|_| "the list was interrupted".to_string())?;
+                return got.clone().unwrap_or_else(|| Err("the list was interrupted".into()));
+            }
+        };
+        let _slot = Slot(self, seq);
+        let r = self.list_now().await;
+        tx.send_replace(Some(r.clone()));
+        r
+    }
+
+    async fn list_now(&self) -> Result<Listed, String> {
+        let mut place = self.place.clone();
+        // An empty context is the engine's current one: its name is looked up once here and every
+        // action and tab from this list carries it, so a click can't go where the current one moved to.
+        // With DOCKER_HOST set, `docker context show` says `default`, and `--context default` is
+        // that DOCKER_HOST (checked on Docker 29), so the name stays true to where the list went.
+        if place.engine == Engine::Docker && place.context.is_empty() {
+            let done = self.runner.go(argv(&place, &Action::Context, None)?).await?;
+            let name = String::from_utf8_lossy(&done.out).lines().next().unwrap_or("").trim().to_string();
+            if done.code != 0 || context(&name).is_err() {
+                let program = name_of(place.engine);
+                return Err(format!(
+                    "couldn't tell which context {program} uses: {}",
+                    if done.code != 0 {
+                        failure(program, done.code, &done.out, &done.err)
+                    } else {
+                        format!("it answered \"{}\"", shown(&cut(&name, 64), false))
+                    }
+                ));
+            }
+            place.context = name;
+        }
+        let done = self.runner.go(argv(&place, &Action::List, None)?).await?;
+        let (items, said) = read(place.engine, &done.out, &done.err, done.code)?;
+        Ok(Listed { actionable: items.iter().map(Item::actionable).collect(), items, context: place.context, said })
+    }
+
+    /// `start`, `stop`, `restart` (the program's own answer, usually the name) or `details`
+    /// (the engine's own text, secrets left out), on `target`, in the context `context` the list
+    /// came with unless the session names one.
+    pub async fn act(&self, target: &Target, action: &str, context: &str) -> Result<String, String> {
+        let a = match action {
+            "start" => Action::Start,
+            "stop" => Action::Stop,
+            "restart" => Action::Restart,
+            "details" => Action::Details,
+            other => return Err(format!("\"{}\" isn't something to do to a container here", shown(&cut(other, 32), false))),
+        };
+        let mut place = self.place.clone();
+        if place.context.is_empty() {
+            place.context = context.into();
+        }
+        let words = argv(&place, &a, Some(target))?;
+        let program = words[0].clone();
+        let done = self.runner.go(words).await;
+        // The next list is a fresh one, the action's outcome in it.
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let done = done?;
+        if done.code != 0 {
+            return Err(failure(&program, done.code, &done.out, &done.err));
+        }
+        let text = String::from_utf8_lossy(&done.out);
+        Ok(match a {
+            Action::Details => details(&text),
+            _ => shown(text.trim(), true),
+        })
+    }
+}
+
+/// Environment variables whose values aren't secret and are worth seeing; every other value in an
+/// `Env` list is left out (a value may be a secret whatever its name says).
+fn plain_env(name: &str) -> bool {
+    matches!(name, "PATH" | "HOME" | "LANG" | "LC_ALL" | "TZ" | "TERM" | "HOSTNAME" | "PWD" | "SHELL" | "USER" | "SHLVL")
+        || name.ends_with("_VERSION")
+        || name.ends_with("_HOME")
+}
+
+/// An engine's description with secrets' values left out: every value of an `Env` list but the
+/// plain ones (`plain_env`), then what the logs leave out (`term::redacted`) over the rest. The
+/// logs' own filter alone isn't enough: it needs a value of six characters, and
+/// `"POSTGRES_PASSWORD=abc"` is shorter. Fails towards hiding: an `Env` element that isn't a
+/// string is left out too.
+pub fn details(text: &str) -> String {
+    let b = text.as_bytes();
+    let (mut out, mut i) = (String::with_capacity(text.len()), 0);
+    // The end of the JSON string starting at `i`, after its closing quote (or the end of the text).
+    let end_of = |i: usize| {
+        let mut j = i + 1;
+        while j < b.len() && b[j] != b'"' {
+            j += if b[j] == b'\\' { 2 } else { 1 };
+        }
+        (j + 1).min(b.len())
+    };
+    let skip = |mut j: usize| {
+        while j < b.len() && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        j
+    };
+    while i < b.len() {
+        if b[i] != b'"' {
+            let next = text[i..].find('"').map_or(b.len(), |n| i + n);
+            out.push_str(&text[i..next]);
+            i = next;
+            continue;
+        }
+        let e = end_of(i);
+        out.push_str(&text[i..e]);
+        let colon = skip(e);
+        let open = skip(colon + 1);
+        if &text[i..e] != "\"Env\"" || b.get(colon) != Some(&b':') || b.get(open) != Some(&b'[') {
+            i = e;
+            continue;
+        }
+        out.push_str(&text[e..=open]);
+        i = open + 1;
+        loop {
+            let j = skip(i);
+            out.push_str(&text[i..j]);
+            i = j;
+            match b.get(i) {
+                None | Some(b']') => break,
+                Some(b',') => {
+                    out.push(',');
+                    i += 1;
+                }
+                Some(b'"') => {
+                    let e = end_of(i);
+                    let lit = &text[i..e];
+                    let inner = lit.get(1..lit.len().saturating_sub(1)).unwrap_or("");
+                    match inner.split_once('=') {
+                        Some((name, _)) if plain_env(name) => out.push_str(lit),
+                        Some((name, _)) => out.push_str(&format!("\"{name}=[left out]\"")),
+                        None => out.push_str(lit),
+                    }
+                    i = e;
+                }
+                Some(_) => {
+                    // Not a string: whatever it is, up to the next separator, is left out.
+                    out.push_str("\"[left out]\"");
+                    i = text[i..].find([',', ']']).map_or(b.len(), |n| i + n);
+                }
+            }
+        }
+    }
+    shown(&crate::term::redacted(&out), true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::{Path, PathBuf};
 
     const PS: &[u8] = include_bytes!("containers/samples/docker-ps.jsonl");
     const INSPECT: &str = include_str!("containers/samples/docker-inspect.json");
@@ -329,6 +990,11 @@ mod tests {
         argv(p, a, t).unwrap()
     }
 
+    /// What `read` makes of a list that ended well.
+    fn items(out: &[u8], err: &[u8]) -> Vec<Item> {
+        read(Engine::Docker, out, err, 0).unwrap().0
+    }
+
     #[test]
     fn docker_lines() {
         let t = target("web-1");
@@ -352,6 +1018,8 @@ mod tests {
             assert_eq!(line(&p, &Action::Restart, Some(&t)), with(&["restart", "web-1"]));
             assert_eq!(line(&p, &Action::Details, Some(&t)), with(&["inspect", "web-1"]));
         }
+        // which context is in use is asked of the program itself, with no context of its own
+        assert_eq!(line(&place(&["sudo", "docker"], "prod"), &Action::Context, None), v(&["sudo", "docker", "context", "show"]));
         // an action with no container chosen, and one on a kind Docker lists only in a Swarm
         let p = place(&[], "");
         assert!(argv(&p, &Action::Logs, None).is_err());
@@ -375,8 +1043,12 @@ mod tests {
             assert!(argv(&place(&[], ""), &Action::Shell { shell: bad.into() }, Some(&t)).is_err(), "{bad:?}");
         }
         assert!(argv(&place(&[], ""), &Action::Shell { shell: "sh -c id".into() }, Some(&t)).is_ok(), "after the name, every word is the command's");
-        // a program of the session is never an option of its own
+        // a program of the session is never an option of its own, nor empty
         assert!(argv(&place(&["-H", "x"], ""), &Action::List, None).is_err());
+        for empty in [&[""][..], &["", "docker"][..]] {
+            let e = argv(&place(empty, ""), &Action::List, None).unwrap_err();
+            assert!(e.contains("program is empty"), "{e}");
+        }
     }
 
     #[test]
@@ -403,7 +1075,8 @@ mod tests {
 
     #[test]
     fn docker_list_is_read() {
-        let items = read(Engine::Docker, PS, b"").unwrap();
+        let (items, said) = read(Engine::Docker, PS, b"", 0).unwrap();
+        assert_eq!(said, "");
         assert_eq!(items.len(), 3);
         assert_eq!(items.iter().map(|i| i.running).collect::<Vec<_>>(), [true, true, false], "running first");
         let web = items.iter().find(|i| i.name == "xtm-ct2-web").unwrap();
@@ -429,7 +1102,7 @@ mod tests {
     fn ports_are_read_as_docker_prints_them() {
         let one = |ports: &str| {
             let l = format!(r#"{{"Names":"a","State":"running","Ports":"{ports}"}}"#);
-            read(Engine::Docker, l.as_bytes(), b"").unwrap().remove(0).ports
+            items(l.as_bytes(), b"").remove(0).ports
         };
         assert_eq!(one("0.0.0.0:8080->80/tcp, [::]:8080->80/tcp"), "8080→80", "IPv6 twin is dropped");
         assert_eq!(one("0.0.0.0:8000-8002->8000-8002/tcp"), "8000-8002→8000-8002");
@@ -466,7 +1139,7 @@ mod tests {
     #[test]
     fn a_listed_name_that_is_refused_is_still_shown() {
         let l = "{\"Names\":\"web; rm -rf /\",\"State\":\"running\"}\n{\"Names\":\"a\\nb\\u001b[31m\",\"State\":\"exited\"}";
-        let items = read(Engine::Docker, l.as_bytes(), b"").unwrap();
+        let items = items(l.as_bytes(), b"");
         assert_eq!(items.len(), 2);
         assert!(items.iter().all(|i| !i.actionable()));
         assert_eq!(items[0].name, "web; rm -rf /");
@@ -476,64 +1149,86 @@ mod tests {
     #[test]
     fn what_isnt_json_is_said() {
         let down = "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n";
-        assert_eq!(read(Engine::Docker, b"", down.as_bytes()), Err(down.trim().to_string()));
+        // a program that failed gives its own words, never an empty list
+        assert_eq!(read(Engine::Docker, b"", down.as_bytes(), 1), Err(down.trim().to_string()));
+        assert_eq!(read(Engine::Docker, PS, b"permission denied", 1), Err("permission denied".into()), "a list from a program that failed isn't one");
         let table = "CONTAINER ID   IMAGE   COMMAND\nabc   nginx   \"x\"\n";
-        let e = read(Engine::Docker, table.as_bytes(), b"").unwrap_err();
+        let e = read(Engine::Docker, table.as_bytes(), b"", 0).unwrap_err();
         assert!(e.starts_with("docker answered with something that isn't a list: CONTAINER ID"), "{e}");
-        // the program's own words win when it said something
-        assert_eq!(read(Engine::Docker, table.as_bytes(), b"permission denied").unwrap_err(), "permission denied");
-        // never emptied to "no containers"
-        assert!(read(Engine::Docker, b"", b"warning: x").is_err());
-        assert!(read(Engine::Docker, b"[]", b"").is_err(), "a JSON array is not Docker's lines");
+        // its own words win when it said something
+        assert_eq!(read(Engine::Docker, table.as_bytes(), b"permission denied", 0).unwrap_err(), "permission denied");
+        assert!(read(Engine::Docker, b"[]", b"", 0).is_err(), "a JSON array is not Docker's lines");
         // control characters in what a program said are written out
-        let e = read(Engine::Docker, b"", b"denied\x1b[2J").unwrap_err();
+        let e = read(Engine::Docker, b"", b"denied\x1b[2J", 3).unwrap_err();
         assert!(!e.contains('\u{1b}'), "{e:?}");
     }
 
     #[test]
+    fn a_program_that_ended_badly_gives_its_words_or_its_code() {
+        assert_eq!(failure("docker", 1, b"", b"  \n"), "docker ended with exit code 1 and said nothing", "blanks aren't words");
+        assert_eq!(failure("docker", 2, b"", b"\xc2\xa0\t\n"), "docker ended with exit code 2 and said nothing", "nor are unusual ones");
+        assert_eq!(failure("docker", 1, b"only on stdout", b""), "only on stdout");
+        let long = "e".repeat(100_000);
+        assert!(failure("docker", 1, b"", long.as_bytes()).chars().count() < 2100);
+        let f = failure("docker", 1, b"", b"bad\x1b[31m\nsecond line\x07");
+        assert!(!f.contains('\u{1b}') && !f.contains('\u{7}') && f.contains("second line"), "{f:?}");
+        // sudo that wants a password is told what to do
+        let f = failure("sudo", 1, b"", b"sudo: a terminal is required to read the password\n");
+        assert!(f.contains("NOPASSWD"), "{f}");
+        assert!(!failure("docker", 1, b"", b"wrong password").contains("NOPASSWD"));
+    }
+
+    #[test]
     fn an_empty_list_is_an_empty_list() {
-        assert_eq!(read(Engine::Docker, b"", b""), Ok(vec![]));
-        assert_eq!(read(Engine::Docker, b"\n\n", b"  \n"), Ok(vec![]));
+        assert_eq!(read(Engine::Docker, b"", b"", 0), Ok((vec![], String::new())));
+        assert_eq!(read(Engine::Docker, b"\n\n", b"  \n", 0), Ok((vec![], String::new())), "blanks on standard error aren't a warning");
+        assert_eq!(read(Engine::Docker, b"", b"\xc2\xa0\n", 0), Ok((vec![], String::new())));
+        // a warning from a program that ended well is an empty list with a note
+        assert_eq!(read(Engine::Docker, b"", b"WARNING: x\n", 0), Ok((vec![], "WARNING: x".into())));
     }
 
     #[test]
-    fn a_warning_beside_a_good_list_is_not_an_error() {
-        let items = read(Engine::Docker, PS, b"WARNING: Plugin x is not valid\n").unwrap();
+    fn a_warning_beside_a_good_list_is_a_note() {
+        let (items, said) = read(Engine::Docker, PS, b"WARNING: Plugin x is not valid\n", 0).unwrap();
         assert_eq!(items.len(), 3);
+        assert_eq!(said, "WARNING: Plugin x is not valid");
     }
 
     #[test]
-    fn a_line_that_is_not_a_container_is_never_dropped() {
+    fn a_line_that_is_not_a_container_is_never_dropped_silently() {
         let good = r#"{"Names":"a","State":"running"}"#;
-        // JSON that is not a container, alone and among good lines
         for bad in ["42", r#"{"Foo":1}"#, r#"["a"]"#, "null", r#"{"Names":""}"#, "not json {"] {
-            let alone = read(Engine::Docker, bad.as_bytes(), b"").unwrap_err();
+            // alone, nothing is a list
+            let alone = read(Engine::Docker, bad.as_bytes(), b"", 0).unwrap_err();
             assert!(alone.contains("isn't a list") && alone.contains(bad), "{alone}");
+            // among good lines the list stands, and the note counts what couldn't be read
             let mixed = format!("{good}\n{bad}\n{good}");
-            let e = read(Engine::Docker, mixed.as_bytes(), b"").unwrap_err();
-            assert!(e.contains("line 2") && e.contains(bad), "{e}");
+            let (items, said) = read(Engine::Docker, mixed.as_bytes(), b"", 0).unwrap();
+            assert_eq!(items.len(), 2);
+            assert_eq!(said, "1 line of docker's list couldn't be read");
         }
+        let two = format!("{good}\nx\ny");
+        assert_eq!(read(Engine::Docker, two.as_bytes(), b"w", 0).unwrap().1, "w\n2 lines of docker's list couldn't be read");
         // unknown fields are ignored, missing ones tolerated
-        let items = read(Engine::Docker, br#"{"Names":"a","Zzz":[1,2],"Ports":null}"#, b"").unwrap();
+        let items = items(br#"{"Names":"a","Zzz":[1,2],"Ports":null}"#, b"");
         assert_eq!((items[0].image.as_str(), items[0].state.as_str(), items[0].running), ("", "", false));
         // the first of several names
-        let items = read(Engine::Docker, br#"{"Names":"a,b/a","State":"running","Status":"Up 1 hour"}"#, b"").unwrap();
-        assert_eq!(items[0].name, "a");
+        let it = self::items(br#"{"Names":"a,b/a","State":"running","Status":"Up 1 hour"}"#, b"");
+        assert_eq!(it[0].name, "a");
         // CRLF lines
-        assert_eq!(read(Engine::Docker, format!("{good}\r\n{good}\r\n").as_bytes(), b"").unwrap().len(), 2);
+        assert_eq!(self::items(format!("{good}\r\n{good}\r\n").as_bytes(), b"").len(), 2);
     }
 
     #[test]
     fn output_is_bounded() {
         let big = vec![b'x'; MAX_OUT + 1];
-        let e = read(Engine::Docker, &big, b"").unwrap_err();
+        let e = read(Engine::Docker, &big, b"", 0).unwrap_err();
         assert!(e.contains("too long"), "{e}");
         let long = "e".repeat(100_000);
-        let e = read(Engine::Docker, b"", long.as_bytes()).unwrap_err();
+        let e = read(Engine::Docker, b"", long.as_bytes(), 1).unwrap_err();
         assert!(e.chars().count() < 2100, "{}", e.len());
         let line = format!(r#"{{"Names":"a","Image":"{}"}}"#, "i".repeat(100_000));
-        let items = read(Engine::Docker, line.as_bytes(), b"").unwrap();
-        assert!(items[0].image.chars().count() < 600);
+        assert!(items(line.as_bytes(), b"")[0].image.chars().count() < 600);
     }
 
     #[test]
@@ -542,7 +1237,404 @@ mod tests {
             let mut p = place(&[], "");
             p.engine = e;
             assert_eq!(argv(&p, &Action::List, None), Err("not yet".into()));
-            assert_eq!(read(e, b"", b""), Err("not yet".into()));
+            assert_eq!(read(e, b"", b"", 0), Err("not yet".into()));
         }
+    }
+
+    // ---- details: secrets stay out
+
+    #[test]
+    fn details_leave_secret_values_out() {
+        // The logs' own filter wants six characters of value: these are shorter, or shaped otherwise.
+        let env = |entries: &[&str]| {
+            let list: Vec<String> = entries.iter().map(|e| format!("                \"{e}\"")).collect();
+            format!("{{\n            \"Env\": [\n{}\n            ],\n            \"Cmd\": [\"x\"]\n}}", list.join(",\n"))
+        };
+        let shown = details(&env(&["POSTGRES_PASSWORD=abc", "PATH=/usr/bin", "REDIS_VERSION=7.4.12", "API_KEY=k", "TOKEN=t", "SECRET_KEY_BASE=1", "FOO=bar", "NOEQUALS", "A=b=c", "DATABASE_URL=postgres://u:p@h/db"]));
+        for secret in ["abc\"", "=k\"", "=t\"", "=1\"", "=bar", "b=c", "u:p@"] {
+            assert!(!shown.contains(secret), "{secret} in {shown}");
+        }
+        assert!(shown.contains("\"POSTGRES_PASSWORD=[left out]\"") && shown.contains("\"FOO=[left out]\""), "{shown}");
+        assert!(shown.contains("\"PATH=/usr/bin\"") && shown.contains("\"REDIS_VERSION=7.4.12\"") && shown.contains("\"NOEQUALS\""), "{shown}");
+        // the same on one line, with escapes in a value, and an element that isn't a string
+        let inline = details(r#"{"Env":["A=\"q\"x","PASSWORD=pw"]}"#);
+        assert!(!inline.contains("pw") && !inline.contains("\\\"q"), "{inline}");
+        assert!(details(r#"{"Env2":["B=c"]}"#).contains("B=c"), "other keys are left alone");
+        let odd = details(r#"{"Env":[{"k":"secretvalue"},12345,null,"X=y"]}"#);
+        assert!(!odd.contains("secretvalue") && !odd.contains("12345") && !odd.contains("=y"), "{odd}");
+        // an Env deeper in the text, and two of them
+        let nested = details(r#"{"a":{"Config":{"Env":["S=1"]}},"b":{"Env":["T=2"]}}"#);
+        assert!(!nested.contains("S=1") && !nested.contains("T=2"), "{nested}");
+        // other places a secret turns up are the logs' own filter's
+        let key = format!("AKIA{}", "ABCDEFGHIJKLMNOP"); // built here: a key's shape in the source would trip the repository's own scan
+        let cmd = details(&format!("{{\n  \"Cmd\": [\"--password=hunter22\", \"-e\", \"AWS_KEY={key}\"]\n}}"));
+        assert!(!cmd.contains("hunter22") && !cmd.contains(&key), "{cmd}");
+        // what isn't a secret stays: the sample's text but for its two Env values
+        let d = details(INSPECT);
+        assert!(d.contains("\"Image\": \"redis:7.4\"") && d.contains("\"PATH=/usr/local/sbin"), "{d}");
+        assert!(d.contains("REDIS_VERSION=7.4.12"));
+        assert_eq!(d.lines().count(), INSPECT.lines().count(), "the lines stay as they were");
+        // control characters in it are written out, line breaks stay
+        assert!(!details("a\u{1b}[31mb\nc").contains('\u{1b}'));
+    }
+
+    // ---- running it
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("xtm-ct3-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A fake `docker` in `dir`: a `.cmd` on Windows, a script elsewhere. Each says what to do
+    /// when called; both write what they were called with to `log` in `dir`.
+    fn fake(dir: &Path, cmd: &str, sh: &str) -> PathBuf {
+        if cfg!(windows) {
+            let f = dir.join("docker.cmd");
+            std::fs::write(&f, format!("@echo off\r\n{}\r\n", cmd.replace('\n', "\r\n"))).unwrap();
+            f
+        } else {
+            let f = dir.join("docker");
+            std::fs::write(&f, format!("#!/bin/sh\n{sh}\n")).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            f
+        }
+    }
+
+    fn at(dir: &Path, f: &Path) -> Place {
+        let _ = dir;
+        place(&[&f.to_string_lossy()], "")
+    }
+
+    fn ps_line() -> &'static str {
+        r#"{"Names":"web","State":"running","Status":"Up 1 hour","Image":"nginx"}"#
+    }
+
+    fn calls(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("log.txt")).unwrap_or_default().lines().map(|l| l.trim().to_string()).collect()
+    }
+
+    /// A fake that logs its arguments, answers `context show` with a, then b, and lists one container.
+    fn context_fake(dir: &Path, nap: &str) -> PathBuf {
+        let (nap_cmd, nap_sh) = match nap {
+            "" => (String::new(), String::new()),
+            n => (format!("ping -n {n} 127.0.0.1 >nul"), format!("sleep {}", n.parse::<u32>().unwrap() - 1)),
+        };
+        fake(
+            dir,
+            &format!(
+                "echo %*>>\"%~dp0log.txt\"\n{nap_cmd}\nif \"%1\"==\"context\" (\n  if exist \"%~dp0n\" (echo b) else (echo a& type nul>\"%~dp0n\")\n  exit /b 0\n)\nif \"%~3\"==\"ps\" echo {ps}\nif \"%1\"==\"ps\" echo {ps}\nexit /b 0",
+                ps = ps_line()
+            ),
+            &format!(
+                "echo \"$@\" >> \"$(dirname \"$0\")/log.txt\"\n{nap_sh}\nif [ \"$1\" = context ]; then if [ -e \"$(dirname \"$0\")/n\" ]; then echo b; else echo a; : > \"$(dirname \"$0\")/n\"; fi; exit 0; fi\ncase \" $* \" in *\" ps \"*) echo '{ps}';; esac",
+                ps = ps_line()
+            ),
+        )
+    }
+
+    fn tab(p: Place) -> PlaceTab {
+        PlaceTab::new(p, Runner::here())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_missing_program_is_named() {
+        let e = Runner::here().run(v(&["xtm-ct3-nothing-like-this", "ps"])).await.unwrap_err();
+        assert!(e.contains("xtm-ct3-nothing-like-this") && e.contains("isn't installed or isn't on the PATH"), "{e}");
+        assert!(!e.contains('\n'));
+        // on a server the shell's PATH may be the reason, and it says so
+        let m = lacks("docker", "web1", 127, "sh: 1: docker: not found\n").unwrap();
+        assert!(m.contains("docker") && m.contains("isn't installed or isn't on the PATH of web1") && m.contains("/usr/local/bin"), "{m}");
+        assert!(lacks("docker", "web1", 127, "bash: line 1: docker: command not found").is_some());
+        assert!(lacks("/opt/bin/docker", "web1", 126, "bash: /opt/bin/docker: Permission denied").unwrap().contains("can't be run"));
+        // a failure of the program itself, or of the container, is not a missing program
+        assert_eq!(lacks("docker", "web1", 1, "docker: not found"), None);
+        assert_eq!(lacks("docker", "web1", 127, "OCI runtime exec failed: exec: \"sh\": executable file not found in $PATH"), None);
+        assert_eq!(lacks("docker", "web1", 127, "something else entirely"), None);
+        // a shell that isn't POSIX is told apart
+        let m = lacks("docker", "winbox", 127, "'docker' is not recognized as an internal or external command").unwrap();
+        assert!(m.contains("isn't installed or isn't on the PATH of winbox") && m.contains("POSIX"), "{m}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_program_that_waits_is_given_up_on() {
+        let dir = scratch("waits");
+        // It asks, without a line break, and then waits (its own input is closed from the start).
+        let f = fake(
+            &dir,
+            "<nul set /p =Password: 1>&2\nping -n 31 127.0.0.1 >nul",
+            "printf 'Password: ' >&2\nsleep 30",
+        );
+        let t = PlaceTab { runner: Runner::here().with_limit(Duration::from_secs(1)), ..tab(at(&dir, &f)) };
+        let started = std::time::Instant::now();
+        let e = t.list().await.unwrap_err();
+        assert!(e.contains("waited for input") && e.contains("Password:"), "{e}");
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        // The next ask starts again: nothing is stuck behind the first.
+        let e = t.list().await.unwrap_err();
+        assert!(e.contains("waited for input"), "{e}");
+        // Only that is said as waiting: a slow answer took too long.
+        let slow = fake(&dir, "ping -n 31 127.0.0.1 >nul", "sleep 30");
+        let t = PlaceTab { runner: Runner::here().with_limit(Duration::from_secs(1)), ..tab(at(&dir, &slow)) };
+        let e = t.list().await.unwrap_err();
+        assert!(e.contains("took longer than 1 seconds") && !e.contains("waited for input"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_list_while_one_runs_starts_no_second_program() {
+        let dir = scratch("second");
+        let f = context_fake(&dir, "3");
+        let t = Arc::new(tab(at(&dir, &f)));
+        let (a, b) = tokio::join!(t.list(), t.list());
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!((a.context.as_str(), b.context.as_str()), ("a", "a"), "the same answer");
+        assert_eq!(a.items.len(), 1);
+        let log = calls(&dir);
+        assert_eq!(log.iter().filter(|l| l.contains("ps")).count(), 1, "{log:?}");
+        assert_eq!(log.iter().filter(|l| l.starts_with("context")).count(), 1, "{log:?}");
+        // Once it ended, the next ask is a new one.
+        let c = t.list().await.unwrap();
+        assert_eq!(c.context, "b");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_action_while_a_list_runs_is_not_lost_and_the_next_list_is_fresh() {
+        let dir = scratch("during");
+        let f = context_fake(&dir, "3");
+        let t = Arc::new(tab(at(&dir, &f)));
+        let list = tokio::spawn({
+            let t = t.clone();
+            async move { t.list().await }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // the list is running (a nap in each of its two programs); an action goes through beside it
+        t.act(&target("web"), "start", "a").await.unwrap();
+        assert!(calls(&dir).iter().any(|l| l.contains("--context a start web")), "{:?}", calls(&dir));
+        // a list asked now does not take the answer of the one that began before the action
+        let later = t.list().await.unwrap();
+        list.await.unwrap().unwrap();
+        let log = calls(&dir);
+        assert_eq!(log.iter().filter(|l| l.contains(" ps ")).count(), 2, "two lists ran: {log:?}");
+        assert_eq!(later.items.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_click_goes_where_the_list_came_from() {
+        let dir = scratch("click");
+        let f = context_fake(&dir, "");
+        let t = tab(at(&dir, &f));
+        let first = t.list().await.unwrap();
+        assert_eq!(first.context, "a");
+        // the current context moves meanwhile (the fake now says b): the click still goes to a
+        t.act(&target("web"), "stop", &first.context).await.unwrap();
+        let second = t.list().await.unwrap();
+        assert_eq!(second.context, "b", "a new list names the new one");
+        t.act(&target("web"), "details", &first.context).await.unwrap();
+        let log = calls(&dir);
+        assert!(log.iter().any(|l| l.ends_with("--context a stop web")), "{log:?}");
+        assert!(log.iter().any(|l| l.ends_with("--context a inspect web")), "{log:?}");
+        assert!(log.iter().any(|l| l.contains("--context a ps -a")) && log.iter().any(|l| l.contains("--context b ps -a")), "{log:?}");
+        // a context that isn't a Docker context's name is refused before anything runs
+        let n = calls(&dir).len();
+        assert!(t.act(&target("web"), "stop", "-H tcp://x").await.is_err());
+        assert!(t.act(&target("web;id"), "stop", "a").await.is_err());
+        assert!(t.act(&target("web"), "rm", "a").await.is_err(), "only the actions of this version");
+        assert_eq!(calls(&dir).len(), n);
+        // a session that names its own context keeps it, whatever the page says
+        let mut p = at(&dir, &f);
+        p.context = "prod".into();
+        let t = tab(p);
+        t.act(&target("web"), "start", "other").await.unwrap();
+        assert!(calls(&dir).iter().any(|l| l.ends_with("--context prod start web")), "{:?}", calls(&dir));
+        assert_eq!(t.list().await.unwrap().context, "prod");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_action_gives_the_programs_words_and_a_good_one_its_answer() {
+        let dir = scratch("words");
+        let f = fake(&dir, "if \"%1\"==\"stop\" (echo Error response from daemon: no such container 1>&2 & exit /b 1)\necho web\nexit /b 0", "if [ \"$1\" = stop ]; then echo 'Error response from daemon: no such container' >&2; exit 1; fi; echo web");
+        let t = tab(at(&dir, &f));
+        let e = t.act(&target("web"), "stop", "").await.unwrap_err();
+        assert_eq!(e, "Error response from daemon: no such container");
+        assert_eq!(t.act(&target("web"), "start", "").await.unwrap(), "web");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closing_the_tab_ends_the_program() {
+        let dir = scratch("close");
+        let f = fake(&dir, "echo %*>>\"%~dp0log.txt\"\nping -n 31 127.0.0.1 >nul", "echo \"$@\" >> \"$(dirname \"$0\")/log.txt\"\nsleep 30");
+        let t = Arc::new(tab(at(&dir, &f)));
+        let list = tokio::spawn({
+            let t = t.clone();
+            async move { t.list().await }
+        });
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let closed = std::time::Instant::now();
+        t.close();
+        let e = list.await.unwrap().unwrap_err();
+        assert!(closed.elapsed() < Duration::from_secs(10), "{:?}", closed.elapsed());
+        assert!(e.contains("closed"), "{e}");
+        // and nothing starts afterwards
+        assert!(t.list().await.is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The limit ends the program for real, with what it started: the `.cmd`'s own child (ping).
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_limit_ends_what_a_cmd_shim_started() {
+        let dir = scratch("tree");
+        // a count of pings no one else runs, so the process can be found by its command line
+        let f = fake(&dir, "ping -n 41 127.0.0.1 >nul", "");
+        let t = PlaceTab { runner: Runner::here().with_limit(Duration::from_secs(1)), ..tab(at(&dir, &f)) };
+        assert!(t.list().await.is_err());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let alive = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "@(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'PING.EXE' -and $_.CommandLine -like '*-n 41 127*' }).Count"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&alive.stdout).trim(), "0", "the shim's child is gone");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A program found as a `.cmd` goes through cmd.exe: the shell line holds `&&` and `>` and must
+    /// reach it whole, or be refused with words.
+    #[cfg(windows)]
+    #[test]
+    fn a_cmd_script_gets_the_shell_line_whole() {
+        let dir = scratch("cmdline");
+        fake(&dir, "echo %*>\"%~dp0args.txt\"", "");
+        let path = std::env::join_paths(std::iter::once(dir.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+        let words = argv(&place(&[], ""), &Action::Shell { shell: String::new() }, Some(&target("web"))).unwrap();
+        let done = run_here(words, Duration::from_secs(10), Some(&path), &Default::default()).map_err(|_| "failed").unwrap();
+        assert_eq!(done.code, 0);
+        let got = std::fs::read_to_string(dir.join("args.txt")).unwrap();
+        assert_eq!(got.trim(), "exec -it web sh -c \"command -v bash >/dev/null 2>&1 && exec bash || exec sh\"");
+        assert!(!dir.join("bash").exists() && !dir.join("null").exists(), "nothing was redirected or run");
+        // a word cmd.exe would take as its own is refused, with words, and nothing runs
+        for bad in ["a&b", "a|b", "a>b", "50%", "say \"hi\"", "x\ny"] {
+            let mut w = v(&["docker", "exec"]);
+            w.push(bad.to_string());
+            let before = dir.join("args.txt").metadata().unwrap().modified().unwrap();
+            let e = match run_here(w, Duration::from_secs(10), Some(&path), &Default::default()) {
+                Err(Fail::Start(e)) => e,
+                _ => panic!("{bad:?} was not refused"),
+            };
+            assert!(e.contains(".cmd script") && !e.contains('\n'), "{e:?}");
+            assert_eq!(dir.join("args.txt").metadata().unwrap().modified().unwrap(), before);
+        }
+        // one with a space is quoted whole, `&` inside it harmless
+        let w = v(&["docker", "exec", "a & b"]);
+        run_here(w, Duration::from_secs(10), Some(&path), &Default::default()).map_err(|_| "failed").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("args.txt")).unwrap().trim(), "exec \"a & b\"");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Output is bounded and a program's output is read whole in between.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_program_prints_is_read_whole() {
+        let dir = scratch("whole");
+        let f = fake(&dir, "echo out\necho err 1>&2\nexit /b 3", "echo out; echo err >&2; exit 3");
+        let d = Runner::here().go(v(&[&f.to_string_lossy()])).await.unwrap();
+        assert_eq!((String::from_utf8_lossy(&d.out).trim(), String::from_utf8_lossy(&d.err).trim(), d.code), ("out", "err", 3));
+        let e = Runner::here().run(v(&[&f.to_string_lossy()])).await.unwrap_err();
+        assert_eq!(e, "err");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// On a server (the in-process one of `ssh::tests`): every word quoted, the program missing there
+    /// told with the PATH note, a slow one given up on at the limit, closing ends it all.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn on_a_server_every_word_is_quoted_and_a_missing_program_is_named() {
+        let _home = crate::ssh::tests::test_home();
+        let port = crate::ssh::tests::echo_server(russh::Preferred::DEFAULT).await;
+        let target = crate::config::Endpoint { host: "127.0.0.1".into(), port, user: "tester".into(), ..Default::default() };
+        let ssh = Ssh { target, ..Default::default() };
+        let runner = Runner::on(ssh.clone(), crate::ssh::tests::yes_prompter()).with_limit(Duration::from_secs(1));
+        let (out, err) = runner.run(v(&["docker", "ps", "a b", "it's"])).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&out), r#"ran: 'docker' 'ps' 'a b' 'it'\''s'"#);
+        assert_eq!(err, b"warn");
+        let e = runner.run(v(&["fail"])).await.unwrap_err();
+        assert_eq!(e, "warn", "its own words");
+        let e = runner.run(v(&["gone", "ps"])).await.unwrap_err();
+        assert!(e.contains("gone isn't installed or isn't on the PATH of 127.0.0.1") && e.contains("/usr/local/bin"), "{e}");
+        let t = std::time::Instant::now();
+        let e = runner.run(v(&["sleep"])).await.unwrap_err();
+        assert!(e.contains("took longer than 1 seconds") && t.elapsed() < Duration::from_secs(8), "{e}");
+        // a place on a server lists through the same connection: the words reach it quoted
+        let tab = PlaceTab::new(place(&[], ""), runner);
+        let e = tab.list().await.unwrap_err();
+        assert!(e.contains("couldn't tell which context docker uses"), "{e}");
+        assert!(crate::ssh::tests::execed().iter().any(|l| l == "'docker' 'context' 'show'"), "{:?}", crate::ssh::tests::execed());
+        tab.close();
+        assert!(tab.list().await.unwrap_err().contains("closed"));
+    }
+
+    /// The "File transfer" tab left its question on the screen after it closed: this one takes it away,
+    /// and the connection it was making with it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closing_the_tab_takes_its_question_away() {
+        let _home = crate::ssh::tests::test_home();
+        let port = crate::ssh::tests::echo_server(russh::Preferred::DEFAULT).await;
+        let target = crate::config::Endpoint { host: "127.0.0.1".into(), port, user: "tester".into(), ..Default::default() };
+        let (prompt, asked) = Prompter::new();
+        let runner = Arc::new(Runner::on(Ssh { target, ..Default::default() }, prompt));
+        let run = tokio::spawn({
+            let runner = runner.clone();
+            async move { runner.run(v(&["docker", "ps"])).await }
+        });
+        // the host key is new: the app asks, and nobody answers
+        let question = tokio::task::spawn_blocking(move || {
+            let q = asked.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(q.title, "Unknown host key");
+            q
+        })
+        .await
+        .unwrap();
+        assert!(!question.reply.is_closed(), "still waiting for the person");
+        runner.close();
+        assert_eq!(run.await.unwrap().unwrap_err(), "the tab was closed");
+        for _ in 0..40 {
+            if question.reply.is_closed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(question.reply.is_closed(), "the question is taken away with the tab");
+    }
+
+    #[test]
+    fn a_pinned_session_runs_by_its_name() {
+        use crate::config::{Pin, PinOpen, Portable};
+        let kind = |open, on: &str, via: bool| Kind::Containers {
+            engine: Engine::Docker,
+            on: on.into(),
+            context: "prod".into(),
+            namespace: String::new(),
+            program: Portable::from("sudo docker"),
+            shell: "/bin/ash".into(),
+            pin: Some(Pin { name: "web-1".into(), container: String::new(), open }),
+            via: via.then(|| Box::new(Ssh::default())),
+        };
+        let (w, server, looked) = pinned(&kind(PinOpen::Shell, "", false)).unwrap();
+        assert_eq!(w, v(&["sudo", "docker", "--context", "prod", "exec", "-it", "web-1", "/bin/ash"]));
+        assert!(server.is_none());
+        assert_eq!(looked, "sudo");
+        let (w, server, _) = pinned(&kind(PinOpen::Logs, "abc", true)).unwrap();
+        assert_eq!(w, v(&["sudo", "docker", "--context", "prod", "logs", "-f", "--tail", "500", "web-1"]));
+        assert!(server.is_some());
+        // a server that isn't there is said
+        let e = pinned(&kind(PinOpen::Shell, "abc", false)).err().unwrap();
+        assert!(e.contains("isn't in this workspace"), "{e}");
     }
 }
