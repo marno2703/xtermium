@@ -246,11 +246,17 @@ function xmlChars(text: string): string | null {
  *  plainly (no end, a tag inside, an entity of the file's own). */
 function svgStyles(svg: string): string[] | null {
   const sheets: string[] = [];
-  const start = /<(?:[\w.-]+:)?style(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
+  const start = /<(?:[\w.-]+:)?style(?=[\s/>])/gi;
+  const tag = /(?:[^>"']|"[^"]*"|'[^']*')*>/y;
   const end = /<\/(?:[\w.-]+:)?style\s*>/iy;
   for (let m = start.exec(svg); m; m = start.exec(svg)) {
-    if (m[0].endsWith("/>")) continue;
-    let [at, sheet] = [start.lastIndex, ""];
+    // A start tag that never ends takes the rest: not tried again at the next `<style`, the picture goes.
+    tag.lastIndex = start.lastIndex;
+    const closed = tag.exec(svg);
+    if (!closed) return null;
+    start.lastIndex = tag.lastIndex;
+    if (closed[0].endsWith("/>")) continue;
+    let [at, sheet] = [tag.lastIndex, ""];
     for (;;) {
       const lt = svg.indexOf("<", at);
       const chars = lt < 0 ? null : xmlChars(svg.slice(at, lt));

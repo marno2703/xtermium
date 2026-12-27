@@ -482,3 +482,25 @@ test("an SVG picture's own style sheets are held to the depth of a page's", () =
   // (A `style="…"` attribute and `@import` were tried in a browser: a nested attribute, 60,000 levels, painted with no harm, and nothing is loaded for an image.)
   assert.ok(fits(asUrl(svg(`<rect style="${deep}"/>`))));
 });
+
+test("an SVG picture is read in one pass, whatever it repeats", () => {
+  // (No closing `>` anywhere: a tag that never ends.)
+  const wrap = (inner: string) => "data:image/svg+xml," + encodeURIComponent(inner);
+  // 140 KB each: a start tag with no end, long runs of name characters after a `<`, every tag a `<use`-like name.
+  const shapes: [string, string, boolean][] = [
+    ["style starts with no end", "<style ".repeat(20000), false],
+    ["quotes with no end", "<style a=\"".repeat(20000), false],
+    ["styles that end", "<style>a{}</style>".repeat(8000), true],
+    ["prefixes", "<" + "a".repeat(140000) + ">", true],
+    ["many prefixes", "<a:b".repeat(30000), true],
+    ["long prefix runs", ("<" + "a".repeat(100)).repeat(1400), true],
+    ["dotted names", ("<" + "a.".repeat(50) + "x").repeat(1400), true],
+    ["entities", "<!ENT".repeat(30000), true],
+  ];
+  for (const [name, inner, shown] of shapes) {
+    const url = wrap(inner);
+    const t = performance.now();
+    assert.equal(pictureFits(url, { n: 0 }), shown, name);
+    assert.ok(performance.now() - t < 250, `${name}: ${Math.round(performance.now() - t)} ms`);
+  }
+});
