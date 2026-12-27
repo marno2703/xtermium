@@ -35,6 +35,7 @@ export const SHAPES = {
   "columns": style("div{column-count:1000;column-gap:0;height:99999px}", "<div>" + rep("<p>x ", 90000)),
   "columns width": style("div{columns:1px;height:99999px}", "<div>" + rep("<p>x ", 90000)),
   "flex nested": rep("<div style='display:flex'>", 190) + rep("<p>x", 50000),
+  "moderate depth, many elements": "<div>".repeat(19) + rep("<p>x", 50000 * 4),
   "deep sup": "<sup>".repeat(190) + "x" + rep("<br>", 50000 * 4),
   "inline-blocks": rep("<span style='display:inline-block;width:3px'>x", 99000),
   "grid repeat": style("div{display:grid;grid-template-columns:repeat(100000,1px)}", "<div>" + rep("<p>x", 90000)),

@@ -228,22 +228,76 @@ export function pictureSize(url: string): [number, number] | null {
   return null;
 }
 
+/** What an XML text says, its character references (`&#123;`, `&#x7b;`, `&lt;`…) written out; null
+ *  for anything else after an `&` (an entity of the file's own), or a number that is no character. */
+function xmlChars(text: string): string | null {
+  let bad = false;
+  const out = text.replace(/&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|(lt|gt|amp|quot|apos));|&/gi, (m, d?: string, h?: string, n?: string) => {
+    if (n) return { lt: "<", gt: ">", amp: "&", quot: '"', apos: "'" }[n.toLowerCase() as "lt"];
+    const code = d ? +d : h ? parseInt(h, 16) : -1;
+    if (code < 1 || code > 0x10ffff || (code >= 0xd800 && code < 0xe000)) bad = true;
+    return bad ? "" : String.fromCodePoint(code);
+  });
+  return bad ? null : out;
+}
+
+/** The text of every `<style>` an SVG holds (with any prefix), as the browser's style parser gets it:
+ *  CDATA as it is, comments gone, character references written out. Null when one can't be read
+ *  plainly (no end, a tag inside, an entity of the file's own). */
+function svgStyles(svg: string): string[] | null {
+  const sheets: string[] = [];
+  const start = /<(?:[\w.-]+:)?style(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
+  const end = /<\/(?:[\w.-]+:)?style\s*>/iy;
+  for (let m = start.exec(svg); m; m = start.exec(svg)) {
+    if (m[0].endsWith("/>")) continue;
+    let [at, sheet] = [start.lastIndex, ""];
+    for (;;) {
+      const lt = svg.indexOf("<", at);
+      const chars = lt < 0 ? null : xmlChars(svg.slice(at, lt));
+      if (chars === null) return null;
+      sheet += chars;
+      end.lastIndex = lt;
+      if (end.test(svg)) {
+        start.lastIndex = end.lastIndex;
+        break;
+      }
+      if (svg.startsWith("<![CDATA[", lt)) {
+        const close = svg.indexOf("]]>", lt);
+        if (close < 0) return null;
+        [sheet, at] = [sheet + svg.slice(lt + 9, close), close + 3];
+      } else if (svg.startsWith("<!--", lt)) {
+        const close = svg.indexOf("-->", lt + 4);
+        if (close < 0) return null;
+        at = close + 3;
+      } else return null;
+    }
+    sheets.push(sheet);
+  }
+  return sheets;
+}
+
 /** Whether a picture written into the page may be shown, adding its pixels to `left.px`. Any raster
  *  picture only when its size could be read (`pictureSize`) and fits: one that can't be (not strict
  *  base64, a kind that isn't read, a header that isn't whole) is left out, and counted by the caller.
  *
  *  An SVG is drawn as an image, which runs no script and loads nothing, and its cost is mostly
  *  paid by the thread that paints (measured: a blur of 10,000, 8,000 pixels of turbulence, patterns
- *  8 deep, a 100,000-pixel dash line and a 1,000,000-pixel width cost the page nothing). What is
- *  paid by the page's own thread is a `<use>` of a `<use>` of a `<use>`: six levels of ten copies
- *  held the renderer for over 40 s, five levels took 3.5 s and four 0.27 s. So an SVG that has any
- *  `<use>` (with any prefix) or declares an entity (which can be made to say the same) is left
- *  out, as one whose text can't be read as written (`svgText`). Honest pictures (logos, icons,
- *  badges) rarely have either; sprites that do lose their picture and are counted. */
+ *  8 deep, a 100,000-pixel dash line, a width of 1,000,000, and a `style=""` or `fill=""` that
+ *  nests 60,000 deep cost the page nothing). What is paid by the page's own thread is a `<use>` of a
+ *  `<use>` of a `<use>`: six levels of ten copies held the renderer for over 40 s, five levels took
+ *  3.5 s and four 0.27 s. So an SVG that has any `<use>` (with any prefix) or declares an entity
+ *  (which can be made to say the same) is left out, as one whose text can't be read as written
+ *  (`svgText`). The other is a `<style>` element that nests (`a{a{a{…` 60,000 times crashed the
+ *  renderer, as in a page): each one's text is read as XML spells it (`svgStyles`) and held to the
+ *  depth of a page's sheets. (`@import` loads nothing for an image.) Honest pictures (logos, icons,
+ *  badges, what Illustrator and Inkscape write, CDATA and all) rarely have a `<use>`; sprites that
+ *  do lose their picture and are counted. */
 export function pictureFits(url: string, left: Left): boolean {
   if (/^data:image\/svg\+xml[;,]/i.test(url.trim())) {
     const text = svgText(url);
-    return text !== null && !/<(?:[\w.-]+:)?use[\s/>]|<!ENTITY/i.test(text);
+    if (text === null || /<(?:[\w.-]+:)?use[\s/>]|<!ENTITY/i.test(text)) return false;
+    const sheets = svgStyles(text);
+    return !!sheets && sheets.every((sheet) => cssDepth(sheet) <= BOUNDS.nest);
   }
   const size = pictureSize(url);
   if (!size) return false;
@@ -579,7 +633,7 @@ export const BOUNDS = {
   depth: 100,
   /** The depth of every element added up. A line of text is laid out against every box round it, so
    *  50,000 line breaks in 100 nested `<sup>` took 6.5 s (21 s at 190), and `<big>` or a
-   *  `vertical-align` do the same. The honest pages of scripts/preview-shapes.mjs are 40,000 to
+   *  `vertical-align` do the same. Past it the page is refused as having too many elements (for how deep they are). The honest pages of scripts/preview-shapes.mjs are 40,000 to
    *  110,000; this is where such a page still lays out in about half a second. */
   work: 1_000_000,
   elements: 60_000,
@@ -762,7 +816,7 @@ export function cleanPage(html: string, o: { head?: string; colour?: Colour; aut
       }
       if (n.nodeType !== 1) continue;
       if (++nodes > BOUNDS.elements) throw new TooBig("many");
-      if ((work += depth + 1) > BOUNDS.work) throw new TooBig("deep");
+      if ((work += depth + 1) > BOUNDS.work) throw new TooBig("many");
       const e = n as Element;
       const tag = e.localName;
       if (e.namespaceURI !== NS) {

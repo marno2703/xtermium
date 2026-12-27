@@ -308,6 +308,8 @@ test("the cleaned page loads and runs nothing, in a frame set up as the editor d
   assert.equal(out.shapes["table spans"][0], "cells");
   assert.equal(out.shapes["table cells with spans"][0], "ok:0");
   assert.equal(out.shapes["deep sup"][0], "deep");
+  // Not deep, so not said to be: 50,000 elements 20 down are too many elements for the depth.
+  assert.equal(out.shapes["moderate depth, many elements"][0], "many");
   for (const name of Object.keys(out.shapes).filter((n) => n.startsWith("limit: cells") || n.startsWith("limit: plain") || n.startsWith("limit: deep") || n.startsWith("limit: sup") || n.startsWith("limit: list") || n.startsWith("limit: nested"))) assert.equal(out.shapes[name][0], "ok:0", name);
   // The depth check holds against the browser's own reading of small random sheets, and reads some of them.
   t.diagnostic(`depth check against the browser: ${out.fuzz.tried} small sheets, ${out.fuzz.finite} read (the rest left out), ${out.fuzz.bad.length} read as shallower than the browser did`);

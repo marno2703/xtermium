@@ -444,3 +444,41 @@ test("the note that a page is being drawn belongs to its own draw: an older one 
   await pause(100);
   assert.equal(slow.length, after);
 });
+
+test("an SVG picture's own style sheets are held to the depth of a page's", () => {
+  const fits = (url: string) => pictureFits(url, { n: 0 });
+  const svg = (inner: string) => `<svg xmlns="http://www.w3.org/2000/svg" xmlns:svg="http://www.w3.org/2000/svg" width="10" height="10">${inner}</svg>`;
+  const asUrl = (text: string) => "data:image/svg+xml," + encodeURIComponent(text);
+  const deep = "a{".repeat(60000);
+  // The sheet that crashed the renderer, however an XML file can spell it.
+  for (const [name, inner] of Object.entries({
+    plain: `<style>${deep}</style>`,
+    "with a type": `<style type="text/css">${deep}</style><rect/>`,
+    cdata: `<style><![CDATA[${deep}]]></style>`,
+    prefix: `<svg:style>${deep}</svg:style>`,
+    "prefix and cdata": `<svg:style><![CDATA[${deep}]]></svg:style >`,
+    "character references": `<style>${"a&#123;".repeat(60000)}</style>`,
+    "hex references": `<style>${"a&#x7b;".repeat(60000)}</style>`,
+    "split by comments": `<style>${"a{<!-- c -->".repeat(60000)}</style>`,
+    "split by cdata": `<style>${"a{<![CDATA[]]>".repeat(60000)}</style>`,
+    "second sheet": `<style>p{fill:red}</style><style>${deep}</style>`,
+    "end tag in cdata": `<style><![CDATA[</style>]]>${deep}</style>`,
+    "brackets": `<style>${"a{b:(".repeat(60000)}</style>`,
+  })) assert.ok(!fits(asUrl(svg(inner))), name);
+  // A sheet that can't be read plainly: no end, a stray tag, an entity, a broken reference.
+  for (const [name, inner] of Object.entries({ "no end": "<style>p{}", "a tag inside": "<style>p{}<b/></style>", entity: "<style>&foo;</style>", "broken reference": "<style>&#xZZ;</style>", "unclosed cdata": "<style><![CDATA[p{}</style>", "huge reference": "<style>&#99999999;</style>" })) assert.ok(!fits(asUrl(svg(inner))), name);
+  // Honest ones: what Illustrator and Inkscape write.
+  const illustrator = `<?xml version="1.0" encoding="utf-8"?><!-- Generator: Adobe Illustrator 27.0.0 --><svg version="1.1" id="Layer_1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" x="0px" y="0px" viewBox="0 0 100 100" style="enable-background:new 0 0 100 100;" xml:space="preserve"><style type="text/css">
+	.st0{fill:#FFFFFF;stroke:#000000;stroke-miterlimit:10;}
+	.st1{fill:none;stroke:#E6007E;stroke-width:2;}
+	@media (min-width:1px){.st2{opacity:.5}}
+</style><g><circle class="st0" cx="50" cy="50" r="40"/><path class="st1" d="M10 10L90 90"/></g></svg>`;
+  const inkscape = `<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><style>
+    <![CDATA[ .a > .b { fill: #fff } /* a < b && c */ .c{stroke:#000;} ]]>
+  </style><style>.d{fill:red}&#32;.e{fill:&quot;x&quot;}</style><rect class="a"/></svg>`;
+  for (const ok of [illustrator, inkscape, svg("<style>.a{fill:red}</style>"), svg("<svg:style>.a{fill:red}</svg:style>"), svg("<style/>"), svg("<rect style='fill:red'/>"), svg("<style>" + "a{b:c}".repeat(5000) + "</style>")]) assert.ok(fits(asUrl(ok)), ok.slice(0, 80));
+  assert.ok(fits("data:image/svg+xml;base64," + Buffer.from(illustrator).toString("base64")));
+  assert.ok(!fits("data:image/svg+xml;base64," + Buffer.from(svg(`<style><![CDATA[${deep}]]></style>`)).toString("base64")));
+  // (A `style="…"` attribute and `@import` were tried in a browser: a nested attribute, 60,000 levels, painted with no harm, and nothing is loaded for an image.)
+  assert.ok(fits(asUrl(svg(`<rect style="${deep}"/>`))));
+});

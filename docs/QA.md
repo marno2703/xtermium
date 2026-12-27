@@ -361,7 +361,7 @@ on disk while previewed, the 2 MB limit and the setting after a restart. Still t
 - A file that would freeze the reading is refused with the reason ("nested too deeply", "too many
   elements", "too many table cells", "takes too long", "too long"), shown in the pane with Text
   staying. The page is read into an inert document a piece at a time and given up past 100 open
-  elements, 60,000 elements, depths added up over 1,000,000 (a line of text lays out against every
+  elements, 60,000 elements, depths added up over 1,000,000 (refused as "too many elements", not "nested too deeply": 50,000 elements 20 down; a line of text lays out against every
   box round it: 50,000 line breaks in 100 nested `<sup>` took 6.5 s, `<big>` and `vertical-align`
   the same), spans over 1,000,000 (a cell costs `colspan × rowspan − 1`, so a plain table is bound by
   its elements alone), 16 tables inside tables or half a second, reading the page's styles
@@ -388,7 +388,7 @@ on disk while previewed, the 2 MB limit and the setting after a restart. Still t
   counted: percent-escaped or otherwise odd base64, AVIF, ICO, and a header that isn't whole. An SVG
   is shown unless it has a `<use>` (any prefix) or declares an entity, or its text isn't plainly read
   (UTF-16, another character set named): `<use>` inside `<use>` is a tree the page's own thread
-  builds (six levels of ten copies held the renderer for over 40 s, five took 3.5 s); blurs,
+  builds (six levels of ten copies held the renderer for over 40 s, five took 3.5 s), and so is one whose `<style>` nests deeper than a page's sheets may (60,000 levels crashed the renderer; the style is read as XML spells it: CDATA, a prefix, comments, character references; one that can't be read plainly goes too; `style=""` attributes and `@import` were tried and cost nothing); blurs,
   turbulence, patterns 8 deep, a dash of 0.0001 and a width of 1,000,000 were painted without the
   page noticing. Sprites that use `<use>` lose their picture.
 - Tests: `scripts/preview-shapes.mjs` has 72 pages, honest ones (a README, a man page, a table
