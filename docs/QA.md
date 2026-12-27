@@ -322,6 +322,45 @@ settings kept over a restart. Still to see:
 - A very long file with wrap on near the 1 MB limit on slow computers: typing measured about
   25 ms slower than with wrap off on a 750 KB file of short lines on this one.
 
+## Preview of HTML and Markdown (the Text and Preview buttons of an editor tab)
+
+Seen working on Windows 11 (WebView2) over DevTools, with a server on this computer that records
+every request and connection (`scripts/preview-hostile.mjs` is the page it was tried with; a copy
+served over `https://127.0.0.1` is the one that gets past the app's own content policy, which
+lets `https:` pictures through): a hostile HTML file and a Markdown file holding the same page see
+no request and no connection on first show, after an edit, on a theme change and on clicks (left,
+Ctrl, Shift, middle, double, Enter on a focused link); the same page uncleaned in a frame with
+only the sandbox is caught reaching out (41 connections), so "none" means something. A link asks
+first with its address written out; the backend refuses every other address and file
+(`scripts/preview-dom.test.mjs` runs the cleaning for real in a headless Edge or Chrome). Light
+and dark, Arabic, a narrow pane, corner radius 0 and 21, a second window, going back to the text
+with the caret, the selection, the scroll place and the undo history as they were, a file changed
+on disk while previewed, the 2 MB limit and the setting after a restart. Still to see:
+
+- WebKit on macOS and Linux (WebKitGTK): the same check, with the recorder and the hostile page.
+  The frame's safety rests on three layers (the cleaning, the frame's own policy, the sandbox);
+  what WebKit does with `srcdoc`, a policy in a `meta`, `allow-same-origin` and constructable
+  style sheets (without them every style is left out and counted) is untried. Run
+  `node scripts/preview-dom.test.mjs` with Chrome there too, then open
+  `scripts/preview-hostile.mjs`'s page in the app and watch the recorder.
+- Whether the frame's page keeps the keyboard from the app on WebKit: Ctrl+Shift+P and Ctrl+Shift+F
+  heard from inside the page, Ctrl+S saving, Tab leaving the frame. Seen on Windows only.
+- A tab shared in a Terminal Co-op ring: the guest's Text and Preview buttons and the page
+  following the owner's text (no Open in browser there); no ring has carried one.
+- A server's file: Preview and no Open in browser (the same code as a file here); not opened over
+  a real server.
+- Open in browser itself: the call and its arguments were seen (the answer faked, so the owner's
+  browser stayed shut), and the backend's refusals (`evil.bat`, `page.html.exe`,
+  `page.html:stream`, a folder, a network path, a link to a program) were run for real. Seen
+  once opening a page in the default browser by accident on Windows; not seen on macOS and Linux,
+  where "the system's browser" is whatever opens `.html` there (`xdg-open`, `open`).
+- Fonts: the frame can't use the app's own web fonts (a policy without fonts), so Markdown's
+  code is in the system's mono there (Cascadia or Consolas), not JetBrains Mono.
+- Inline `<svg>` and `<math>` in a page are left out (counted), forms' controls too (a task list's
+  boxes stay, unchangeable). A page built by its scripts looks empty or half done.
+- A page over a few hundred kilobytes: the cleaning runs on the page's own thread a moment after
+  the typing stops; measured only on a 2 MB file of short lines on a fast computer.
+
 ## Bug hunt of 2026-12-26
 
 About 60 fixes, most with a test of their own. Seen in the app on Windows: a sync that meets an edit asks, the cloud copy

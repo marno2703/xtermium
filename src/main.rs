@@ -33,6 +33,7 @@ mod rdp_proto;
 mod settings;
 mod snapshot;
 mod sound;
+mod preview;
 mod ssh;
 mod sshkeys;
 mod support;
@@ -1841,6 +1842,30 @@ fn open_url(app: AppHandle, url: String) -> Res<()> {
     app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
 }
 
+/// An editor tab's Markdown as HTML (preview.rs); the page cleans it before showing it.
+#[tauri::command]
+async fn preview_markdown(text: String) -> Res<String> {
+    tauri::async_runtime::spawn_blocking(move || preview::markdown(&text)).await.map_err(|e| e.to_string())?
+}
+
+/// Opens a link of a previewed page in the browser: `http`, `https` or `mailto` only, checked
+/// here whatever the page asked (`open_url` has the same chokepoint for plain web links).
+#[tauri::command]
+fn preview_open_link(app: AppHandle, url: String) -> Res<()> {
+    use tauri_plugin_opener::OpenerExt;
+    preview::link(&url)?;
+    app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+}
+
+/// Hands a saved page of this computer to the system's browser: only a file whose own name ends
+/// in `.html`, `.htm` or `.xhtml` (`preview::page`), never by the editor's language.
+#[tauri::command]
+fn preview_open_page(app: AppHandle, path: String) -> Res<()> {
+    use tauri_plugin_opener::OpenerExt;
+    let page = preview::page(&path)?;
+    app.opener().open_path(page.display().to_string(), None::<&str>).map_err(|e| e.to_string())
+}
+
 /// The window's own menu (Restore, Move, Size, Minimize, Maximize, Close), as a right click on a
 /// system title bar shows it: the bar is xtermium's (`own_bar`), so TitleBar.svelte asks for it.
 /// Windows only, and on the main thread (a sync command), as the menu's loop must be: it opens at
@@ -2803,6 +2828,9 @@ fn main() {
             web::web_type,
             web::web_marks,
             open_url,
+            preview_markdown,
+            preview_open_link,
+            preview_open_page,
             window_menu,
             open_notices,
             open_in_code,

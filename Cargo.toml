@@ -31,6 +31,8 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 getrandom = "0.4"
 keyring = "4"
 portable-pty = "0.9"
+# Markdown for the editor's preview (preview.rs): the HTML writer only, no program of its own.
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 # Terminal Co-op (coop.rs): QUIC between peers with hole punching and our own relay. Only the ring
 # crypto provider (the one the app pins everywhere); no n0 relays or discovery are configured.
 iroh = { version = "1", default-features = false, features = ["tls-ring"] }

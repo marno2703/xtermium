@@ -1776,5 +1776,17 @@
   "Indent guides": "Einrückungslinien",
   "Show whitespace": "Leerzeichen anzeigen",
   "A dot for each space and an arrow for each tab. Copying leaves them out.": "Ein Punkt für jedes Leerzeichen, ein Pfeil für jeden Tab. Beim Kopieren fehlen sie.",
-  "Scroll past end": "Über das Ende hinaus scrollen"
+  "Scroll past end": "Über das Ende hinaus scrollen",
+  "Show the file as": "Datei anzeigen als",
+  "Preview": "Vorschau",
+  "A file over 2 MB can't be previewed.": "Eine Datei über 2 MB hat keine Vorschau.",
+  "Shows the file as a page. Scripts don't run and nothing is fetched.": "Zeigt die Datei als Seite. Skripte laufen nicht, und es wird nichts geladen.",
+  "Not shown: {n} pictures, styles or scripts.": "Nicht angezeigt: {n} Bilder, Stile oder Skripte.",
+  "The browser shows the file as last saved.": "Der Browser zeigt die Datei, wie sie zuletzt gespeichert wurde.",
+  "Opens the saved file in your browser, with its scripts.": "Öffnet die gespeicherte Datei im Browser, mit ihren Skripten.",
+  "Open in browser": "Im Browser öffnen",
+  "Preview of {name}": "Vorschau von {name}",
+  "Open this link?": "Diesen Link öffnen?",
+  "The file links to this address. It opens outside xtermium.": "Die Datei verweist auf diese Adresse. Sie wird außerhalb von xtermium geöffnet.",
+  "Open HTML and Markdown as preview": "HTML und Markdown als Vorschau öffnen"
 }

@@ -1776,5 +1776,17 @@
   "Indent guides": "Οδηγοί εσοχής",
   "Show whitespace": "Εμφάνιση κενών",
   "A dot for each space and an arrow for each tab. Copying leaves them out.": "Μια τελεία για κάθε κενό και ένα βέλος για κάθε tab. Η αντιγραφή τα αφήνει έξω.",
-  "Scroll past end": "Κύλιση πέρα από το τέλος"
+  "Scroll past end": "Κύλιση πέρα από το τέλος",
+  "Show the file as": "Εμφάνιση του αρχείου ως",
+  "Preview": "Προεπισκόπηση",
+  "A file over 2 MB can't be previewed.": "Ένα αρχείο άνω των 2 MB δεν έχει προεπισκόπηση.",
+  "Shows the file as a page. Scripts don't run and nothing is fetched.": "Δείχνει το αρχείο ως σελίδα. Τα σενάρια δεν εκτελούνται και τίποτα δεν φορτώνεται.",
+  "Not shown: {n} pictures, styles or scripts.": "Δεν εμφανίζονται (εικόνες, στυλ ή σενάρια): {n}",
+  "The browser shows the file as last saved.": "Το πρόγραμμα περιήγησης δείχνει το αρχείο όπως αποθηκεύτηκε τελευταία φορά.",
+  "Opens the saved file in your browser, with its scripts.": "Ανοίγει το αποθηκευμένο αρχείο στο πρόγραμμα περιήγησης, μαζί με τα σενάριά του.",
+  "Open in browser": "Άνοιγμα στο πρόγραμμα περιήγησης",
+  "Preview of {name}": "Προεπισκόπηση του {name}",
+  "Open this link?": "Να ανοίξει αυτός ο σύνδεσμος;",
+  "The file links to this address. It opens outside xtermium.": "Το αρχείο παραπέμπει σε αυτή τη διεύθυνση. Ανοίγει έξω από το xtermium.",
+  "Open HTML and Markdown as preview": "Άνοιγμα HTML και Markdown ως προεπισκόπηση"
 }

@@ -1776,5 +1776,17 @@
   "Indent guides": "इंडेंट गाइड",
   "Show whitespace": "खाली जगह दिखाएँ",
   "A dot for each space and an arrow for each tab. Copying leaves them out.": "हर स्पेस के लिए एक बिंदु और हर टैब के लिए एक तीर। कॉपी करने पर ये साथ नहीं आते।",
-  "Scroll past end": "अंत के पार स्क्रॉल करें"
+  "Scroll past end": "अंत के पार स्क्रॉल करें",
+  "Show the file as": "फ़ाइल को इस रूप में दिखाएँ",
+  "Preview": "पूर्वावलोकन",
+  "A file over 2 MB can't be previewed.": "2 MB से बड़ी फ़ाइल का पूर्वावलोकन नहीं हो सकता।",
+  "Shows the file as a page. Scripts don't run and nothing is fetched.": "फ़ाइल को पेज के रूप में दिखाता है। स्क्रिप्ट नहीं चलतीं और कुछ भी लोड नहीं होता।",
+  "Not shown: {n} pictures, styles or scripts.": "नहीं दिखाए गए (चित्र, स्टाइल या स्क्रिप्ट): {n}",
+  "The browser shows the file as last saved.": "ब्राउज़र फ़ाइल को वैसे दिखाता है जैसे वह आख़िरी बार सहेजी गई थी।",
+  "Opens the saved file in your browser, with its scripts.": "सहेजी गई फ़ाइल को ब्राउज़र में उसकी स्क्रिप्ट के साथ खोलता है।",
+  "Open in browser": "ब्राउज़र में खोलें",
+  "Preview of {name}": "{name} का पूर्वावलोकन",
+  "Open this link?": "यह लिंक खोलें?",
+  "The file links to this address. It opens outside xtermium.": "फ़ाइल इस पते से जुड़ी है। यह xtermium के बाहर खुलेगा।",
+  "Open HTML and Markdown as preview": "HTML और Markdown को पूर्वावलोकन के रूप में खोलें"
 }

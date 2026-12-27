@@ -131,6 +131,8 @@ pub struct Settings {
     pub editor_marks: bool,
     /// The last line can be scrolled up to the top.
     pub editor_past_end: bool,
+    /// An HTML or Markdown file opens as its preview, not its text.
+    pub editor_preview: bool,
     /// Save each terminal tab's output to a text file in the logs folder. Off: big outputs cost.
     pub log_to_file: bool,
     /// Seal logs with the data key. Off: a log is a text file any program reads.
@@ -548,6 +550,7 @@ impl Default for Settings {
             editor_guides: true,
             editor_marks: false,
             editor_past_end: false,
+            editor_preview: false,
             log_to_file: false,
             log_encrypt: false,
             log_path: String::new(),
@@ -855,7 +858,7 @@ mod tests {
     #[test]
     fn editor_options_default_and_clean() {
         let old: Settings = toml::from_str("theme = \"Dark\"\n").unwrap();
-        assert_eq!((old.editor_wrap, old.editor_tab, old.editor_guides, old.editor_marks, old.editor_past_end), (false, 4, true, false, false));
+        assert_eq!((old.editor_wrap, old.editor_tab, old.editor_guides, old.editor_marks, old.editor_past_end, old.editor_preview), (false, 4, true, false, false, false));
         for (given, kept) in [(2, 2), (4, 4), (8, 8), (0, 4), (3, 4), (16, 4), (255, 4)] {
             let mut s = Settings { editor_tab: given, ..Settings::default() };
             s.sanitize();

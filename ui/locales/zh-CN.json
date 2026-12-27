@@ -1776,5 +1776,17 @@
   "Indent guides": "缩进参考线",
   "Show whitespace": "显示空白字符",
   "A dot for each space and an arrow for each tab. Copying leaves them out.": "空格用点表示，制表符用箭头表示。复制时不会带上它们。",
-  "Scroll past end": "可滚动到末尾之后"
+  "Scroll past end": "可滚动到末尾之后",
+  "Show the file as": "文件显示为",
+  "Preview": "预览",
+  "A file over 2 MB can't be previewed.": "超过 2 MB 的文件无法预览。",
+  "Shows the file as a page. Scripts don't run and nothing is fetched.": "将文件显示为页面。脚本不会运行，也不会加载任何内容。",
+  "Not shown: {n} pictures, styles or scripts.": "未显示（图片、样式或脚本）：{n}",
+  "The browser shows the file as last saved.": "浏览器显示的是上次保存的文件。",
+  "Opens the saved file in your browser, with its scripts.": "在浏览器中打开已保存的文件，其脚本会运行。",
+  "Open in browser": "在浏览器中打开",
+  "Preview of {name}": "{name} 的预览",
+  "Open this link?": "打开此链接？",
+  "The file links to this address. It opens outside xtermium.": "文件链接到此地址。它会在 xtermium 之外打开。",
+  "Open HTML and Markdown as preview": "将 HTML 和 Markdown 作为预览打开"
 }
