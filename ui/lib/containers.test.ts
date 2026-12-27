@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Session } from "./api.ts";
-import { listTakes, nameOk, offers, phase, pinned, pinSession, placeFor, polls, restartable, rowKey, rows, targetOf, tone, type Item } from "./containers.ts";
+import { cursorStays, isInit, listTakes, nameOk, offers, phase, pinned, pinSession, placeFor, polls, restartable, rowKey, rows, sameList, settled, spaceEnter, switchEngine, targetOf, tone, type Item, type Listed } from "./containers.ts";
 
 const item = (name: string, more: Partial<Item> = {}): Item => ({
   kind: "container",
@@ -20,6 +20,7 @@ const item = (name: string, more: Partial<Item> = {}): Item => ({
   ready: "",
   owner: "",
   logged: [],
+  init: [],
   ...more,
 });
 const names = (r: { item: Item }[]) => r.map((x) => x.item.name);
@@ -213,6 +214,70 @@ test("the list is asked for only while it is seen, and nothing else is running",
   assert.ok(!polls({ ...on, locked: true }), "the app locked");
   assert.ok(!polls({ ...on, ready: false }), "the tab isn't up");
   assert.ok(!polls({ ...on, running: true }), "the last ask still runs");
+});
+
+test("only an init container is told as one: a crashing app beside a running side container is not", () => {
+  const p = item("p", { kind: "pod", logged: ["wait", "app", "side"], containers: ["side"], init: ["wait"] });
+  assert.deepEqual(p.logged.filter((n) => isInit(p, n)), ["wait"]);
+  assert.equal(isInit(p, "app"), false);
+});
+
+test("a list that is the one before it is not drawn again", () => {
+  const l = (names: string[], state = "Up"): Listed => ({ items: names.map((n) => item(n, { state })), actionable: names.map(() => true), context: "c", namespace: "", said: "", server: "" });
+  assert.ok(sameList(l(["a", "b"]), l(["a", "b"])));
+  assert.ok(!sameList(l(["a", "b"]), l(["a", "b"], "Exited")), "a state changed");
+  assert.ok(!sameList(l(["a"]), l(["a", "b"])));
+  assert.ok(!sameList(null, l([])), "the first list is always taken");
+});
+
+test("the cursor stays on its row, moves to the row that took its place when it is gone, and is none in an empty list", () => {
+  assert.equal(cursorStays(["a", "b", "c"], ["a", "b", "c"], "b"), "b");
+  assert.equal(cursorStays(["a", "c"], ["a", "b", "c"], "b"), "c", "the row after it took its place");
+  assert.equal(cursorStays(["a", "b"], ["a", "b", "c"], "c"), "b", "the last row went: the one before it");
+  assert.equal(cursorStays([], ["a"], "a"), null);
+  assert.equal(cursorStays(["a"], [], null), null);
+});
+
+test("an Enter held down opens one shell, not one for every repeat", () => {
+  assert.equal(listTakes("Enter", false, true), false);
+  assert.equal(listTakes("Enter", false, false), true);
+  assert.equal(listTakes("ArrowDown", false, true), true, "arrows repeat to walk the list");
+});
+
+test("a context and a program typed for one engine stay with it: switching clears them, switching back brings them back", () => {
+  const kind = (): Extract<import("./api.ts").Kind, { type: "containers" }> => ({ type: "containers", engine: "docker", on: "", context: "desktop-linux", namespace: "", program: "sudo docker", shell: "" });
+  const kept = {};
+  const k = kind();
+  switchEngine(k, "kubernetes", kept);
+  assert.deepEqual([k.engine, k.context, k.program], ["kubernetes", "", ""]);
+  k.context = "prod";
+  k.program = "oc";
+  switchEngine(k, "podman", kept);
+  assert.deepEqual([k.context, k.program], ["", ""]);
+  switchEngine(k, "docker", kept);
+  assert.deepEqual([k.context, k.program], ["desktop-linux", "sudo docker"], "back where it was typed");
+  switchEngine(k, "kubernetes", kept);
+  assert.deepEqual([k.context, k.program], ["prod", "oc"]);
+  switchEngine(k, "kubernetes", kept);
+  assert.deepEqual([k.context, k.program], ["prod", "oc"], "the same engine again changes nothing");
+});
+
+test("only Kubernetes keeps a namespace or a pinned pod's container", () => {
+  const k = (engine: "docker" | "kubernetes") => ({ type: "containers" as const, engine, namespace: "shop", pin: { name: "web", container: "app", open: "shell" as const } });
+  const docker = settled(k("docker"));
+  assert.deepEqual([docker.namespace, docker.pin?.container], ["", undefined]);
+  const kube = settled(k("kubernetes"));
+  assert.deepEqual([kube.namespace, kube.pin?.container], ["shop", "app"]);
+});
+
+test("Enter in the namespace question takes the exact name, then the only match, else what was typed", () => {
+  const list = ["default", "kube", "kube-system", "kube-public", "shop"];
+  assert.equal(spaceEnter(list, "kube"), "kube", "not kube-system");
+  assert.equal(spaceEnter(list, "  shop "), "shop");
+  assert.equal(spaceEnter(list, "sho"), "shop", "the only one that holds it");
+  assert.equal(spaceEnter(list, "kube-"), "kube-", "two hold it: what was typed, as typed");
+  assert.equal(spaceEnter(list, "Brand-New"), "Brand-New", "not in the list: as typed");
+  assert.equal(spaceEnter(["kube-system"], "kube"), "kube-system", "one match");
 });
 
 test("Enter and Space on a row's button are the button's own, never the list's cursor's", () => {

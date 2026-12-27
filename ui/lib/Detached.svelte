@@ -122,7 +122,6 @@
         bind:this={view}
         session={tab.session}
         attach={tab.id}
-        active
         onid={() => {}}
         onfocus={() => {}}
         onopen={(s) => emitTo("main", "containers-open", s)}

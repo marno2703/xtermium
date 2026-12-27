@@ -13,7 +13,7 @@
   import PathInput from "./PathInput.svelte";
   import QualityBar from "./QualityBar.svelte";
   import { untrack } from "svelte";
-  import { nameOk } from "./containers";
+  import { nameOk, settled, switchEngine, type Typed } from "./containers";
   import { putBack } from "./pick";
   import { app, folderColor, saveStore, siteIcon } from "./state.svelte";
 
@@ -196,12 +196,14 @@
     return "";
   });
 
+  /** What was typed for each engine, kept while the editor is open: picking another engine clears the context and the program, and picking this one again brings them back. */
+  const typed: Typed = {};
   function save(connect = false) {
     const v = $state.snapshot(s);
     v.name = v.name.trim() || fallback;
     // What there was to choose from is settled; another folder's, or computer's, stays known too.
-    // Kubernetes alone has namespaces: one typed and then switched away from isn't kept.
-    if (v.kind.type === "containers" && v.kind.engine !== "kubernetes") v.kind.namespace = "";
+    // Kubernetes alone has namespaces, and a container in a pod: one typed and then switched away from isn't kept.
+    if (v.kind.type === "containers") v.kind = settled(v.kind);
     if (v.kind.type === "agent") {
       const add = (known: string[] | undefined, found: string[] | null) => (found ? [...new Set([...(known ?? []), ...found])] : known);
       v.kind.mcp_known = add(v.kind.mcp_known, servers);
@@ -401,7 +403,7 @@
         <span>{c.engine === "kubernetes" ? _("Pod or owner") : _("Container")}</span><input bind:value={pin.name} placeholder={c.engine === "kubernetes" ? "deployment/web" : ""} spellcheck="false" aria-invalid={!nameOk(pin.name)} />
         {#if c.engine === "kubernetes"}
           <!-- An owner (deployment/web, statefulset/db, daemonset/agent, job/x) opens its first ready pod, each time it opens; pod/NAME is one pod. -->
-          <span>{_("Container in it")}</span><input bind:value={() => pin.container ?? "", (v) => (pin.container = v)} placeholder={_("the only one")} spellcheck="false" />
+          <span>{_("Container in the pod")}</span><input bind:value={() => pin.container ?? "", (v) => (pin.container = v)} placeholder={_("the only one")} spellcheck="false" />
         {/if}
         <span>{_("Opens")}</span>
         <div class="seg">
@@ -412,7 +414,7 @@
       <span>{_("Engine")}</span>
       <div class="seg">
         {#each ENGINES as [id, label] (id)}
-          <button class:selected={c.engine === id} aria-pressed={c.engine === id} onclick={() => (c.engine = id)}>{label}</button>
+          <button class:selected={c.engine === id} aria-pressed={c.engine === id} onclick={() => switchEngine(c, id, typed)}>{label}</button>
         {/each}
       </div>
       <span>{_("Where")}</span>
@@ -429,7 +431,7 @@
       <span>{_("Program")}</span><PathInput bind:value={() => c.program ?? "", (v) => (c.program = v)} exec placeholder={ENGINE_PROGRAM[c.engine]} />
       <span>{_("Shell")}</span><input bind:value={() => c.shell ?? "", (v) => (c.shell = v)} placeholder={_("bash, then sh")} spellcheck="false" />
       <span></span>
-      <p class="weak">{_("Another program works too, such as nerdctl or oc. A sudo in front of it has to work without asking for a password.")}</p>
+      <p class="weak">{_("Another program works too, such as nerdctl or oc. A sudo in front of it has to work without asking for a password. A path with spaces goes in double quotes.")}</p>
     {:else if s.kind.type === "browser"}
       {@const web = s.kind}
       <span>{_("URL")}</span><input bind:value={web.url} />

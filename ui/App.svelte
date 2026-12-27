@@ -1167,7 +1167,7 @@
     const t = tabs.find((t) => t.key === key);
     if (!t) return;
     const k = t.session.kind;
-    if (!t.id || !detachable(k)) return void (app.status = _("Only terminal, RDP and File transfer tabs can move to a window of their own."));
+    if (!t.id || !detachable(k)) return void (app.status = _("Only terminal, RDP, File transfer and Containers tabs can move to a window of their own."));
     const box = document.querySelector(`.view[data-pane="${panes.indexOf(key)}"]`)?.getBoundingClientRect();
     const scale = app.settings?.ui_scale ?? 1;
     // The new window has a title bar of its own over the view: the view keeps its size.
@@ -2947,7 +2947,6 @@
                   bind:this={places[t.key]}
                   session={t.session}
                   attach={t.attach}
-                  active={pane === focus}
                   visible={pane >= 0 && !t.closed && !t.background}
                   onid={(id) => started(t.key, id)}
                   onfocus={() => (focus = pane)}

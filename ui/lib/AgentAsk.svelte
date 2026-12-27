@@ -42,7 +42,7 @@
 
   /** How long the yes holds. The one that gives least is picked, and it's the person's to widen. */
   let scope = $state<Exclude<AgentAnswer, "deny">>("once");
-  const does = $derived(q.once ? _("Stop or restart a container") : AGENT_DOES[q.tool] ? _(AGENT_DOES[q.tool]) : q.tool);
+  const does = $derived(q.once && q.tool === "container" ? _("Stop or restart a container") : AGENT_DOES[q.tool] ? _(AGENT_DOES[q.tool]) : q.tool);
   const scopes = $derived<[typeof scope, string][]>([
     ["once", _("This time")],
     ...(q.once ? [] : q.tab ? [["tab", q.targets.length > 1 ? _("Until these tabs close") : _("Until this tab closes")] as [typeof scope, string]] : []),
@@ -83,7 +83,7 @@
     {/each}
   </fieldset>
   {#if q.once}
-    <p class="weak">{_("xtermium always asks you before it stops or restarts a container, whatever Settings › Permissions says.")}</p>
+    <p class="weak">{q.tool === "container" ? _("xtermium always asks you before it stops or restarts a container, whatever Settings › Permissions says.") : _("A place's own program runs when its list is read, so xtermium asks you each time one is saved, whatever was allowed before.")}</p>
   {:else if scope === "same" || scope === "always"}
     <p class="weak">{_("xtermium won't ask about this again, for any assistant. You can undo it in Settings › Permissions.")}</p>
   {:else}

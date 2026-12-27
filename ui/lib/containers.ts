@@ -1,7 +1,7 @@
 // A Containers place's list (src/containers.rs): what each row offers, the order and filter of the
 // rows, the session a shell or logs tab runs, and when the list is asked for. Pure, so `npm test`
 // holds it. Only type imports: the tests run without the app's pages.
-import type { Portable, Session } from "./api";
+import type { Engine, Kind, Portable, Session } from "./api";
 
 /** What the backend lists (src/containers.rs `Item`); every text is what a program printed, with what
  *  doesn't show written out. */
@@ -26,10 +26,13 @@ export type Item = {
   owner: string;
   /** The containers of a pod whose logs can be read; `containers` are those a shell can open. */
   logged: string[];
+  /** Which of `logged` are init containers. */
+  init: string[];
 };
 /** `actionable[i]` is whether `items[i]` may be acted on (its name is one the program takes). */
 /** `namespace` is the one a Kubernetes list was read in ("" every one). */
-export type Listed = { items: Item[]; actionable: boolean[]; context: string; namespace: string; said: string };
+/** `server` is where the tab's programs run ("user@host:port"), "" for this computer: as it was when the tab opened. */
+export type Listed = { items: Item[]; actionable: boolean[]; context: string; namespace: string; said: string; server: string };
 /** What the context picker offers: the kubeconfig's contexts and the one in use. */
 export type Choices = { contexts: string[]; current: string; /** Names of contexts that xtermium won't pass to kubectl: not offered. */ skipped: string[] };
 /** What an action is done to (src/containers.rs `Target`). */
@@ -204,4 +207,48 @@ export const polls = (s: { visible: boolean; awake: boolean; locked: boolean; re
 
 /** Whether the list takes a key for the row the keyboard is on: a button inside a row presses itself on Enter
  *  and Space, and that is that row's own button, not the list's cursor's. */
-export const listTakes = (key: string, onButton: boolean) => !(onButton && (key === "Enter" || key === " "));
+export const listTakes = (key: string, onButton: boolean, repeat = false) => !((onButton && (key === "Enter" || key === " ")) || (repeat && key === "Enter"));
+
+/** Whether `name` of a pod's containers is an init one. */
+export const isInit = (i: Item, name: string) => i.init.includes(name);
+
+/** Whether a list says what the one before it did: then it isn't drawn again. */
+export const sameList = (was: Listed | null, now: Listed) => !!was && JSON.stringify(was) === JSON.stringify(now);
+
+/** The row the keyboard stays on when the rows change (a poll, a filter): the same one; when it is gone, the one now at its place
+ *  (the last when it was the last); none when there are no rows. */
+export function cursorStays(names: string[], was: string[], cursor: string | null): string | null {
+  if (cursor === null || !names.length) return null;
+  if (names.includes(cursor)) return cursor;
+  return names[Math.min(Math.max(was.indexOf(cursor), 0), names.length - 1)];
+}
+
+type Place = Extract<Kind, { type: "containers" }>;
+/** What was typed for each engine before another was picked: its context and its program. */
+export type Typed = Partial<Record<Engine, { context?: string; program?: Portable }>>;
+
+/** Picks `to` as the engine of a place: what was typed for the engine it leaves is kept aside, and what was typed for `to` (nothing, the
+ *  first time) comes back, so a context or a program for one engine never goes along to another. */
+export function switchEngine(k: Place, to: Engine, kept: Typed) {
+  if (k.engine === to) return;
+  kept[k.engine] = { context: k.context, program: k.program };
+  [k.engine, k.context, k.program] = [to, kept[to]?.context ?? "", kept[to]?.program ?? ""];
+}
+
+/** The place as it is saved: only Kubernetes has a namespace and, for a pin, a container in the pod. */
+export function settled(k: Place): Place {
+  if (k.engine === "kubernetes") return k;
+  const pin = k.pin && { ...k.pin };
+  if (pin) delete pin.container;
+  return { ...k, namespace: "", ...(pin ? { pin } : {}) };
+}
+
+/** What Enter picks in the namespace question: the name that is in the list as typed, else the one name that holds what was typed,
+ *  else what was typed, as typed (it may be one the list doesn't show). */
+export function spaceEnter(list: string[], typed: string): string {
+  const t = typed.trim();
+  const exact = list.find((n) => n.toLowerCase() === t.toLowerCase());
+  if (exact !== undefined) return exact;
+  const hits = list.filter((n) => n.includes(t.toLowerCase()));
+  return hits.length === 1 ? hits[0] : t;
+}
