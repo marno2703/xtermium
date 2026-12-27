@@ -170,7 +170,7 @@ pub fn page_loads(w: &tauri::Webview, p: &tauri::webview::PageLoadPayload) {
     tauri::async_runtime::spawn(async move {
         for id in left.into_iter().filter(|&id| h.get_window(&crate::detached_label(id)).is_none()) {
             match h.get_window(&label) {
-                Some(w) if crate::web::console(id).is_some() => crate::web::web_close(w, id),
+                Some(w) if crate::web::console(id).is_some() => crate::web::web_close(w, id).await,
                 _ => crate::close_tab(h.state(), h.clone(), id),
             }
         }
