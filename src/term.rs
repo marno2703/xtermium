@@ -3465,7 +3465,7 @@ mod tests {
         })
         .unwrap();
         let tab = PlaceTab::new(place, Runner::here());
-        let t = |n: &str| Target { kind: ItemKind::Container, name: n.into(), container: String::new(), namespace: String::new() };
+        let t = |n: &str| Target { kind: ItemKind::Container, name: n.into(), container: String::new(), namespace: String::new(), id: String::new() };
         let listed = rt.block_on(tab.list()).unwrap();
         println!("context {:?}, {} containers, said {:?}", listed.context, listed.items.len(), listed.said);
         let web = listed.items.iter().find(|i| i.name == "xtm-ct3-web").unwrap();
@@ -3560,7 +3560,7 @@ mod tests {
             context: String::new(),
             namespace: String::new(),
         };
-        let t = |n: &str| Target { kind: ItemKind::Container, name: n.into(), container: String::new(), namespace: String::new() };
+        let t = |n: &str| Target { kind: ItemKind::Container, name: n.into(), container: String::new(), namespace: String::new(), id: String::new() };
         let tab = PlaceTab::new(place(&[]), Runner::on(login.clone(), ssh::tests::yes_prompter()));
         let listed = rt.block_on(tab.list()).unwrap();
         println!("over ssh: context {:?}, {} containers", listed.context, listed.items.len());

@@ -62,7 +62,7 @@ pub fn tools() -> Value {
     let mut list = vec![
         tool(
             "sessions",
-            "Saved sessions of the workspace in use, in session_save's shape (empty fields left out; a picture icon is \"picture\").",
+            "Saved sessions of the workspace in use, in session_save's shape.",
             json!({ "folder": s("Only this folder and its subfolders"), "query": s("Only sessions containing this text (name, host, notes…)") }),
             &[],
         ),
@@ -99,7 +99,7 @@ pub fn tools() -> Value {
         ),
         tool(
             "workspaces",
-            "The workspaces and the one in use (\"\" is the default), each with its own sessions and folders; other tools use the one in use.",
+            "The workspaces and the one in use (\"\" is the default); other tools use the one in use.",
             none.clone(),
             &[],
         ),
@@ -117,19 +117,19 @@ pub fn tools() -> Value {
             json!({ "to": ws, "sessions": strings("Session names, or folder/name"), "folders": strings("Folder paths") }),
             &["to"],
         ),
-        tool("restore_points", "Restore points: full copies of xtermium's data on this computer. Restore by hand, in Settings.", none.clone(), &[]),
-        tool("restore_point_take", "Keep a restore point of everything now.", none.clone(), &[]),
+        tool("restore_points", "Restore points (full copies of xtermium's data); restore by hand, in Settings.", none.clone(), &[]),
+        tool("restore_point_take", "Keep a restore point now.", none.clone(), &[]),
         tool(
             "tabs",
             "Open tabs: id, session name, type, connected, title (websites, BMC consoles: address too). \"files\": file transfer, its id the server's side.",
             none.clone(),
             &[],
         ),
-        tool("focus", "Bring a tab to the front, for the person at the screen to see.", json!({ "tab": tab }), &["tab"]),
+        tool("focus", "Bring a tab to the front, for the person to see.", json!({ "tab": tab }), &["tab"]),
         tool("reconnect", "Connect a tab again. Returns its new id.", json!({ "tab": tab }), &["tab"]),
-        tool("layouts", "Saved layouts: name, pane arrangement and the sessions in the panes.", none.clone(), &[]),
-        tool("layout_open", "Open a saved layout: its sessions, each in its pane.", json!({ "name": name }), &["name"]),
-        tool("detach", "Move a terminal or RDP tab to a window of its own.", json!({ "tab": tab }), &["tab"]),
+        tool("layouts", "Saved layouts: name, arrangement and sessions.", none.clone(), &[]),
+        tool("layout_open", "Open a saved layout: its sessions, in their panes.", json!({ "name": name }), &["name"]),
+        tool("detach", "Move a terminal or RDP tab to a window of its own; its session goes on.", json!({ "tab": tab }), &["tab"]),
         tool("attach", "Put a detached tab back in the main window.", json!({ "tab": tab }), &["tab"]),
         tool(
             "open",
@@ -174,7 +174,7 @@ pub fn tools() -> Value {
         tool("type", "Type text into a terminal or remote desktop tab. No Enter after it; a line break presses it.", json!({ "tab": tab, "text": s("") }), &["tab", "text"]),
         tool(
             "key",
-            "Press keys in a terminal or remote desktop tab: chords separated by spaces, like \"ctrl+c\", \"up up Enter\". Names: Escape, PageUp, F1-F12, Space, a letter or digit; modifiers ctrl, alt, shift, meta. A modifier alone taps it (\"meta\": the Start menu).",
+            "Press keys in a terminal or remote desktop tab: chords separated by spaces, like \"ctrl+c\", \"up up Enter\". Names: Escape, PageUp, F1-F12, Space, a letter or digit; modifiers ctrl, alt, shift, meta.",
             json!({ "tab": tab, "keys": s("") }),
             &["tab", "keys"],
         ),
@@ -198,7 +198,7 @@ pub fn tools() -> Value {
         tool("move", "Move the pointer over a remote desktop (hover).", json!({ "tab": tab, "x": px, "y": px }), &["tab", "x", "y"]),
         tool(
             "drag",
-            "Drag on a remote desktop: press at x, y, move to to_x, to_y, let go.",
+            "Drag on a remote desktop from x, y to to_x, to_y.",
             json!({ "tab": tab, "x": px, "y": px, "to_x": px, "to_y": px, "button": button }),
             &["tab", "x", "y", "to_x", "to_y"],
         ),
@@ -235,19 +235,19 @@ pub fn tools() -> Value {
         ),
         tool(
             "files",
-            "List a folder on an SSH tab's host (SFTP) or a file transfer tab's server; the file tools take them.",
+            "List a folder on an SSH tab's host (SFTP) or a file transfer tab's server; upload, download and the file tools take those tabs.",
             json!({ "tab": tab, "path": s("Default: the home folder"), "limit": int("Most entries (default 200)") }),
             &["tab"],
         ),
         tool(
             "upload",
-            "Copy a file from this computer to the tab's host.",
+            "Copy a file from this computer to an SSH or file transfer tab's host.",
             json!({ "tab": tab, "local": s("Absolute path"), "remote": s("A file path, or a folder ending in \"/\" (default: the home folder)") }),
             &["tab", "local"],
         ),
         tool(
             "download",
-            "Copy a file from the tab's host to this computer.",
+            "Copy a file from an SSH or file transfer tab's host to this computer.",
             json!({ "tab": tab, "remote": s(""), "local": s("Absolute path: a file, or a folder there is") }),
             &["tab", "remote", "local"],
         ),
@@ -281,7 +281,7 @@ pub fn tools() -> Value {
             json!({ "tabs": { "type": "array", "items": { "type": "integer" } }, "arrangement": { "type": "string", "enum": ["single", "columns", "rows", "grid", "tiles"] } }),
             &["tabs", "arrangement"],
         ),
-        tool("note", "Tell the person at the screen, in a line, that it's done or what you need from them.", json!({ "text": s("") }), &["text"]),
+        tool("note", "Tell the person at the screen, in a line, that it's done or what you need.", json!({ "text": s("") }), &["text"]),
         tool("snippets", "Saved snippets: name, text, and whether Enter follows it.", none.clone(), &[]),
         tool(
             "snippet_save",
@@ -342,7 +342,7 @@ const ICONS: &[&str] = &["server", "desktop", "laptop", "terminal", "lock-alt", 
 
 /// What an `icon` may be, for sessions and folders (`icon_arg`). The names aren't all listed: a
 /// wrong one is answered with the list.
-const ICON: &str = "A built-in name (server, database, cloud…; a wrong one lists them), an https:// picture link, \"\" for the default, \"picture\" to keep the one it has";
+const ICON: &str = "A built-in name (a wrong one lists them), an https:// picture link, \"\" for the default, \"picture\" to keep the one it has";
 
 /// An `icon` argument as stored: a link's picture fetched as a `data:` URL; None to leave the icon as it is.
 async fn icon_arg(v: Option<&Value>) -> Result<Option<String>, String> {
@@ -360,9 +360,9 @@ fn icon_shown(icon: &str) -> &str {
 }
 
 const SESSION_SAVE: &str = "Create a saved session, or change the one with the same folder and name: only the fields given change, nested ones included (null: the default). \
-Fields: name, folder (\"Prod/Web\"), kind, color (#rrggbb), icon (as folder_save's), still, notes, style. `kind` is one of: \
-{type: \"ssh\", host, port, user, key, credential, jump: {host, port, user, key, credential}, command}; \
-{type: \"rdp\", host, port, user, quality (0 quality, 1 balanced, 2 speed), credential}; {type: \"vnc\", host, port, credential}; \
+Fields: name, folder (\"Prod/Web\"), kind, color (#rrggbb), icon (as folder_save's), still, notes, style {font, font_size, term, fg, bg, cursor, palette}. `kind` is one of: \
+{type: \"ssh\", host, port, user, key, credential, jump: {host, port, user, key, credential}, command (typed after login), ciphers, keepalive, compression, agent_forward}; \
+{type: \"rdp\", host, port, user, quality (0 quality, 1 balanced, 2 speed), credential, smb_login, no_shares}; {type: \"vnc\", host, port, credential}; \
 {type: \"kvm\", vendor: \"supermicro\", \"idrac\", \"ilo\" or \"megarac\", host, port, credential}; {type: \"telnet\", host, port}; {type: \"serial\", port, baud}; \
 {type: \"shell\", program}; {type: \"browser\", url, credential}. `credential` is a login's id (see logins): sessions hold no passwords.";
 
@@ -827,7 +827,14 @@ pub async fn call(handle: &AppHandle, caller: &Caller, tool: &str, args: &Value)
     // shown in the question; what runs afterwards is that, whatever the engine's current one becomes.
     let mut settled = None;
     if tool == "container" && crate::agent_guard::runnable(handle, tool, args) {
-        match settle(handle, args).await {
+        // Counted with the questions before anything is run for it: a flood of calls is turned away here.
+        let Some(slot) = crate::agent_guard::reserve() else {
+            entry.outcome("refused");
+            return Err("Too many questions are waiting for an answer already. Wait for those first.".into());
+        };
+        let found = settle(handle, args).await;
+        drop(slot);
+        match found {
             Ok(a) => settled = Some(a),
             Err(e) => {
                 entry.outcome("failed");
@@ -897,16 +904,27 @@ fn place_tab(app: &App, session: &Session, place: &crate::containers::Place) -> 
     Used(std::sync::Arc::new(crate::containers::PlaceTab::new(place.clone(), runner)), true)
 }
 
-/// `container`'s arguments with `context` set to the one its place is in now (whatever the caller
-/// put there is replaced), found before the person is asked.
+/// `container`'s arguments with what the question shows set (whatever the caller put there is replaced),
+/// found before the person is asked: the context the place is in now and the one container of its list that
+/// has exactly that name, by its id, image and state. A name that isn't in the list, an id or the start of
+/// one included, is refused here.
 async fn settle(handle: &AppHandle, args: &Value) -> Result<Value, String> {
     let app = handle.state::<App>();
     let (session, place, _) = named_place(&app, args)?;
+    let (name, _) = crate::containers::asked(args)?;
     let tab = place_tab(&app, &session, &place);
-    let context = tab.0.context().await?;
+    let listed = tab.0.list().await?;
+    let item = listed.items.iter().find(|i| i.kind == crate::containers::ItemKind::Container && i.name == name && !i.id.is_empty()).ok_or_else(|| {
+        format!("no container named \"{name}\" in {}: give a name exactly as `containers` lists it (an id, the start of one or a part of a name isn't one)", crate::agent_guard::visible(&session.name, false))
+    })?;
     let mut settled = args.clone();
-    settled["context"] = json!(context);
+    (settled["context"], settled["image"], settled["state"], settled["id"]) = (json!(listed.context), json!(item.image), json!(item.state), json!(item.id));
     Ok(settled)
+}
+
+/// What is said when the container the person was asked about isn't there any more, or is another one.
+fn gone(name: &str, id: &str) -> String {
+    format!("the container {name} (id {}) is gone or was made again since the person was asked, so nothing was done. Look again with containers.", id.chars().take(12).collect::<String>())
 }
 
 /// `containers` and `container`: the place's list, or an action in the context `settle` found.
@@ -926,9 +944,10 @@ async fn containers_tool(handle: &AppHandle, tool: &str, args: &Value) -> Result
         return Ok(v);
     }
     let (name, action) = c::asked(args)?;
-    let context = match args.get("context").and_then(Value::as_str) {
-        Some(c) if !c.is_empty() => c.to_string(),
-        _ => tab.0.context().await?,
+    // What `settle` showed the person: the context and the container's id. Without them (not through `call`) it is found now.
+    let (context, id) = match (args.get("context").and_then(Value::as_str), args.get("id").and_then(Value::as_str)) {
+        (Some(c), Some(i)) if !c.is_empty() && !i.is_empty() => (c.to_string(), i.to_string()),
+        _ => return Err("the container wasn't looked up first".into()),
     };
     if matches!(action, "shell" | "logs") {
         let mut pin = session.clone();
@@ -940,6 +959,11 @@ async fn containers_tool(handle: &AppHandle, tool: &str, args: &Value) -> Result
             }
             *p = Some(crate::config::Pin { name: name.clone(), container: String::new(), open: if action == "logs" { crate::config::PinOpen::Logs } else { crate::config::PinOpen::Shell } });
         }
+        // The tab runs by the name: it has to be, still, the container that was asked about.
+        let now = tab.0.list().await?;
+        if !now.items.iter().any(|i| i.name == name && i.id == id) {
+            return Err(gone(&name, &id));
+        }
         let window = crate::wins::named(handle, "").await?;
         return match asked(&app, handle, Some(&window), "automation-open", json!({ "session": pin })).await? {
             0 => Err("xtermium didn't open the tab".into()),
@@ -947,15 +971,15 @@ async fn containers_tool(handle: &AppHandle, tool: &str, args: &Value) -> Result
         };
     }
     tab.0.knows(&context);
-    let target = c::Target { kind: c::ItemKind::Container, name: name.clone(), container: String::new(), namespace: String::new() };
-    let said = tab.0.act(&target, action, &context).await?;
+    let target = c::Target { kind: c::ItemKind::Container, name: name.clone(), container: String::new(), namespace: String::new(), id: id.clone() };
+    let said = tab.0.act(&target, action, &context).await.map_err(|e| if e.to_lowercase().contains("no such container") { gone(&name, &id) } else { e })?;
     // `told` is what the person sees in a toast (`Shown`); the program's own words are kept when they say more than the name.
     let done = match action {
         "start" => "started",
         "stop" => "stopped",
         _ => "restarted",
     };
-    Ok(lean(json!({ "told": format!("{done} {name}"), "context": context, "said": (said != name).then_some(said) })))
+    Ok(lean(json!({ "told": format!("{done} {name}"), "context": context, "said": (said != name && said != id).then_some(said) })))
 }
 
 /// What a caller is doing, for the person at the screen: the windows mark the tab it works in, and
@@ -2702,9 +2726,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("xtm-ct6-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let script = "@echo off\r\necho %*>> \"%~dp0calls.log\"\r\nif \"%1\"==\"context\" (type \"%~dp0ctx\" & exit /b 0)\r\n\
-            if \"%3\"==\"ps\" (echo {\"Names\":\"api\",\"Image\":\"nginx\",\"Status\":\"Up 2 minutes\",\"State\":\"running\",\"Ports\":\"\"} & exit /b 0)\r\n\
-            if \"%3\"==\"stop\" (echo %4 & exit /b 0)\r\nif \"%3\"==\"start\" (echo %4 & exit /b 0)\r\nexit /b 1\r\n";
+        let script = "@echo off\r\necho %*>> \"%~dp0calls.log\"\r\nset /p cur=<\"%~dp0cid\"\r\nif \"%1\"==\"context\" (type \"%~dp0ctx\" & exit /b 0)\r\n\
+            if \"%3\"==\"ps\" (echo {\"ID\":\"%cur%\",\"Names\":\"api\",\"Image\":\"nginx\",\"Status\":\"Up 2 minutes\",\"State\":\"running\",\"Ports\":\"\"} & exit /b 0)\r\n\
+            if \"%3\"==\"stop\" goto act\r\nif \"%3\"==\"start\" goto act\r\nexit /b 1\r\n:act\r\nif \"%4\"==\"%cur%\" (echo %4 & exit /b 0)\r\n\
+            echo Error response from daemon: No such container: %4 1>&2\r\nexit /b 1\r\n";
+        let (id1, id2) = ("a1".repeat(32), "b2".repeat(32));
+        std::fs::write(dir.join("cid"), &id1).unwrap();
         std::fs::write(dir.join("docker.cmd"), script).unwrap();
         std::fs::write(dir.join("ctx"), "ctx-a\r\n").unwrap();
         let program = Portable::One(dir.join("docker.cmd").to_string_lossy().into_owned());
@@ -2730,7 +2757,9 @@ mod tests {
         let said = call(&handle, &caller, "container", &json!({ "session": "xtm-ct6-web", "name": "api; reboot", "action": "start" })).await.unwrap_err();
         assert!(said.contains("can't be used here") && log() == before, "{said}");
         // stop: the question names the container, the place and the context, and offers no more than once
-        let ask = |answer: Answer, change_to: Option<&'static str>, dir: std::path::PathBuf| async move {
+        let ask = |answer: Answer, change_to: Option<&'static str>, dir: std::path::PathBuf, new_id: Option<&String>| {
+            let new_id = new_id.cloned();
+            async move {
             let until = Instant::now() + Duration::from_secs(10);
             let q = loop {
                 assert!(Instant::now() < until, "the person was never asked");
@@ -2742,25 +2771,43 @@ mod tests {
             if let Some(c) = change_to {
                 std::fs::write(dir.join("ctx"), format!("{c}\r\n")).unwrap();
             }
+            if let Some(id) = new_id {
+                std::fs::write(dir.join("cid"), id).unwrap();
+            }
             agent_answer(q["id"].as_u64().unwrap() as u32, answer);
             q
+            }
         };
         let stop = json!({ "session": "xtm-ct6-web", "name": "api", "action": "stop" });
-        let (result, q) = tokio::join!(call(&handle, &caller, "container", &stop), ask(Answer::Always, Some("ctx-b"), dir.clone()));
+        let (result, q) = tokio::join!(call(&handle, &caller, "container", &stop), ask(Answer::Always, Some("ctx-b"), dir.clone(), None));
         let said = q;
-        assert!(said["once"] == true && said["what"] == "stop api\ncontext: ctx-a", "{said}");
+        assert!(said["once"] == true && said["what"] == "stop api\nimage: nginx\nstate: Up 2 minutes\nid: a1a1a1a1a1a1\ncontext: ctx-a", "{said}");
         assert_eq!(said["targets"][0]["name"], "xtm-ct6-web");
         result.unwrap();
         let ran = log();
-        assert!(ran.contains("--context ctx-a stop api") && !ran.contains("ctx-b stop"), "what the question showed ran, not the context that came after it: {ran}");
+        assert!(ran.contains(&format!("--context ctx-a stop {id1}")) && !ran.contains("ctx-b stop"), "what the question showed ran, not the context that came after it: {ran}");
+        // a name has to be a container's, exactly as listed (Docker would take a prefix of an id): refused before anyone is asked
+        let before = log();
+        for name in ["ap", "a1a1a1a1a1a1", "API"] {
+            let said = call(&handle, &caller, "container", &json!({ "session": "xtm-ct6-web", "name": name, "action": "stop" })).await.unwrap_err();
+            assert!(said.contains(&format!("\"{name}\"")) && said.contains("exactly"), "{name}: {said}");
+        }
+        assert!(!log()[before.len()..].contains("stop"), "nothing was stopped");
+        // the container is made again under the same name while the person is asked: the yes isn't to it
+        let before = log();
+        let (result, _) = tokio::join!(call(&handle, &caller, "container", &stop), ask(Answer::Once, None, dir.clone(), Some(&id2)));
+        let said = result.unwrap_err();
+        assert!(said.contains("api") && said.contains("gone or was made again"), "{said}");
+        assert!(!log()[before.len()..].contains(&format!("stop {id2}")), "{}", log());
+        std::fs::write(dir.join("cid"), &id1).unwrap();
         // asked again, whatever "always" said; a no runs nothing
         let before = log();
-        let (result, _) = tokio::join!(call(&handle, &caller, "container", &stop), ask(Answer::Deny, None, dir.clone()));
+        let (result, _) = tokio::join!(call(&handle, &caller, "container", &stop), ask(Answer::Deny, None, dir.clone(), None));
         assert!(result.unwrap_err().contains("said no") && !log()[before.len()..].contains("stop"), "{}", log());
         // start follows the rule: Allow runs it without a question, in the context now current
         let started = call(&handle, &caller, "container", &json!({ "session": "xtm-ct6-web", "name": "api", "action": "start" })).await.unwrap();
         assert_eq!((started["context"].as_str(), started["told"].as_str(), started.get("said")), (Some("ctx-b"), Some("started api"), None), "{started}");
-        assert!(log().contains("--context ctx-b start api"));
+        assert!(log().contains(&format!("--context ctx-b start {id1}")), "{}", log());
         handle.state::<App>().store.lock().unwrap().sessions.retain(|s| !s.name.starts_with("xtm-ct6-"));
         std::fs::remove_dir_all(&dir).unwrap();
     }

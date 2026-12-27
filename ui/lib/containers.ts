@@ -7,6 +7,8 @@ import type { Portable, Session } from "./api";
  *  doesn't show written out. */
 export type Item = {
   kind: "container" | "service" | "task" | "pod";
+  /** The engine's own id: an action goes by it, so it can only reach this container. */
+  id: string;
   name: string;
   group: string;
   image: string;

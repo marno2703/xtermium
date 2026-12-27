@@ -47,11 +47,15 @@ pub struct Target {
     pub container: String,
     #[serde(default)]
     pub namespace: String,
+    /// The container's own id, as the list gave it: acting goes by it when it is here.
+    #[serde(default)]
+    pub id: String,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Item {
     pub kind: ItemKind,
+    pub id: String,
     pub name: String,
     pub group: String,
     pub image: String,
@@ -118,6 +122,15 @@ pub fn named(name: &str) -> Result<&str, String> {
     }
 }
 
+/// A container's id as `docker ps --no-trunc` gives it: 12 to 64 lower case hex digits.
+fn container_id(id: &str) -> Result<&str, String> {
+    if (12..=64).contains(&id.len()) && id.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')) {
+        Ok(id)
+    } else {
+        Err(format!("the container id \"{}\" isn't one a list gives", shown(&cut(id, 64), false)))
+    }
+}
+
 /// Docker's context names: `[A-Za-z0-9][A-Za-z0-9_.+-]*`, so never an option.
 pub fn context(c: &str) -> Result<(), String> {
     let mut chars = c.chars();
@@ -174,6 +187,9 @@ pub fn argv(place: &Place, action: &Action, target: Option<&Target>) -> Result<V
         return Err("not yet".into()); // Swarm services and tasks come with Podman and Swarm
     }
     let name = named(&t.name)?;
+    // The container's own id when the list gave it: Docker takes a name, or the start of an id, for the
+    // same word, so only the id says which container was meant.
+    let name = if t.id.is_empty() { name } else { container_id(&t.id)? };
     match action {
         Action::List | Action::Context => {}
         Action::Shell { shell } => {
@@ -263,6 +279,7 @@ fn container(v: &serde_json::Value) -> Option<Item> {
     let state = field(v, "Status");
     Some(Item {
         kind: ItemKind::Container,
+        id: field(v, "ID"),
         name: shown(&cut(name, MAX_FIELD), false),
         group: String::new(), // Compose's project label isn't read: compose isn't in this version
         image: field(v, "Image"),
@@ -478,7 +495,7 @@ pub fn place_of(kind: &Kind) -> Result<(Place, String), String> {
 pub fn pinned(kind: &Kind) -> Result<(Vec<String>, Option<Ssh>, String), String> {
     let Kind::Containers { pin: Some(pin), via, .. } = kind else { return Err("not a pinned container".into()) };
     let (place, shell) = place_of(kind)?;
-    let target = Target { kind: ItemKind::Container, name: pin.name.clone(), container: pin.container.clone(), namespace: place.namespace.clone() };
+    let target = Target { kind: ItemKind::Container, name: pin.name.clone(), container: pin.container.clone(), namespace: place.namespace.clone(), id: String::new() };
     let action = match pin.open {
         crate::config::PinOpen::Shell => Action::Shell { shell },
         crate::config::PinOpen::Logs => Action::Logs,
@@ -1138,7 +1155,7 @@ mod tests {
     }
 
     fn target(name: &str) -> Target {
-        Target { kind: ItemKind::Container, name: name.into(), container: String::new(), namespace: String::new() }
+        Target { kind: ItemKind::Container, name: name.into(), container: String::new(), namespace: String::new(), id: String::new() }
     }
 
     fn v(words: &[&str]) -> Vec<String> {
@@ -1183,6 +1200,32 @@ mod tests {
         assert!(some["items"].as_array().unwrap().iter().all(|i| i["name"] == first.as_str()) && !some["items"].as_array().unwrap().is_empty());
         let none = answer(&l, Some(&regex::Regex::new("^no such thing$").unwrap()), 10);
         assert!(none.get("items").is_none() && none["context"] == "desktop-linux", "nothing matched: no items, like every empty field");
+    }
+
+    /// What an action goes by is the container's own id when the list gave it (the page's rows and the
+    /// tools do), as Docker takes names, and prefixes of ids, for the same word; the name is still checked.
+    #[test]
+    fn an_action_goes_by_the_containers_id() {
+        let listed = items(PS, b"");
+        assert!(listed.iter().all(|i| i.id.len() == 64 && i.id.chars().all(|c| c.is_ascii_hexdigit())), "{:?}", listed.iter().map(|i| &i.id).collect::<Vec<_>>());
+        let p = place(&[], "prod");
+        let id = &listed[0].id;
+        let by = |name: &str, id: &str| Target { id: id.into(), ..target(name) };
+        for (action, word) in [(Action::Start, "start"), (Action::Stop, "stop"), (Action::Restart, "restart"), (Action::Logs, "logs")] {
+            let w = line(&p, &action, Some(&by("web", id)));
+            assert_eq!(w.iter().filter(|x| *x == id).count(), 1, "{word}: {w:?}");
+            assert!(!w.contains(&"web".to_string()), "{word}: by the id, not the name: {w:?}");
+        }
+        assert_eq!(line(&p, &Action::Details, Some(&by("web", id))).last(), Some(id));
+        // no id: by the name, as before
+        assert_eq!(line(&p, &Action::Stop, Some(&target("web"))).last().map(String::as_str), Some("web"));
+        // the name is still checked, and an id is only the hex a list gives
+        assert!(argv(&p, &Action::Stop, Some(&by("web;id", id))).is_err());
+        for bad in ["3f", "3F4E3F4E3F4E", "3f4e3f4e3f4e; id", "--all", "web", &"a".repeat(65)] {
+            assert!(argv(&p, &Action::Stop, Some(&by("web", bad))).is_err(), "{bad}");
+        }
+        let t: Target = serde_json::from_str(r#"{"kind":"container","name":"web"}"#).unwrap();
+        assert_eq!(t.id, "");
     }
 
     /// A tool finds the open tab of a saved place only while it is that place as it is now.

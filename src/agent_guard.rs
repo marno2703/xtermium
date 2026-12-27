@@ -82,6 +82,9 @@ pub struct Target {
     /// stopping or restarting a container.
     #[serde(skip)]
     floor: bool,
+    /// The saved session this is, when it is one: a yes is to that session, not to another of the same name.
+    #[serde(skip)]
+    id: String,
 }
 
 /// A host and port as compared: `norm`alised.
@@ -250,7 +253,7 @@ impl World<'_> {
     /// A session, or what would be one (a typed address, a new session): then `own` is None, and
     /// it starts from the default.
     fn session(&self, own: Option<&Session>, s: &Session) -> Target {
-        Target { name: full_name(s), host: self.address(&s.kind), rule: self.rule(own, &self.places(&s.kind)), tab: None, floor: false }
+        Target { name: full_name(s), host: self.address(&s.kind), rule: self.rule(own, &self.places(&s.kind)), tab: None, floor: false, id: s.id.clone() }
     }
 
     fn tab(&self, tool: &str, id: Option<&Value>) -> Result<Target, String> {
@@ -266,7 +269,25 @@ impl World<'_> {
         }
         let host = shown.map_or_else(|| self.address(&s.kind), |(a, _)| a);
         let page = if now.is_some() { host.clone() } else { String::new() };
-        Ok(Target { name: full_name(s), host, rule: self.rule(Some(s), &places), tab: Some((id, page)), floor: false })
+        // A shell or logs opened from a place's list has no id and the rule it was opened under; the place it
+        // came from, as it is now, is as strict for it as for its own (`kin`).
+        let rule = self.kin(s).into_iter().fold(self.rule(Some(s), &places), AgentRule::max);
+        Ok(Target { name: full_name(s), host, rule, tab: Some((id, page)), floor: false, id: s.id.clone() })
+    }
+
+    /// The rules, as they are now, of the saved places an unsaved pin (a shell or logs tab opened from a list)
+    /// may have come from: same engine, server and program, and its context or none (`placeFor` in
+    /// ui/lib/containers.ts). A saved pin has a rule of its own, and a place that is gone leaves the tab the
+    /// rule it was opened with.
+    fn kin(&self, s: &Session) -> Vec<AgentRule> {
+        let Kind::Containers { engine, on, context, program, pin: Some(_), .. } = &s.kind else { return vec![] };
+        if !s.id.is_empty() {
+            return vec![];
+        }
+        self.saved()
+            .filter(|p| matches!(&p.kind, Kind::Containers { engine: e, on: o, context: c, program: g, pin: None, .. } if e == engine && o == on && g == program && (c == context || c.is_empty())))
+            .map(|p| self.rule(Some(p), &self.places(&p.kind)))
+            .collect()
     }
 
     /// A tunnel acts on the SSH server it goes through, and leads to its other end.
@@ -274,7 +295,7 @@ impl World<'_> {
         let mut places = self.places(&Kind::Ssh(crate::config::Ssh { target: t.ssh.clone(), ..Default::default() }));
         places.extend(far_end(t));
         let to = if t.kind == TunnelKind::Dynamic { String::new() } else { format!(" → {}:{}", t.dest_host, t.dest_port) };
-        Target { name: t.name.clone(), host: format!("{}{to}", t.ssh.label()), rule: self.rule(None, &places), tab: None, floor: false }
+        Target { name: t.name.clone(), host: format!("{}{to}", t.ssh.label()), rule: self.rule(None, &places), tab: None, floor: false, id: String::new() }
     }
 
     /// Everything a call works on. The same functions the tools use find it (`find_session`,
@@ -408,8 +429,9 @@ fn detail(tool: &str, args: &Value) -> String {
     // The container, what is done to it and the context it is done in, which the call settled before asking.
     if tool == "container" {
         let text = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or_default();
-        let context = if text("context").is_empty() { String::new() } else { format!("\ncontext: {}", text("context")) };
-        return visible(&format!("{} {}{context}", text("action"), text("name")), false);
+        let line = |label: &str, v: String| if v.is_empty() { String::new() } else { format!("\n{label}: {v}") };
+        let id: String = text("id").chars().take(12).collect();
+        return visible(&format!("{} {}{}{}{}{}", text("action"), text("name"), line("image", text("image").into()), line("state", text("state").into()), line("id", id), line("context", text("context").into())), false);
     }
     let only = match tool {
         "run" => "command",
@@ -685,6 +707,36 @@ fn look(handle: &AppHandle, tool: &str, args: &Value) -> Result<(Vec<Target>, Ve
     Ok((on, v))
 }
 
+/// Whether `now` is what the person was asked about (`then`): the same session, host and tab, and no stricter.
+fn same(now: &Target, then: &Target) -> bool {
+    (&now.id, &now.name, &now.host, &now.tab) == (&then.id, &then.name, &then.host, &then.tab) && now.rule <= then.rule
+}
+
+/// How many calls are getting their question ready (`reserve`).
+static GETTING_READY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A place taken among the questions that may be up, from the moment a call starts working towards one.
+pub struct Slot;
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        GETTING_READY.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Counts a call towards the limit on questions before it runs anything for its question; None when so
+/// many are up or being got ready already.
+pub fn reserve() -> Option<Slot> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let up = OPEN.lock().unwrap().len();
+    // (a few calls at once may pass together: that is no more than the number of callers at one moment)
+    if up + GETTING_READY.fetch_add(1, Relaxed) >= WAITING {
+        GETTING_READY.fetch_sub(1, Relaxed);
+        return None;
+    }
+    Some(Slot)
+}
+
 /// Whether a call has good arguments and no rule refuses it outright: what is worked out before the
 /// person is asked (`container`'s context) isn't, for a place that is read only.
 pub fn runnable(handle: &AppHandle, tool: &str, args: &Value) -> bool {
@@ -731,7 +783,7 @@ pub async fn check(handle: &AppHandle, caller: &Caller, tool: &str, args: &Value
     };
     // The yes was to what the question showed: if a name or a tab leads elsewhere by now, or is
     // read only, it doesn't hold.
-    let same = |a: &Target, b: &Target| (&a.name, &a.host, &a.tab) == (&b.name, &b.host, &b.tab) && a.rule <= b.rule;
+    let same = same;
     match look(handle, tool, args).map_err(failed)? {
         (_, Verdict::Refuse(name)) => return refuse(name),
         (now, _) if now.len() != targets.len() || !now.iter().zip(&targets).all(|(a, b)| same(a, b)) => return Err(("cancelled", "What this would work on changed while the person was asked. Look again before you try again.".into())),
@@ -1018,8 +1070,8 @@ mod tests {
     /// The question says what is done, to what and in which context.
     #[test]
     fn the_question_names_the_container_and_its_context() {
-        let args = json!({ "session": "web", "name": "api", "action": "stop", "context": "desktop-linux" });
-        assert_eq!(detail("container", &args), "stop api\ncontext: desktop-linux");
+        let args = json!({ "session": "web", "name": "api", "action": "stop", "context": "desktop-linux", "image": "nginx:alpine", "state": "Up 2 minutes", "id": "3f4e3f4e3f4e3f4e3f4e3f4e3f4e3f4e" });
+        assert_eq!(detail("container", &args), "stop api\nimage: nginx:alpine\nstate: Up 2 minutes\nid: 3f4e3f4e3f4e\ncontext: desktop-linux");
         assert!(print("container", &args) != print("container", &json!({ "session": "web", "name": "api", "action": "stop", "context": "prod" })), "another context is another call");
     }
 
@@ -1112,6 +1164,75 @@ mod tests {
             assert_eq!(rule(3, Ask), Ask, "{tool}: its place follows the default");
             assert_eq!(rule(4, Allow), Read, "{tool}: on a server, the strictest rule of the host");
         }
+    }
+
+    /// A shell or logs tab opened from a place's list has no id of its own: it takes the place's rule as it
+    /// is now, and the strictest of that and the one it was opened with; the place deleted, the one it was
+    /// opened with holds. A saved pin has a rule of its own.
+    #[test]
+    fn a_shell_opened_from_a_place_takes_the_places_live_rule() {
+        let rest = Store::default();
+        // A place or pin with this context and program ("" the engine's own).
+        let with = |mut k: Kind, ctx: &str, prog: &str| {
+            if let Kind::Containers { context, program, .. } = &mut k {
+                (*context, *program) = (ctx.into(), if prog.is_empty() { Default::default() } else { crate::config::Portable::One(prog.into()) });
+            }
+            k
+        };
+        let pin = |on: &str, context: &str, rule, id: &str| Session { id: id.into(), agent_rule: rule, ..Session::new("api · web", "", with(pinned(on), context, "")) };
+        let place_in = |rule, context: &str| named("web", with(place(""), context, ""), rule);
+        let run = |store: &Store, tab: Session| met(store, &rest, Allow, &Tabs::from([(1, (tab, None))]), "run", json!({ "tab": 1, "command": "x" }));
+        let tab = |rule| pin("", "desktop-linux", rule, "");
+        // set to Read while the tab is up: Read, though the tab was opened under Allow
+        assert_eq!(run(&Store { sessions: vec![place_in(Read, "")], ..Default::default() }, tab(Allow)), Read);
+        assert_eq!(run(&Store { sessions: vec![place_in(Read, "desktop-linux")], ..Default::default() }, tab(Allow)), Read);
+        // the strictest of the two: loosened since, it stays as it was
+        assert_eq!(run(&Store { sessions: vec![place_in(Allow, "")], ..Default::default() }, tab(Read)), Read);
+        assert_eq!(run(&Store { sessions: vec![place_in(Allow, "")], ..Default::default() }, tab(Allow)), Allow);
+        // the place deleted: the rule it was opened with
+        assert_eq!(run(&Store::default(), tab(Ask)), Ask);
+        assert_eq!(run(&Store::default(), tab(Allow)), Allow);
+        // another context's place, or another program's, isn't its place
+        assert_eq!(run(&Store { sessions: vec![place_in(Read, "prod")], ..Default::default() }, tab(Allow)), Allow);
+        let other = named("web", with(place(""), "", "podman"), Read);
+        assert_eq!(run(&Store { sessions: vec![other], ..Default::default() }, tab(Allow)), Allow);
+        // a saved pin is a session with a rule of its own
+        assert_eq!(run(&Store { sessions: vec![place_in(Read, "")], ..Default::default() }, pin("", "desktop-linux", Allow, "idpin")), Allow);
+        // another workspace's place counts too
+        let elsewhere = Store { workspaces: vec![Workspace { name: "Prod".into(), data: Store { sessions: vec![place_in(Read, "")], ..Default::default() } }], ..Default::default() };
+        let w = World { store: &Store::default(), workspace: "", rest: &elsewhere, default: Allow, tabs: &Tabs::from([(1, (tab(Allow), None))]) };
+        assert_eq!(w.targets("run", &json!({ "tab": 1, "command": "x" })).unwrap()[0].rule, Read);
+    }
+
+    /// The yes is to the session that was asked about: another of the same name and host, such as a place
+    /// with another program in another workspace, isn't it.
+    #[test]
+    fn a_yes_is_to_the_session_it_was_asked_about() {
+        let (rest, none) = (Store::default(), Tabs::new());
+        let mut a = named("web", place(""), Ask);
+        let mut b = named("web", place(""), Ask);
+        (a.id, b.id) = ("one".into(), "two".into());
+        let store = Store { sessions: vec![a.clone(), b.clone()], ..Default::default() };
+        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        let (ta, tb) = (w.session(Some(&a), &a), w.session(Some(&b), &b));
+        assert!(same(&ta, &ta.clone()) && !same(&tb, &ta) && !same(&ta, &tb));
+        let mut looser = ta.clone();
+        looser.rule = Allow;
+        assert!(same(&looser, &ta) && !same(&ta, &looser), "stricter since: no");
+    }
+
+    /// Calls are counted towards the limit on questions from the moment they start, before they run a
+    /// program or open a connection to find out what the question is.
+    #[test]
+    fn a_flood_of_calls_is_counted_before_it_runs_anything() {
+        let _one = crate::lock::TESTING.lock().unwrap();
+        let mut held: Vec<_> = (0..WAITING).map_while(|_| reserve()).collect();
+        assert_eq!(held.len(), WAITING);
+        assert!(reserve().is_none(), "one more is turned away");
+        held.pop();
+        assert!(reserve().is_some(), "a place given back is free");
+        drop(held);
+        assert!(reserve().is_some());
     }
 
     /// An assistant can't remake a place around its rule: a changed program, another server or a pin is a

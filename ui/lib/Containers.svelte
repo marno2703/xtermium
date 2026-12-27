@@ -182,7 +182,7 @@
     const b = (e.currentTarget as HTMLElement).getBoundingClientRect();
     menu = e.detail > 0 ? { ...o, x: e.clientX, y: e.clientY } : { ...o, x: Math.round(b.left), y: Math.round(b.bottom) };
   }
-  const target = (i: Item) => ({ kind: i.kind, name: i.name, container: "", namespace: i.namespace });
+  const target = (i: Item) => ({ kind: i.kind, id: i.id, name: i.name, container: "", namespace: i.namespace });
   const note = (name: string, key: string, text: string) => (notes = [...notes.filter((n) => n.key !== key), { key, name, text }]);
 
   async function run(o: Of, action: "start" | "stop" | "restart") {
