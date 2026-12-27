@@ -1770,7 +1770,7 @@
   "Word wrap": "Αναδίπλωση γραμμών",
   "A file over 1 MB can't wrap.": "Ένα αρχείο άνω του 1 MB δεν αναδιπλώνεται.",
   "Over 1 MB": "Πάνω από 1 MB",
-  "How wide a tab is drawn. The file isn't changed.": "Πόσο πλατιά σχεδιάζεται μια καρτέλα. Το αρχείο δεν αλλάζει.",
+  "How wide a tab is drawn. The file isn't changed.": "Πόσο πλατύ σχεδιάζεται ένα tab. Το αρχείο δεν αλλάζει.",
   "Tab size {n}": "Πλάτος tab {n}",
   "Indent guides": "Οδηγοί εσοχής",
   "Show whitespace": "Εμφάνιση κενών",
