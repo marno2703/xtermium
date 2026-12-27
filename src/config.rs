@@ -200,6 +200,12 @@ pub struct Gateway {
     pub key: Portable,
 }
 
+/// The id of the `n`th thing of this description in workspace `ws`, worked out from those: two computers give the same one.
+fn worked_id(ws: &str, what: &str, n: u32) -> String {
+    use sha2::{Digest, Sha256};
+    vault::hex(&Sha256::digest(format!("xtermium id\0{ws}\0{what}\0{n}").as_bytes())[..16])
+}
+
 /// A program or path stored with a session or login: the same everywhere, or one for each system.
 /// Sessions sync between Windows, macOS and Linux computers, and `C:\Users\me\tools\pwsh.exe` means
 /// nothing on the others; `Each` keeps a value per system and `here()` is this computer's.
@@ -276,7 +282,7 @@ impl Portable {
 
 /// Nothing set for any system, so the field can be left out of the file. `Portable::is_empty`
 /// would also drop the other systems' values when this one's is empty.
-fn portable_unset(p: &Portable) -> bool {
+pub(crate) fn portable_unset(p: &Portable) -> bool {
     match p {
         Portable::One(s) => s.is_empty(),
         Portable::Each { windows, macos, linux } => windows.is_empty() && macos.is_empty() && linux.is_empty(),
@@ -1650,7 +1656,7 @@ impl Store {
     /// Sync (Settings > Workspaces): the sessions and folders of `from` come into this workspace.
     /// What both have is updated (sessions by folder and name), what's new is added, nothing is
     /// removed. The stricter rule for assistants of the two stays: a sync never loosens one.
-    pub fn sync_sessions(&mut self, from: &Store) {
+    pub fn sync_sessions(&mut self, from: &Store, named: &str) {
         // What was here keeps its own id; what comes new gets one (`own_ids`), never the source's.
         let sessions: std::collections::HashMap<(String, String), String> = self.sessions.iter().map(|s| ((s.folder.clone(), s.name.clone()), s.id.clone())).collect();
         let mut rules = std::collections::HashMap::<(String, String), AgentRule>::new();
@@ -1661,11 +1667,21 @@ impl Store {
         let folders: std::collections::HashMap<String, String> = self.folders.iter().map(|f| (f.path.clone(), f.id.clone())).collect();
         upsert(&mut self.sessions, &from.sessions, |a, b| a.folder == b.folder && a.name == b.name);
         upsert(&mut self.folders, &from.folders, |a, b| a.path == b.path);
+        let mut nth = std::collections::HashMap::<(String, String), u32>::new();
+        let mut taken: std::collections::HashSet<String> = sessions.values().cloned().collect();
         for s in &mut self.sessions {
             let key = (s.folder.clone(), s.name.clone());
             s.agent_rule = rules.get(&key).map_or(s.agent_rule, |r| s.agent_rule.max(*r));
             // A new one needs its id now: a place that came with its server points at it.
-            s.id = sessions.get(&key).cloned().unwrap_or_else(|| vault::hex(&vault::random::<16>()));
+            s.id = match sessions.get(&key) {
+                Some(id) => id.clone(),
+                // From what it is, as `ids` works it out: another computer doing this sync gives it the same one.
+                None => {
+                    let nth = nth.entry(key.clone()).or_insert(0);
+                    *nth += 1;
+                    Some(worked_id(named, &format!("session\0{}\0{}", key.0, key.1), *nth)).filter(|w| taken.insert(w.clone())).unwrap_or_else(|| vault::hex(&vault::random::<16>()))
+                }
+            };
         }
         // Places that came with their server point at this workspace's copy of it, not the source's.
         let mine: std::collections::HashMap<(&str, &str), &str> = self.sessions.iter().map(|s| ((s.folder.as_str(), s.name.as_str()), s.id.as_str())).collect();
@@ -1691,7 +1707,6 @@ impl Store {
     /// (sync.rs would call that a conflict and ask which copy to keep). Without it, or when that
     /// id is taken, the id is random.
     pub fn ids(&mut self, seen: &mut std::collections::HashSet<String>, named: Option<&str>) -> bool {
-        use sha2::{Digest, Sha256};
         let mut changed = false;
         let mut nth = std::collections::HashMap::<String, u32>::new();
         let mut renamed = std::collections::HashMap::<String, String>::new();
@@ -1702,7 +1717,7 @@ impl Store {
             }
             let n = nth.entry(what.clone()).or_default();
             *n += 1;
-            let worked = named.map(|ws| vault::hex(&Sha256::digest(format!("xtermium id\0{ws}\0{what}\0{n}").as_bytes())[..16]));
+            let worked = named.map(|ws| worked_id(ws, &what, *n));
             let was = std::mem::replace(id, worked.filter(|w| !seen.contains(w)).unwrap_or_else(|| vault::hex(&vault::random::<16>())));
             seen.insert(id.clone());
             if !was.is_empty() {
@@ -2361,20 +2376,20 @@ mod tests {
 
         // A workspace sync: the place is new there, its server too.
         let mut there = Store::default();
-        there.sync_sessions(&all.data("").unwrap());
+        there.sync_sessions(&all.data("").unwrap(), "");
         there.own_ids();
         assert_eq!(on_of(&there.sessions[1]), there.sessions[0].id);
         assert_ne!(there.sessions[0].id, "a1");
         // Synced again, the same places update under their ids and keep pointing.
         let ids: Vec<String> = there.sessions.iter().map(|s| s.id.clone()).collect();
-        there.sync_sessions(&all.data("").unwrap());
+        there.sync_sessions(&all.data("").unwrap(), "");
         there.own_ids();
         assert_eq!(there.sessions.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), ids);
         assert_eq!(on_of(&there.sessions[1]), ids[0]);
 
         // Copied without its server: `on` stays as it was.
         let mut alone = Store::default();
-        alone.sync_sessions(&Store { sessions: vec![all.sessions[1].clone()], ..Default::default() });
+        alone.sync_sessions(&Store { sessions: vec![all.sessions[1].clone()], ..Default::default() }, "");
         alone.own_ids();
         assert_eq!(on_of(&alone.sessions[0]), "a1");
 
@@ -2499,6 +2514,28 @@ mod tests {
         assert_eq!(toml::from_str::<crate::Settings>("").unwrap().agent_rule, AgentRule::Ask, "settings from before it");
     }
 
+    /// Two computers that do the same sync of the same workspace end with the same ids for what came new: sync (sync.rs)
+    /// would see twins otherwise, a session each side made.
+    #[test]
+    fn a_workspace_sync_gives_the_same_new_ids_on_every_computer() {
+        let s = |name: &str| Session { id: format!("src-{name}"), ..Session::new(name, "Prod", Kind::Telnet { host: name.into(), port: 23 }) };
+        let src = Store { sessions: vec![s("a"), s("b")], ..Default::default() };
+        let mut one = Store { sessions: vec![Session { id: "mine".into(), ..Session::new("b", "Prod", Kind::Telnet { host: "b".into(), port: 23 }) }], ..Default::default() };
+        let mut two = one.clone();
+        one.sync_sessions(&src, "Work");
+        two.sync_sessions(&src, "Work");
+        let ids = |st: &Store| st.sessions.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&one), ids(&two));
+        assert_eq!(one.sessions[0].id, "mine", "what was here keeps its id");
+        assert_ne!(one.sessions[0].id, one.sessions[1].id);
+        let mut other = Store { sessions: vec![one.sessions[0].clone()], ..Default::default() };
+        other.sync_sessions(&src, "Else");
+        assert_ne!(other.sessions[1].id, one.sessions[1].id, "another workspace, another id");
+        let before = ids(&one);
+        one.sync_sessions(&src, "Work");
+        assert_eq!(ids(&one), before, "synced again, the same");
+    }
+
     /// Bringing another workspace's sessions in never loosens a rule, and a clone keeps them.
     #[test]
     fn workspace_syncs_keep_the_stricter_rule() {
@@ -2507,7 +2544,7 @@ mod tests {
         let s = |name: &str, rule| Session { agent_rule: rule, ..Session::new(name, "", Kind::Telnet { host: name.into(), port: 23 }) };
         for (here, there, after) in [(Read, Allow, Read), (Ask, SAME, Ask), (SAME, Read, Read), (Allow, SAME, SAME), (SAME, Allow, SAME), (Allow, Allow, Allow)] {
             let mut to = Store { sessions: vec![s("a", here)], ..Default::default() };
-            to.sync_sessions(&Store { sessions: vec![s("a", there), s("new", Ask)], ..Default::default() });
+            to.sync_sessions(&Store { sessions: vec![s("a", there), s("new", Ask)], ..Default::default() }, "");
             assert_eq!((to.sessions[0].agent_rule, to.sessions[1].agent_rule), (after, Ask), "{here:?} with {there:?}");
         }
         assert_eq!(Store { sessions: vec![s("a", Read)], ..Default::default() }.data("").unwrap().sessions[0].agent_rule, Read);
@@ -2554,7 +2591,7 @@ mod tests {
         let src = Store { sessions: all.sessions.clone(), ..Default::default() };
         let was = all.workspaces[0].data.sessions[0].id.clone();
         all.workspaces[0].data.sessions[0].folder = "Prod".into();
-        all.workspaces[0].data.sync_sessions(&src);
+        all.workspaces[0].data.sync_sessions(&src, "Work");
         all.own_ids();
         assert_eq!(all.workspaces[0].data.sessions[0].id, was);
         assert_eq!(ids(&all)[..4], first[..4], "the source keeps its ids");

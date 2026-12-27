@@ -599,7 +599,7 @@ fn workspace_op(app: &App, op: WorkspaceOp) -> Res<Workspaces> {
             let mut all = app.all();
             let src = all.data(&from).unwrap_or_default();
             if let Some(d) = all.data_mut(&to) {
-                d.sync_sessions(&src);
+                d.sync_sessions(&src, &to);
             }
             all.own_profiles();
             app.use_workspace(all, &ws);

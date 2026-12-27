@@ -893,19 +893,19 @@ impl Drop for Used {
 }
 
 /// The Containers session `args` names with its server filled in, its place and its shell.
-fn named_place(app: &App, args: &Value) -> Result<(Session, crate::containers::Place, String), String> {
+fn named_place(app: &App, args: &Value) -> Result<(Session, crate::containers::Place), String> {
     let mut session = {
         let store = app.store.lock().unwrap();
         store.sessions[crate::containers::place_session(&store, args.get("session").and_then(Value::as_str).ok_or("missing \"session\"")?)?].clone()
     };
     app.store.lock().unwrap().resolve(&mut session.kind);
-    let (place, shell) = crate::containers::place_of(&session.kind)?;
-    Ok((session, place, shell))
+    let (place, _) = crate::containers::place_of(&session.kind)?;
+    Ok((session, place))
 }
 
 fn place_tab(app: &App, session: &Session, place: &crate::containers::Place) -> Used {
     let Kind::Containers { on, via, .. } = &session.kind else { unreachable!("a place") };
-    if let Some(open) = app.places.lock().unwrap().values().find(|t| t.serves(&session.id, on, place)) {
+    if let Some(open) = app.places.lock().unwrap().values().find(|t| t.serves(&session.id, on, place, via.as_deref())) {
         return Used(open.clone(), false);
     }
     let runner = match via {
@@ -922,7 +922,7 @@ fn place_tab(app: &App, session: &Session, place: &crate::containers::Place) -> 
 /// service, a stop of a task, a shell in a task that runs on another node).
 async fn settle(handle: &AppHandle, args: &Value) -> Result<Value, String> {
     let app = handle.state::<App>();
-    let (session, place, _) = named_place(&app, args)?;
+    let (session, place) = named_place(&app, args)?;
     let (name, action) = crate::containers::asked(args)?;
     let tab = place_tab(&app, &session, &place);
     let listed = tab.0.list().await?;
@@ -967,7 +967,7 @@ fn gone(name: &str, id: &str) -> String {
 async fn containers_tool(handle: &AppHandle, tool: &str, args: &Value) -> Result<Value, String> {
     use crate::containers as c;
     let app = handle.state::<App>();
-    let (session, place, _) = named_place(&app, args)?;
+    let (session, place) = named_place(&app, args)?;
     let Kind::Containers { via, .. } = &session.kind else { unreachable!("a place") };
     let tab = place_tab(&app, &session, &place);
     if tool == "containers" {

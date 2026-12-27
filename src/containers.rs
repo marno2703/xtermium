@@ -98,6 +98,8 @@ pub struct Item {
     pub owner: String,
     /// The containers of a pod whose logs can be read (init ones too): `containers` are those a shell can open.
     pub logged: Vec<String>,
+    /// Which of `logged` are init containers (the page says so beside them).
+    pub init: Vec<String>,
 }
 
 /// The program a session names, as words: "" is the engine's own; spaces split (`sudo docker`);
@@ -394,6 +396,7 @@ fn item(kind: ItemKind, id: String, name: &str, image: String, state: String, ru
         ready: String::new(),
         owner: String::new(),
         logged: vec![],
+        init: vec![],
     }
 }
 
@@ -421,7 +424,7 @@ fn container(v: &serde_json::Value) -> Option<Option<Item>> {
 /// Docker prints them and read by `ports`.
 fn podman_ports(v: &serde_json::Value) -> String {
     let n = |p: &serde_json::Value, k: &str| p.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
-    let span = |first: u64, range: u64| if range > 1 { format!("{first}-{}", first + range - 1) } else { first.to_string() };
+    let span = |first: u64, range: u64| if range > 1 { format!("{first}-{}", first.saturating_add(range - 1)) } else { first.to_string() };
     let one = |p: &serde_json::Value| {
         let (host, cont, range) = (n(p, "host_port"), n(p, "container_port"), n(p, "range").max(1));
         let proto = p.get("protocol").and_then(|x| x.as_str()).filter(|x| !x.is_empty()).unwrap_or("tcp");
@@ -1053,6 +1056,7 @@ fn pod(line: &str) -> Option<Option<Item>> {
     } else {
         specs.iter().map(|(n, _)| *n).chain(ephemerals.iter().map(String::as_str)).filter(|n| known(n, &cs, &|c| c.running) || known(n, &ecs, &|c| c.running)).map(text).collect()
     };
+    let init: Vec<String> = inits.iter().map(String::as_str).filter(|n| known(n, &ics, &|c| c.ran())).map(text).collect();
     let logged: Vec<String> = inits
         .iter()
         .map(String::as_str)
@@ -1065,12 +1069,12 @@ fn pod(line: &str) -> Option<Option<Item>> {
         [(_, one)] => (*one).into(),
         [(_, first), rest @ ..] => format!("{first} +{}", rest.len()),
     };
-    let mut i = item(ItemKind::Pod, text(uid), name, text(&image), state, ready, String::new());
+    let mut i = item(ItemKind::Pod, text(uid), name, text(&image), text(&state), ready, String::new());
     i.group = if group.is_empty() { String::new() } else { format!("{} · {ns}", text(&group)) };
     (i.owner, i.namespace, i.node) = (text(&owner), text(ns), text(node));
     i.ready = format!("{ready_n}/{}", specs.len());
-    i.restarts = cs.iter().map(|c| c.restarts).sum();
-    (i.containers, i.logged) = (shell, logged);
+    i.restarts = cs.iter().fold(0, |sum: u32, c| sum.saturating_add(c.restarts));
+    (i.containers, i.logged, i.init) = (shell, logged, init);
     Some(Some(i))
 }
 
@@ -1311,9 +1315,18 @@ impl Runner {
         Self::new(How::On(Box::new(Remote { ssh, prompt, conn: Default::default() })), closed)
     }
 
+    #[cfg(test)]
     pub fn with_limit(mut self, limit: Duration) -> Self {
         self.limit = limit;
         self
+    }
+
+    /// The server this runs its programs on, as it was when the runner was made; None: this computer.
+    fn server(&self) -> Option<&Ssh> {
+        match &self.how {
+            How::On(r) => Some(&r.ssh),
+            How::Here => None,
+        }
     }
 
     /// Ends what runs (and what waits for a question or a connection) and the connection; nothing runs after.
@@ -1622,6 +1635,8 @@ pub struct Listed {
     /// Kubernetes: the namespace this list was read in, "" for every one.
     pub namespace: String,
     pub said: String,
+    /// The server the programs run on ("user@host:port"), "" for this computer: the tab's own, as it was when it opened.
+    pub server: String,
 }
 
 /// What the pickers offer: the kubeconfig's contexts and the one in use.
@@ -1685,11 +1700,11 @@ impl PlaceTab {
     }
 
     /// Whether this is the open tab of the saved session `id` as it is now: same server, same engine,
-    /// program, context and namespace (a session changed since the tab opened has another place).
-    pub fn serves(&self, id: &str, on: &str, place: &Place) -> bool {
+    /// program, context and namespace, and the server as it connects now (a session changed since the tab opened has another place).
+    pub fn serves(&self, id: &str, on: &str, place: &Place, via: Option<&Ssh>) -> bool {
         // A tab whose pickers moved to another cluster or namespace isn't the session's place: what a tool is allowed
         // there was said of the place as saved.
-        !id.is_empty() && self.owner.0 == id && self.owner.1 == on && self.place == *place && *self.picked.lock().unwrap() == (None, None)
+        !id.is_empty() && self.owner.0 == id && self.owner.1 == on && self.place == *place && self.runner.server() == via && *self.picked.lock().unwrap() == (None, None)
     }
 
     /// Takes `context` as one this tab's lists would have resolved: for a caller that read it itself
@@ -1825,13 +1840,13 @@ impl PlaceTab {
                 if all && e.to_lowercase().contains("forbidden") { format!("{e}\nPick a namespace above, or type one: this account may not list pods in every namespace.") } else { e }
             })?;
             self.learn_cluster(&place, followed).await;
-            return Ok(Listed { actionable: items.iter().map(Item::actionable).collect(), items, context: place.context, namespace: place.namespace, said });
+            return Ok(Listed { actionable: items.iter().map(Item::actionable).collect(), items, context: place.context, namespace: place.namespace, said, server: self.runner.server().map(|s| s.target.label()).unwrap_or_default() });
         }
         let (mut items, mut said) = read(place.engine, &done.out, &done.err, done.code)?;
         if place.engine == Engine::Docker {
             self.swarm_rows(&place, &mut items, &mut said).await;
         }
-        Ok(Listed { actionable: items.iter().map(Item::actionable).collect(), items, context: place.context, namespace: place.namespace, said })
+        Ok(Listed { actionable: items.iter().map(Item::actionable).collect(), items, context: place.context, namespace: place.namespace, said, server: self.runner.server().map(|s| s.target.label()).unwrap_or_default() })
     }
 
     /// This tab's place with what its pickers chose in it (Kubernetes).
@@ -2576,7 +2591,7 @@ mod tests {
         let first = items[0].name.clone();
         items.push(Item { name: "web\u{202e}x; rm".into(), ..items[0].clone() });
         let actionable = items.iter().map(Item::actionable).collect();
-        let l = Listed { items, actionable, context: "desktop-linux".into(), namespace: String::new(), said: String::new() };
+        let l = Listed { items, actionable, context: "desktop-linux".into(), namespace: String::new(), said: String::new(), server: String::new() };
         let all = answer(&l, None, 1000);
         assert_eq!(all["context"], "desktop-linux");
         let list = all["items"].as_array().unwrap();
@@ -2629,12 +2644,31 @@ mod tests {
     #[test]
     fn an_open_tab_serves_its_session_as_it_is() {
         let tab = PlaceTab::new(place(&[], "prod"), Runner::here()).owned_by("id1", "");
-        assert!(tab.serves("id1", "", &place(&[], "prod")));
-        assert!(!tab.serves("id2", "", &place(&[], "prod")), "another session");
-        assert!(!tab.serves("id1", "srv", &place(&[], "prod")), "moved to a server");
-        assert!(!tab.serves("id1", "", &place(&[], "other")), "another context");
-        assert!(!tab.serves("id1", "", &place(&["podman"], "prod")), "another program");
-        assert!(!PlaceTab::new(place(&[], ""), Runner::here()).serves("", "", &place(&[], "")), "a place that isn't saved is nobody's");
+        assert!(tab.serves("id1", "", &place(&[], "prod"), None));
+        assert!(!tab.serves("id2", "", &place(&[], "prod"), None), "another session");
+        assert!(!tab.serves("id1", "srv", &place(&[], "prod"), None), "moved to a server");
+        assert!(!tab.serves("id1", "", &place(&[], "other"), None), "another context");
+        assert!(!tab.serves("id1", "", &place(&["podman"], "prod"), None), "another program");
+        assert!(!PlaceTab::new(place(&[], ""), Runner::here()).serves("", "", &place(&[], ""), None), "a place that isn't saved is nobody's");
+    }
+
+    /// A server edited after the tab opened (another host, port, user or jump host) is not the one the tab's program runs on.
+    #[test]
+    fn an_open_tab_serves_only_the_server_it_runs_on() {
+        let at = |host: &str, port: u16, jump: Option<&str>| Ssh {
+            target: crate::config::Endpoint { host: host.into(), port, user: "u".into(), ..Default::default() },
+            jump: jump.map(|h| crate::config::Endpoint { host: h.into(), ..Default::default() }),
+            ..Default::default()
+        };
+        let a = at("a.example", 22, None);
+        let tab = PlaceTab::new(place(&[], ""), Runner::on(a.clone(), crate::ssh::tests::yes_prompter())).owned_by("id1", "srv");
+        assert!(tab.serves("id1", "srv", &place(&[], ""), Some(&a)));
+        for (what, other) in [("host", at("b.example", 22, None)), ("port", at("a.example", 2222, None)), ("jump host", at("a.example", 22, Some("j.example")))] {
+            assert!(!tab.serves("id1", "srv", &place(&[], ""), Some(&other)), "another {what}");
+        }
+        assert!(!tab.serves("id1", "srv", &place(&[], ""), None), "the session now runs on this computer");
+        let here = PlaceTab::new(place(&[], ""), Runner::here()).owned_by("id1", "");
+        assert!(!here.serves("id1", "", &place(&[], ""), Some(&a)), "the session now runs on a server");
     }
 
     #[test]
@@ -3163,7 +3197,7 @@ mod tests {
         assert_eq!(find(&all, &task.name).unwrap().kind, ItemKind::Task);
         assert!(find(&all, "service/nothing").is_none() && find(&all, "web.9").is_none() && find(&all, "service/").is_none());
         // the list a tool reads names a service the way a tool takes it back
-        let l = Listed { actionable: all.iter().map(Item::actionable).collect(), items: all, context: "default".into(), namespace: String::new(), said: String::new() };
+        let l = Listed { actionable: all.iter().map(Item::actionable).collect(), items: all, context: "default".into(), namespace: String::new(), said: String::new(), server: String::new() };
         let a = answer(&l, None, 100);
         let names: Vec<&str> = a["items"].as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"service/web") && names.contains(&"web") && names.iter().any(|n| n.starts_with("web.1.")), "{names:?}");
@@ -3218,7 +3252,7 @@ mod tests {
         t.list_fresh().await.unwrap();
         assert_eq!(count(&dir, "info"), 2, "a refresh asks again: {:?}", calls(&dir));
         // after the minutes it is asked again by a poll too
-        let old = t.swarm.lock().unwrap().take().map(|(c, _, m)| (c, std::time::Instant::now() - Duration::from_secs(301), m));
+        let old = t.swarm.lock().unwrap().take().map(|(c, _, m)| (c, std::time::Instant::now().checked_sub(Duration::from_secs(301)).unwrap_or_else(std::time::Instant::now), m));
         *t.swarm.lock().unwrap() = old;
         t.list().await.unwrap();
         assert_eq!(count(&dir, "info"), 3);
@@ -3539,6 +3573,16 @@ mod tests {
         r#"{"Names":"web","State":"running","Status":"Up 1 hour","Image":"nginx"}"#
     }
 
+    /// Waits for `ok`, for at most five seconds: a test waits for the thing it needs, not for a guess of how long it takes.
+    async fn until(mut ok: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
     fn calls(dir: &Path) -> Vec<String> {
         std::fs::read_to_string(dir.join("log.txt")).unwrap_or_default().lines().map(|l| l.trim().to_string()).collect()
     }
@@ -3637,7 +3681,7 @@ mod tests {
             let t = t.clone();
             async move { t.list().await }
         });
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        until(|| !calls(&dir).is_empty()).await;
         // the list is running (a nap in each of its two programs); an action goes through beside it
         t.resolved.lock().unwrap().insert("a".into()); // as an earlier list of this tab would have
         t.act(&target("web"), "start", "a").await.unwrap();
@@ -3718,7 +3762,7 @@ mod tests {
             let t = t.clone();
             async move { t.list().await }
         });
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        until(|| !calls(&dir).is_empty()).await;
         let closed = std::time::Instant::now();
         t.close();
         let e = list.await.unwrap().unwrap_err();
@@ -3738,12 +3782,15 @@ mod tests {
         let f = fake(&dir, "ping -n 41 127.0.0.1 >nul", "");
         let t = PlaceTab { runner: Runner::here().with_limit(Duration::from_secs(1)), ..tab(at(&dir, &f)) };
         assert!(t.list().await.is_err());
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let alive = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", "@(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'PING.EXE' -and $_.CommandLine -like '*-n 41 127*' }).Count"])
-            .output()
-            .unwrap();
-        assert_eq!(String::from_utf8_lossy(&alive.stdout).trim(), "0", "the shim's child is gone");
+        let alive = || {
+            let out = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", "@(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'PING.EXE' -and $_.CommandLine -like '*-n 41 127*' }).Count"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        until(|| alive() == "0").await;
+        assert_eq!(alive(), "0", "the shim's child is gone");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -4094,6 +4141,24 @@ mod tests {
         assert_eq!(owner_of("Foo", "x", ""), ("Foo x".into(), "foo/x".into()));
     }
 
+    /// What a cluster says is drawn as text, a pod's state included (it goes into errors written to a terminal), and
+    /// sums of what a program printed don't overflow.
+    #[test]
+    fn what_a_program_prints_is_cleaned_and_its_sums_stay_whole() {
+        let line = "shop\tc\tu1\tRunning\t\t\t\t\t\tn\tc img,\t\t\tc=false=7===\x1b]0;owned\x07Boom=,\t\t";
+        let i = pod(line).unwrap().unwrap();
+        assert!(!i.state.chars().any(char::is_control), "{:?}", i.state);
+        let long = line.replace("\x1b]0;owned\x07Boom", &"B".repeat(MAX_FIELD * 2));
+        assert!(pod(&long).unwrap().unwrap().state.chars().count() <= MAX_FIELD + 1);
+        let init = "shop\tp\tu3\tRunning\t\t\t\t\t\tn\tapp img,side img,\twait\t\tapp=false=2===Error=,side=true=0=2026-01-01T00:00:00Z===\twait=true=0===Completed=\t";
+        let i = pod(init).unwrap().unwrap();
+        assert_eq!((i.init.clone(), i.logged.clone()), (v(&["wait"]), v(&["wait", "app", "side"])), "only the init container is one");
+        let many = "shop\tc\tu2\tRunning\t\t\t\t\t\tn\ta img,b img,\t\t\ta=false=4294967295===Error=,b=false=4294967295===Error=,\t\t";
+        assert_eq!(pod(many).unwrap().unwrap().restarts, u32::MAX);
+        let ports = podman_ports(&serde_json::json!({ "Ports": [{ "host_ip": "", "host_port": u64::MAX, "container_port": u64::MAX, "range": 9, "protocol": "tcp" }] }));
+        assert!(!ports.is_empty(), "{ports}");
+    }
+
     /// What the page shows of each state, and what each offers: from the sample's pods (real) and, said as such, a
     /// crash loop's, which the cluster wasn't in at that moment.
     #[test]
@@ -4428,11 +4493,11 @@ mod tests {
         let before = t.list().await.unwrap();
         assert_eq!(before.context, "a");
         let target = target_of(pod_named(&before.items, "shop", "web-1"));
-        assert!(!t.serves("s1", "", &t.place), "an unowned tab serves nothing");
+        assert!(!t.serves("s1", "", &t.place, None), "an unowned tab serves nothing");
         let t = t.owned_by("s1", "");
-        assert!(t.serves("s1", "", &t.place.clone()));
+        assert!(t.serves("s1", "", &t.place.clone(), None));
         t.pick(Some("b"), Some("other")).unwrap();
-        assert!(!t.serves("s1", "", &t.place.clone()), "a tab that was picked elsewhere isn't what a tool means by the saved place");
+        assert!(!t.serves("s1", "", &t.place.clone(), None), "a tab that was picked elsewhere isn't what a tool means by the saved place");
         let after = t.list().await.unwrap();
         assert_eq!((after.context.as_str(), after.namespace.as_str(), after.items.len()), ("b", "other", 1));
         assert!(calls(&dir).iter().any(|l| l.contains("--context b get pods") && l.ends_with("-n other")), "{:?}", calls(&dir));
