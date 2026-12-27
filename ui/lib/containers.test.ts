@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Session } from "./api.ts";
-import { offers, phase, pinned, polls, rows, tone, type Item } from "./containers.ts";
+import { listTakes, offers, phase, pinned, polls, rows, tone, type Item } from "./containers.ts";
 
 const item = (name: string, more: Partial<Item> = {}): Item => ({
   kind: "container",
@@ -135,4 +135,12 @@ test("the list is asked for only while it is seen, and nothing else is running",
   assert.ok(!polls({ ...on, locked: true }), "the app locked");
   assert.ok(!polls({ ...on, ready: false }), "the tab isn't up");
   assert.ok(!polls({ ...on, running: true }), "the last ask still runs");
+});
+
+test("Enter and Space on a row's button are the button's own, never the list's cursor's", () => {
+  assert.equal(listTakes("Enter", true), false);
+  assert.equal(listTakes(" ", true), false);
+  assert.equal(listTakes("Enter", false), true, "on the list itself, Enter opens the cursor's row");
+  assert.equal(listTakes("ArrowDown", true), true, "arrows walk the rows from a button too");
+  assert.equal(listTakes("ContextMenu", true), true);
 });

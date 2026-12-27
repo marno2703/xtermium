@@ -415,8 +415,11 @@
     if (fixed) {
       [text, kept, stamp] = [given!, given!, 1];
       tick().then(() => field && (field.setSelectionRange(0, 0), (field.scrollTop = 0)));
+      // It takes no number at the backend, so no Co-op ring shares it and no tool reads it: unlike a file's
+      // strings view, this text has no file behind it and may hold what the person didn't mean to share.
+      return;
     }
-    else if (!far) void load(path);
+    if (!far) void load(path);
     // A server is asked less often than the disk.
     timer = setInterval(look, far ? 5000 : 2000);
     invoke<number>("text_tab", { title: session.name || path.split(/[\\/]/).pop() || "" }).then((n) => {

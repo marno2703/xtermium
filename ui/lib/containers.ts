@@ -92,3 +92,7 @@ export function pinned(place: Session, item: Item, open: "shell" | "logs", conte
 /** Whether to ask for the list now: the tab is shown, the window is, nothing is locked, the tab is up
  *  and the last ask isn't still running. */
 export const polls = (s: { visible: boolean; awake: boolean; locked: boolean; ready: boolean; running: boolean }) => s.visible && s.awake && !s.locked && s.ready && !s.running;
+
+/** Whether the list takes a key for the row the keyboard is on: a button inside a row presses itself on Enter
+ *  and Space, and that is that row's own button, not the list's cursor's. */
+export const listTakes = (key: string, onButton: boolean) => !(onButton && (key === "Enter" || key === " "));

@@ -1012,7 +1012,7 @@
     if (!force && t?.detached && !t.closed && t.id && t.session.kind.type === "files") return void askDetached(t);
     if (!force && t?.alive && app.settings?.confirm_close && !coopTab(t) && t.session.kind.type !== "file" && !(t.session.kind.type === "containers" && !t.session.kind.pin)) return void (closing = t);
     const grace = t && (isDesktop(t.session.kind) || t.working) ? 0 : (app.settings?.close_grace ?? 0) * 1000;
-    if (t && !now && !grace && app.settings?.close_grace && !t.closed && !t.detached && !coopTab(t)) sayClosed(_("Closed {name}.", { name: titleOf(t) }), () => void open(t.session));
+    if (t && !now && !grace && app.settings?.close_grace && !t.closed && !t.detached && !coopTab(t)) sayClosed(_("Closed {name}.", { name: titleOf(t) }), () => void openAgain(t));
     if (t && !now && grace && !t.closed && !t.detached && !coopTab(t)) {
       t.closed = Date.now() + grace;
       // By the tab, not its key: connecting again gives it a new one.
@@ -1080,7 +1080,7 @@
     if (live.length)
       sayClosed(
         live.length === 1 ? _("Closed {name}, which was still connected.", { name: titleOf(live[0]) }) : _("Closed {n} tabs that were still connected.", { n: live.length }),
-        () => live.forEach((t) => (tabs.includes(t) && t.closed ? reopen(t.key) : open(t.session))),
+        () => live.forEach((t) => (tabs.includes(t) && t.closed ? reopen(t.key) : openAgain(t))),
       );
     unsaved.forEach(askDiscard);
     working.forEach((t) => askStop(t, false));
@@ -1236,10 +1236,7 @@
   });
   // A place in a window of its own opened a shell or logs, or details: they open here.
   listen<Session>("containers-open", (e) => void open(e.payload));
-  listen<{ title: string; text: string }>("containers-details", ({ payload: p }) => {
-    const key = open({ ...newSession("file", "", p.title), kind: { type: "file", path: "" } });
-    if (key !== undefined) update(key, { shown: p.text });
-  });
+  listen<{ title: string; text: string }>("containers-details", ({ payload: p }) => showText(p.title, p.text));
   // Ended there, or closed from its menu.
   listen<number>("detached-close", (e) => {
     const t = tabs.find((t) => t.id === e.payload);
@@ -1320,7 +1317,8 @@
   /** What `at` says of a layout's tab that was in no pane (src/config.rs `OFF_SCREEN`). */
   const OFF_SCREEN = 255;
   /** What a layout saves: the tabs on screen, and every tab of the groups in the strip. */
-  const laidOut = $derived(strip.filter((t) => (panes.includes(t.key) || t.group) && !coopTab(t)));
+  // (A details tab is no session to open again: its text has no file, so a layout leaves it out.)
+  const laidOut = $derived(strip.filter((t) => (panes.includes(t.key) || t.group) && !coopTab(t) && t.shown === undefined));
 
   /** Saves the tabs on screen and the tab groups: their sessions in strip order, the pane each is
    *  in, their names, colours and groups, and the panes' sizes. */
@@ -1607,12 +1605,24 @@
   /** The tab strip's right-click menu. */
   let tabMenu = $state<{ x: number; y: number; key: number } | null>(null);
 
-  /** The same session in a tab of its own, in the same group. */
-  function duplicate(t: Tab) {
+  /** A tab's session opened again; a details tab brings its text, which is all there is of it. */
+  function openAgain(t: Tab) {
     const key = open(t.session);
     if (key !== undefined && t.shown !== undefined) update(key, { shown: t.shown });
+    return key;
+  }
+
+  /** The same session in a tab of its own, in the same group. */
+  function duplicate(t: Tab) {
+    const key = openAgain(t);
     const g = groupOf(t);
     if (g && key !== undefined) setGroup(key, g);
+  }
+
+  /** A text to read in a read-only editor tab that has no file (a container's details). */
+  function showText(title: string, text: string) {
+    const key = open({ ...newSession("file", "", title), kind: { type: "file", path: "" } });
+    if (key !== undefined) update(key, { shown: text });
   }
 
   /** A tab opened from another's list (a container's shell): in the same group as it, beside it in the strip. */
@@ -1621,8 +1631,9 @@
     const g = groupOf(from);
     if (g && key !== undefined) setGroup(key, g);
     // Right after it in the strip (a group's end is already there).
-    const t = tabs.find((t) => t.key === key);
-    if (t && !g) {
+    const [t, at] = [tabs.find((t) => t.key === key), tabs.indexOf(from)];
+    // (The place may be gone by now: the tab stays where it opened.)
+    if (t && !g && at >= 0) {
       tabs.splice(tabs.indexOf(t), 1);
       tabs.splice(tabs.indexOf(from) + 1, 0, t);
     }
@@ -2917,10 +2928,7 @@
                   onid={(id) => started(t.key, id)}
                   onfocus={() => (focus = pane)}
                   onopen={(s) => openBeside(s, t)}
-                  ondetails={(title, text) => {
-                    const key = open({ ...newSession("file", "", title), kind: { type: "file", path: "" } });
-                    if (key !== undefined) update(key, { shown: text });
-                  }}
+                  ondetails={showText}
                   onsettings={() => {
                     const i = app.store.session.findIndex((s) => s.id === t.session.id);
                     if (i >= 0) editor = { session: app.store.session[i], index: i };

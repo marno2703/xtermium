@@ -9,7 +9,7 @@
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { ENGINES, sshSessions, type Session } from "./api";
-  import { offers, phase, pinned, polls, rows, tone, type Item, type Listed } from "./containers";
+  import { listTakes, offers, phase, pinned, polls, rows, tone, type Item, type Listed } from "./containers";
   import Icon from "./Icon.svelte";
   import { menu as menuAt } from "./menu";
   import Modal from "./Modal.svelte";
@@ -94,6 +94,13 @@
     }
   }
   onMount(start);
+  /** The interface's direction, followed when the language changes while the tab is open. */
+  let rtl = $state(document.documentElement.dir === "rtl");
+  onMount(() => {
+    const watch = new MutationObserver(() => (rtl = document.documentElement.dir === "rtl"));
+    watch.observe(document.documentElement, { attributes: true, attributeFilter: ["dir"] });
+    return () => watch.disconnect();
+  });
   onDestroy(() => {
     gone = true;
     if (id && !released) invoke("containers_tab_close", { id });
@@ -209,14 +216,21 @@
     const el = list?.querySelector<HTMLElement>(`[data-name="${CSS.escape(cursor ?? "")}"]`);
     if (!r || !el) return;
     const b = el.getBoundingClientRect();
-    menu = { ...ofRow(r), x: Math.round(document.dir === "rtl" ? b.left : b.right - 34), y: Math.round(b.bottom) };
+    menu = { ...ofRow(r), x: Math.round(rtl ? b.left : b.right - 34), y: Math.round(b.bottom) };
+  }
+  /** The cursor follows the keyboard: the row whose button has the focus is the row keys act on. */
+  function focused(e: FocusEvent) {
+    const name = (e.target as HTMLElement).closest<HTMLElement>("[data-name]")?.dataset.name;
+    if (name !== undefined) cursor = name;
   }
   function keydown(e: KeyboardEvent) {
-    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    if (e.altKey || e.ctrlKey || e.metaKey || !listTakes(e.key, !!(e.target as HTMLElement).closest("button"))) return;
     const to = step(names, cursor, e.key, Math.max(1, Math.floor((list?.clientHeight ?? 0) / 34) - 1));
     if (to !== null) {
       cursor = to;
       reveal(to);
+      // The keyboard goes to the list with the cursor, so what is focused and what is picked stay one row.
+      if (e.target !== list) list?.focus();
     } else if (e.key === "Enter" && cursor !== null) {
       const r = at(cursor);
       if (r) enter(r);
@@ -243,7 +257,7 @@
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <!-- (The pane runs left to right in any language; this list follows the interface's direction.) -->
-<div class="tab" class:narrow dir={document.documentElement.dir === "rtl" ? "rtl" : "ltr"} bind:clientWidth={width} onpointerdowncapture={onfocus}>
+<div class="tab" class:narrow dir={rtl ? "rtl" : "ltr"} bind:clientWidth={width} onpointerdowncapture={onfocus}>
   {#if startError}
     <div class="error" role="alert">{startError}</div>
     <div class="row">
@@ -298,6 +312,7 @@
         onscroll={(e) => visible && (scrolled = e.currentTarget.scrollTop)}
         onfocus={() => cursor === null && names.length && (cursor = names[0])}
         onkeydown={keydown}
+        onfocusin={focused}
       >
         {#each shown as r, i (`${r.item.kind}/${r.item.name}`)}
           {@const o = ofRow(r)}
@@ -313,7 +328,7 @@
             aria-selected={cursor === r.item.name}
             data-name={r.item.name}
             onclick={() => (cursor = r.item.name)}
-            ondblclick={() => enter(r)}
+            ondblclick={(e) => !(e.target as HTMLElement).closest("button") && enter(r)}
             oncontextmenu={(e) => (e.preventDefault(), (cursor = r.item.name), (menu = { ...o, x: e.clientX, y: e.clientY }))}
           >
             <span class="dot {tone(r.item)}" aria-hidden="true"></span>
