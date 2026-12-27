@@ -61,11 +61,45 @@ pub fn link(url: &str) -> Result<(), String> {
     let lower = url.to_ascii_lowercase();
     let kind = ["http://", "https://", "mailto:"].iter().any(|s| lower.starts_with(s));
     // A mail that names an attachment would send a file of this computer from the mail program.
-    let attaches = lower.starts_with("mailto:") && lower.contains("attach");
+    let attaches = lower.starts_with("mailto:") && names_attachment(url);
     if !kind || attaches || url.len() > 8192 || !url.is_ascii() || url.chars().any(|c| c.is_control() || c == ' ') {
         return Err("only http, https and mailto links open in the browser".into());
     }
     Ok(())
+}
+
+/// Whether `text` names an attachment ("attach", "attachment"), however it is spelled with
+/// percent-escapes: they are undone, again until nothing changes (a doubly escaped `%2561` is
+/// found too), and looked at after every round.
+fn names_attachment(text: &str) -> bool {
+    let mut text = text.to_string();
+    for _ in 0..5 {
+        if text.to_ascii_lowercase().contains("attach") {
+            return true;
+        }
+        let bytes = text.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let hex = |b: u8| (b as char).to_digit(16);
+            match (bytes[i], bytes.get(i + 1).and_then(|&b| hex(b)), bytes.get(i + 2).and_then(|&b| hex(b))) {
+                (b'%', Some(h), Some(l)) => {
+                    out.push((h * 16 + l) as u8);
+                    i += 3;
+                }
+                (b, ..) => {
+                    out.push(b);
+                    i += 1;
+                }
+            }
+        }
+        let next = String::from_utf8_lossy(&out).into_owned();
+        if next == text {
+            return false;
+        }
+        text = next;
+    }
+    text.to_ascii_lowercase().contains("attach")
 }
 
 /// Whether `name` itself ends in `.html`, `.htm` or `.xhtml` (and is more than that ending).
@@ -119,6 +153,96 @@ pub fn page(path: &str) -> Result<PathBuf, String> {
     Ok(real)
 }
 
+// ---- the net: which page was being drawn ----
+//
+// A page that takes the renderer down takes the window with it, and no list of shapes is ever
+// complete. So before a page is read, styled and laid out, the page of the window notes here, where
+// its crash doesn't reach, which file it is drawing, and clears the note once the page is up and
+// the window answers. A file whose note is still there when it is opened again is one that
+// didn't finish: it opens as text, and is drawn only when Preview is pressed.
+
+/// A note older than this, from a window that is still alive, is of one that isn't drawing any more
+/// (a drawing takes seconds): another window opening the file may take the page for dead.
+const DRAWING_STALE_MS: u64 = 20_000;
+/// Notes are kept this long, and no more than `DRAWING_MOST` of them.
+const DRAWING_KEEP_MS: u64 = 7 * 24 * 3600 * 1000;
+const DRAWING_MOST: usize = 200;
+/// The sealed file the notes are in, in the data folder: a crash may end the whole program.
+const DRAWING_FILE: &str = "preview-drawing";
+
+/// The files being drawn: for each, which run of the program, which page of it and when. Notes are
+/// by file (`key`: what the page says, "file:<path>"), never by what is in the file.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub struct Drawing(std::collections::HashMap<String, (String, String, u64)>);
+
+impl Drawing {
+    /// `page` of `run` starts drawing `key` (a note of another page is put over).
+    pub fn set(&mut self, key: &str, run: &str, page: &str, now: u64) {
+        self.0.retain(|_, (_, _, at)| now.saturating_sub(*at) < DRAWING_KEEP_MS);
+        if self.0.len() >= DRAWING_MOST && !self.0.contains_key(key) {
+            if let Some(oldest) = self.0.iter().min_by_key(|(_, (_, _, at))| *at).map(|(k, _)| k.clone()) {
+                self.0.remove(&oldest);
+            }
+        }
+        self.0.insert(key.into(), (run.into(), page.into(), now));
+    }
+
+    /// `page` is done drawing `key`: its own note goes (never another page's, which may be drawing).
+    pub fn done(&mut self, key: &str, page: &str) -> bool {
+        if self.0.get(key).is_some_and(|(_, p, _)| p == page) {
+            self.0.remove(key);
+            return true;
+        }
+        false
+    }
+
+    /// Whether `key` has a note that isn't `page`'s own of this `run` and isn't a live drawing: one
+    /// from an earlier run of the program (it ended while drawing), or from this run but old (the
+    /// window that drew it is gone), so the page that drew it never finished.
+    pub fn unfinished(&self, key: &str, run: &str, page: &str, now: u64) -> bool {
+        self.0.get(key).is_some_and(|(r, p, at)| !(r == run && p == page) && (r != run || now.saturating_sub(*at) > DRAWING_STALE_MS))
+    }
+}
+
+static DRAWING: std::sync::Mutex<Option<Drawing>> = std::sync::Mutex::new(None);
+static RUN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Names this run of the program: a note of another is of a run that ended.
+fn run() -> &'static str {
+    RUN.get_or_init(|| format!("{}-{}", std::process::id(), crate::config::now_ms()))
+}
+
+/// Works on the notes, read from their file the first time and written back after a change.
+fn drawing<T>(change: bool, f: impl FnOnce(&mut Drawing) -> T) -> T {
+    let mut guard = DRAWING.lock().unwrap_or_else(|e| e.into_inner());
+    let notes = guard.get_or_insert_with(|| crate::config::read_if(DRAWING_FILE).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default());
+    let out = f(notes);
+    if change {
+        if let Ok(text) = serde_json::to_string(notes) {
+            // (A locked program can't seal: the notes then live as long as it does.)
+            let _ = crate::config::write(DRAWING_FILE, &text);
+        }
+    }
+    out
+}
+
+/// The page starts drawing a file.
+pub fn drawing_set(key: &str, page: &str) {
+    if key.len() <= 4096 && page.len() <= 128 {
+        drawing(true, |d| d.set(key, run(), page, crate::config::now_ms()));
+    }
+}
+
+/// The page is done drawing a file.
+pub fn drawing_done(key: &str, page: &str) {
+    drawing(false, |d| d.done(key, page)).then(|| drawing(true, |_| ()));
+}
+
+/// Whether the file's last drawing never finished.
+pub fn drawing_unfinished(key: &str, page: &str) -> bool {
+    drawing(false, |d| d.unfinished(key, run(), page, crate::config::now_ms()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,12 +286,41 @@ mod tests {
         assert!(markdown(&"> a\n".repeat(50)).is_ok());
     }
 
+    /// A note of an earlier run, or an old one of a window that is gone, is a drawing that never
+    /// finished; the page's own note, a live window's recent one and no note are not.
+    #[test]
+    fn a_note_that_is_still_there_means_the_page_never_finished() {
+        let mut d = Drawing::default();
+        let now = 1_000_000;
+        assert!(!d.unfinished("file:a.html", "run1", "pageA", now), "no note");
+        d.set("file:a.html", "run1", "pageA", now);
+        assert!(!d.unfinished("file:a.html", "run1", "pageA", now + 50_000), "its own page's note is drawing, however long");
+        assert!(!d.unfinished("file:a.html", "run1", "pageB", now + 5_000), "another live window's recent drawing");
+        assert!(d.unfinished("file:a.html", "run1", "pageB", now + 25_000), "that window is gone: old");
+        assert!(d.unfinished("file:a.html", "run1", "pageA2", now + 25_000), "the same window with a new page after a crash");
+        assert!(d.unfinished("file:a.html", "run2", "pageA", now + 1), "an earlier run of the program ended drawing it");
+        assert!(!d.unfinished("file:b.html", "run2", "pageA", now), "another file");
+        // Another page's note isn't taken away by a page that finished; its own is.
+        assert!(!d.done("file:a.html", "pageB"));
+        assert!(d.unfinished("file:a.html", "run2", "pageA", now + 1));
+        assert!(d.done("file:a.html", "pageA"));
+        assert!(!d.unfinished("file:a.html", "run2", "pageA", now + 1));
+        // Old ones are forgotten and the most is kept.
+        d.set("file:old", "run1", "p", 1);
+        d.set("file:new", "run1", "p", 1 + DRAWING_KEEP_MS + 5);
+        assert!(!d.unfinished("file:old", "run2", "p", 2), "forgotten");
+        for i in 0..DRAWING_MOST + 20 {
+            d.set(&format!("file:{i}"), "run1", "p", 10 + i as u64);
+        }
+        assert!(d.0.len() <= DRAWING_MOST);
+    }
+
     #[test]
     fn links_open_only_as_http_https_or_mailto() {
         for ok in ["http://a.example/", "HTTPS://a.example/x?y=1#z", "mailto:me@a.example?subject=hi%20there"] {
             assert!(link(ok).is_ok(), "{ok}");
         }
-        for bad in ["mailto:me@a.example?attach=C:/x.txt", "MAILTO:me@a.example?Attachment=x", "javascript:alert(1)", "file:///C:/Windows/System32/calc.exe", "data:text/html,x", "ftp://a.example/", "tel:1", "\\\\host\\share\\x", "C:\\x.bat", "https://a.example/ x", "https://a.example/\n", "https://a.example/\u{202e}x", "//a.example/", "#x", ""] {
+        for bad in ["mailto:me@a.example?attach=C:/x.txt", "MAILTO:me@a.example?Attachment=x", "mailto:me@a.example?%61ttachment=x", "mailto:me@a.example?%2561ttachment=x", "mailto:me@a.example?att%61ch=C:/x", "mailto:me@a.example?%25252561ttach=x", "javascript:alert(1)", "file:///C:/Windows/System32/calc.exe", "data:text/html,x", "ftp://a.example/", "tel:1", "\\\\host\\share\\x", "C:\\x.bat", "https://a.example/ x", "https://a.example/\n", "https://a.example/\u{202e}x", "//a.example/", "#x", ""] {
             assert!(link(bad).is_err(), "{bad:?}");
         }
     }

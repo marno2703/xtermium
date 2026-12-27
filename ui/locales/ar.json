@@ -1795,5 +1795,7 @@
   "This file is too long to preview.": "هذا الملف أطول من أن يُعاين.",
   "Site": "الموقع",
   "Writes to": "يكتب إلى",
-  "The text before @ is a user name, not the site.": "ما قبل @ اسم مستخدم وليس الموقع."
+  "The text before @ is a user name, not the site.": "ما قبل @ اسم مستخدم وليس الموقع.",
+  "The preview couldn't be made.": "تعذّر إنشاء المعاينة.",
+  "The preview of this file didn't finish last time, so it is shown as text. Press Preview to try again.": "لم تكتمل معاينة هذا الملف في المرة الماضية، لذا يُعرض كنص. اضغط على معاينة للمحاولة مرة أخرى."
 }

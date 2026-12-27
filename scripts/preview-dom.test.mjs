@@ -37,6 +37,8 @@ const listen = (server) => new Promise((ok) => server.listen(0, "127.0.0.1", () 
 
 const PAGE = `<!doctype html><title>app</title><body><script type="module">
 import { cleanPage, SANDBOX, TooBig } from "/preview.js";
+import { SHAPES } from "/shapes.js";
+await fetch("/start");
 const [clean, raw] = await (await fetch("/hostile")).json();
 const frame = (html) => new Promise((ok) => {
   const f = document.createElement("iframe");
@@ -46,25 +48,24 @@ const frame = (html) => new Promise((ok) => {
   document.body.append(f);
 });
 const out = {};
-// Shapes that would freeze a page that read them whole: given up fast, with the reason.
-const rep = (s, n) => s.repeat(Math.ceil(n / s.length)).slice(0, n);
-const shapes = {
-  deep: rep("<div>", 2 << 20),
-  deepClosed: rep("<span>", 1 << 20) + rep("</span>", 1 << 20),
-  many: rep("<p>x</p>", 1 << 20),
-  misnested: rep("<b><i><a href=#>x</b></i></a>", 1 << 20),
-  tables: rep("<table><tr><td>", 1 << 20),
-  attributes: "<div " + Array.from({ length: 60000 }, (_, i) => "a" + i + "=1").join(" ") + ">x</div>",
-  selectors: "<style>" + rep("a,", 1 << 20) + "b{color:red}</style><p>x",
-  has: "<style>div:has(> div){color:red}</style><p>x",
-  ok: "<p>fine</p>".repeat(1000),
-};
+// Pages that cost far more than their size (preview-shapes.mjs): refused or left out, each fast, and
+// laid out in a frame as the editor does it. A crash of the renderer would end this test by itself.
 out.shapes = {};
-for (const [k, v] of Object.entries(shapes)) {
+for (const [k, v] of Object.entries(SHAPES)) {
+  await fetch("/progress?" + encodeURIComponent(k));
   const t = performance.now();
-  let r;
-  try { const c = cleanPage(v); r = "ok:" + c.left; } catch (e) { r = e instanceof TooBig ? e.why : "ERROR " + e; }
-  out.shapes[k] = [r, Math.round(performance.now() - t)];
+  let r, c;
+  try { c = cleanPage(v); r = "ok:" + c.left; } catch (e) { r = e instanceof TooBig ? e.why : "ERROR " + e; }
+  const cleanMs = Math.round(performance.now() - t);
+  let layoutMs = 0;
+  if (c) {
+    const t2 = performance.now();
+    const f = await frame(c.html);
+    f.contentDocument.documentElement.offsetHeight;
+    layoutMs = Math.round(performance.now() - t2);
+    f.remove();
+  }
+  out.shapes[k] = [r, cleanMs, layoutMs];
 }
 const cleaned = cleanPage(clean);
 out.cleaned = cleaned;
@@ -111,6 +112,7 @@ test("the cleaned page loads and runs nothing, in a frame set up as the editor d
   const sources = [hostile(`${from}clean/`, tapPorts.slice(0, 2)), hostile(`${from}raw/`, tapPorts.slice(2))];
   const module = strip(readFileSync(new URL("../ui/lib/preview.ts", import.meta.url), "utf8"));
 
+  let [started, progress] = [false, ""];
   let done;
   const finished = new Promise((ok) => (done = ok));
   const app = http.createServer((q, r) => {
@@ -118,7 +120,10 @@ test("the cleaned page loads and runs nothing, in a frame set up as the editor d
       let s = "";
       q.on("data", (c) => (s += c));
       q.on("end", () => (r.end(), done(JSON.parse(s))));
-    } else if (q.url === "/preview.js") (r.setHeader("content-type", "text/javascript"), r.end(module));
+    } else if (q.url === "/start") (started = true, r.end());
+    else if (q.url.startsWith("/progress?")) (progress = decodeURIComponent(q.url.slice(10)), r.end());
+    else if (q.url === "/shapes.js") (r.setHeader("content-type", "text/javascript"), r.end(readFileSync(new URL("./preview-shapes.mjs", import.meta.url), "utf8")));
+    else if (q.url === "/preview.js") (r.setHeader("content-type", "text/javascript"), r.end(module));
     else if (q.url === "/hostile") (r.setHeader("content-type", "application/json"), r.end(JSON.stringify(sources)));
     else (r.setHeader("content-security-policy", APP_CSP), r.setHeader("content-type", "text/html"), r.end(PAGE));
   });
@@ -130,7 +135,17 @@ test("the cleaned page loads and runs nothing, in a frame set up as the editor d
   let out;
   let giveUp;
   try {
-    out = await Promise.race([finished, failed, new Promise((ok) => (giveUp = setTimeout(() => ok("the browser didn't report in 25 s"), 25000)))]);
+    out = await Promise.race([
+      finished,
+      failed,
+      // Not started in 25 s: nothing to test with here. Started and not finished in 2 minutes: gone.
+      new Promise((ok) => (giveUp = setTimeout(() => ok(started ? { crashed: progress } : "the browser didn't start in 25 s"), 25000))),
+    ]);
+    if (typeof out === "string" || out?.crashed === undefined) clearTimeout(giveUp);
+    else {
+      // It had started: wait on for the rest of the two minutes before calling it lost.
+      out = await Promise.race([finished, new Promise((ok) => (giveUp = setTimeout(() => ok({ crashed: progress }), 95000)))]);
+    }
   } finally {
     clearTimeout(giveUp);
     // The browser starts processes of its own and may leave them: its tree goes by id, and then
@@ -150,6 +165,8 @@ test("the cleaned page loads and runs nothing, in a frame set up as the editor d
     } catch {}
   }
 
+  // A page that started and never finished took its browser's renderer down, or held it: not a skip.
+  if (out?.crashed !== undefined) assert.fail(`the browser stopped answering while it read the shape "${out.crashed}"`);
   if (typeof out === "string") return t.skip(out);
   // 1. Nothing got out of the locked frame; the weakened one was caught.
   const clean = hits.filter((h) => h.startsWith("/clean/") || tapPorts.slice(0, 2).some((p) => h === `CONNECT ${p}`));
@@ -192,13 +209,18 @@ test("the cleaned page loads and runs nothing, in a frame set up as the editor d
   assert.ok(out.cleaned.left >= 40, `left out: ${out.cleaned.left}`);
   // Markdown's blocks take their direction from their text; a given one stays, code has none.
   assert.match(out.auto, /<p dir="auto">a<\/p><ul dir="auto"><li dir="auto">b<\/li><\/ul><pre>c<\/pre><p dir="ltr">d<\/p>/);
-  // A page that would freeze the reading is refused at once, with the reason, and a page at the limit
-  // keeps the app responsive (the slowest is printed).
-  const why = Object.fromEntries(Object.entries(out.shapes).map(([k, [r]]) => [k, r]));
-  assert.deepEqual(why, { deep: "deep", deepClosed: "deep", many: "many", misnested: "many", tables: "deep", attributes: "ok:0", selectors: "ok:1", has: "ok:1", ok: "ok:0" });
-  const slowest = Object.entries(out.shapes).sort((a, b) => b[1][1] - a[1][1])[0];
-  t.diagnostic(`slowest shape: ${slowest[0]} ${slowest[1][1]} ms`);
-  assert.ok(slowest[1][1] < 2500, `${slowest[0]} took ${slowest[1][1]} ms`);
+  // Pages that cost far more than their size are refused or have the costly part left out, each fast.
+  // The limits are what a slow computer still passes: the app's own are a tenth of them.
+  const slowest = Object.entries(out.shapes).sort((a, b) => b[1][1] + b[1][2] - (a[1][1] + a[1][2]))[0];
+  t.diagnostic(`slowest shape: ${slowest[0]}, read ${slowest[1][1]} ms, laid out ${slowest[1][2]} ms`);
+  for (const [name, [result, cleanMs, layoutMs]] of Object.entries(out.shapes)) {
+    assert.match(result, /^(?:ok:\d+|deep|many|slow|long)$/, `${name}: ${result}`);
+    assert.ok(cleanMs < 3000 && layoutMs < 8000, `${name} took ${cleanMs} + ${layoutMs} ms`);
+  }
+  // Styles that nest are left out, counted, not read; a fine page is shown whole.
+  for (const name of ["rules nested", "media nested", "supports nested", ":is() nested", "value parentheses", "inline style nested", "nest in strings", "nest after bad strings"]) assert.equal(out.shapes[name][0], "ok:1", name);
+  assert.equal(out.shapes.fine[0], "ok:0");
+  assert.equal(out.shapes["table spans"][0], "ok:0");
   // Parsed twice, it is the same: nothing in it changes into something else.
   assert.equal(out.again.html, html);
   assert.equal(out.again.left, 0);

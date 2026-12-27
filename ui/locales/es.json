@@ -1795,5 +1795,7 @@
   "This file is too long to preview.": "Este archivo es demasiado largo para una vista previa.",
   "Site": "Sitio",
   "Writes to": "Escribe a",
-  "The text before @ is a user name, not the site.": "Lo que va antes de @ es un nombre de usuario, no el sitio."
+  "The text before @ is a user name, not the site.": "Lo que va antes de @ es un nombre de usuario, no el sitio.",
+  "The preview couldn't be made.": "No se pudo crear la vista previa.",
+  "The preview of this file didn't finish last time, so it is shown as text. Press Preview to try again.": "La vista previa de este archivo no terminó la última vez, así que se muestra como texto. Pulsa Vista previa para intentarlo de nuevo."
 }

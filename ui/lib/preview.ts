@@ -22,6 +22,10 @@ export const POLICY = "default-src 'none'; style-src 'unsafe-inline'; img-src da
 /** The longest text that is previewed, in characters: more is laid out too slowly to follow edits. */
 export const LIMIT = 2 * 1024 * 1024;
 
+/** This page of the app, as the backend's notes of what is being drawn tell pages apart: a note
+ *  from another page of the same window is of one that died (a renderer that crashed). */
+export const PAGE = Math.random().toString(36).slice(2) + Date.now().toString(36);
+
 /** The languages (highlight.ts) that have a preview. */
 export const previewable = (lang: string) => lang === "html" || lang === "markdown";
 
@@ -45,8 +49,27 @@ export function hrefOf(raw: string): string | null {
   } catch {
     return null;
   }
-  if (u.protocol === "mailto:") return /attach/i.test(u.href) ? null : u.href;
+  if (u.protocol === "mailto:") return namesAttachment(u.href) ? null : u.href;
   return ["http:", "https:"].includes(u.protocol) ? u.href : null;
+}
+
+/** Whether a `mailto:` address names an attachment, however it is written: percent-escapes are
+ *  undone (again, until nothing changes, so `%2561ttachment` is found too) before looking. */
+export function namesAttachment(href: string): boolean {
+  let text = href;
+  for (let i = 0; i < 4; i++) {
+    if (/attach/i.test(text)) return true;
+    let next: string;
+    try {
+      next = decodeURIComponent(text);
+    } catch {
+      // A broken escape: what can be undone is undone one by one.
+      next = text.replace(/%([0-9a-f]{2})/gi, (_m, h: string) => String.fromCharCode(parseInt(h, 16)));
+    }
+    if (next === text) break;
+    text = next;
+  }
+  return /attach/i.test(text);
 }
 
 /** What a link's question says besides the address: for the web, the site (what comes after any
@@ -103,10 +126,65 @@ export function valueOk(value: string): boolean {
   return read === (value.match(/url\(/gi)?.length ?? 0);
 }
 
+/** How deep `{`, `(` and `[` nest in `css`, as the larger of two countings, so that neither a
+ *  string nor a comment can hide the nesting from both. One reads strings (to the closing quote or
+ *  the line's end, as the style parser does) and comments and skips escapes, the other counts every
+ *  bracket as written; a closer never takes a count below 0. The browser's style parser crashes
+ *  its renderer on `a{` repeated tens of thousands of times, so a sheet that nests too deep never
+ *  reaches it. */
+export function cssDepth(css: string): number {
+  // Every bracket as written, escaped or not, in a string or not.
+  let [plain, peakPlain] = [0, 0];
+  for (let i = 0; i < css.length; i++) {
+    const c = css[i];
+    if (c === "{" || c === "(" || c === "[") peakPlain = Math.max(peakPlain, ++plain);
+    else if ((c === "}" || c === ")" || c === "]") && plain > 0) plain--;
+  }
+  // Brackets outside strings, comments and escapes.
+  let [deep, peak, quote, comment] = [0, 0, "", false];
+  for (let i = 0; i < css.length; i++) {
+    const c = css[i];
+    if (comment) {
+      if (c === "*" && css[i + 1] === "/") (comment = false), i++;
+    } else if (quote) {
+      if (c === "\\") i++;
+      else if (c === quote || c === "\n") quote = "";
+    } else if (c === "/" && css[i + 1] === "*") (comment = true), i++;
+    else if (c === '"' || c === "'") quote = c;
+    else if (c === "\\") i++;
+    else if (c === "{" || c === "(" || c === "[") peak = Math.max(peak, ++deep);
+    else if ((c === "}" || c === ")" || c === "]") && deep > 0) deep--;
+  }
+  return Math.max(peak, peakPlain);
+}
+
+/** What costs the renderer more than the text that asks for it: columns (`column-count: 1000`),
+ *  zoom, filters and layers of their own, sticky boxes, long lists of shadows or shapes, and grids
+ *  with hundreds of tracks. They are left out of a page, as the pictures are. */
+const COSTLY = /^(?:-webkit-)?(?:columns|column-count|column-width|zoom|filter|backdrop-filter|will-change|transform-style|perspective|backface-visibility|counter-(?:reset|increment|set))$/i;
+function costly(prop: string, value: string): boolean {
+  if (COSTLY.test(prop)) return true;
+  if (/^position$/i.test(prop) && /sticky/i.test(value)) return true;
+  if (/^(?:box-shadow|text-shadow)$/i.test(prop) && ((value.match(/,/g)?.length ?? 0) > 5 || /\b\d{3,}(?:\.\d+)?(?:px|em|rem)/i.test(value))) return true;
+  if (/^(?:clip-path|shape-outside|offset-path)$/i.test(prop) && value.length > 300) return true;
+  if (/^(?:grid|grid-template|grid-template-columns|grid-template-rows|grid-template-areas|grid-auto-columns|grid-auto-rows)$/i.test(prop)) {
+    if (/subgrid/i.test(value) || value.length > 300) return true;
+    for (const m of value.matchAll(/repeat\(\s*(\d+)/gi)) if (+m[1] > 50) return true;
+  }
+  if (/^font-size$/i.test(prop)) {
+    // A size in exponent form is too big for any page; calc() and var() are the page's own risk.
+    const m = /^([+-]?[\d.]+(?:e[+-]?\d+)?)(px|pt|em|rem|%)?$/i.exec(value.trim());
+    if (m && (/e/i.test(m[1]) || parseFloat(m[1]) > (m[2] === "px" || m[2] === "pt" || !m[2] ? 500 : m[2] === "%" ? 5000 : 50))) return true;
+  }
+  return false;
+}
+
 /** Whether `prop: value` may stay. Custom properties are values nobody has read yet, so they may
  *  hold no address, escape or loading function at all. */
 export function declarationOk(prop: string, value: string): boolean {
   if (/^(?:-\w+-)?(?:behavior|binding)$/i.test(prop)) return false;
+  if (value.length > BOUNDS.value && !/data:image\//i.test(value)) return false;
+  if (costly(prop, value)) return false;
   if (prop.startsWith("--")) return !/\\|url|image|src|element|paint|cross-fade|attr|expression|@import/i.test(value);
   return valueOk(value);
 }
@@ -152,7 +230,7 @@ export function cleanStyle(css: string, left: { n: number }): string {
   for (const d of declarations(css)) {
     if (!/^(?:--[^\s:;{}]+|-?[a-z][a-z0-9-]*)$/i.test(d.prop)) continue;
     if (!declarationOk(d.prop, d.value)) {
-      if (/url|image|src|element|paint|attr/i.test(d.value)) left.n++;
+      left.n++;
       continue;
     }
     out += `${d.prop}:${lt(d.value)}${d.important ? "!important" : ""};`;
@@ -175,7 +253,7 @@ const KEEP = new Set(
 /** What goes with everything in it. Counted ones are what a page would have loaded or run. */
 const GONE = new Set(
   ("script noembed noframes template iframe frame frameset object embed applet svg math canvas audio video source track title textarea select option optgroup datalist " +
-    "button input output meter progress dialog slot portal fencedframe param head link meta base style").split(" "),
+    "button input output meter progress dialog slot portal fencedframe param head link meta base style x-style").split(" "),
 );
 const COUNTED = new Set("script iframe frame frameset object embed applet svg canvas audio video source portal fencedframe".split(" "));
 
@@ -262,6 +340,13 @@ export function attributeOf(tag: string, name: string, value: string, left: { n:
       return /^#[\w.-]{1,60}$/.test(value) ? value : null;
     case "name":
       return /^[\w.-]{1,60}$/.test(value) ? value : null;
+    case "colspan":
+    case "rowspan":
+    case "span": {
+      // What a table costs is its cells times their spans, and a page needs a few at most.
+      const n = parseInt(value, 10);
+      return n >= 1 ? String(Math.min(n, BOUNDS.span)) : null;
+    }
     case "headers":
     case "datetime":
       return /^[\w\s:.+-]{1,200}$/.test(value) ? value : null;
@@ -285,7 +370,25 @@ export class TooBig extends Error {
 }
 /** What a page may be: open elements at once, elements, time for reading it, the text of its
  *  styles and rules, and the size of what is made of it. */
-export const BOUNDS = { depth: 200, elements: 100_000, ms: 500, chunk: 4096, css: 1 << 20, rules: 10_000, selector: 1000, attributes: 100, out: 8 << 20 };
+export const BOUNDS = {
+  depth: 200,
+  elements: 20_000,
+  ms: 500,
+  chunk: 4096,
+  css: 1 << 20,
+  rules: 10_000,
+  selector: 1000,
+  attributes: 100,
+  out: 8 << 20,
+  /** Cells of tables, the span of one, and tables inside tables: what a table costs is its cells times its spans. */
+  cells: 2000,
+  span: 50,
+  tables: 16,
+  /** How deep brackets may nest in a style (a real one nests a handful), and how long one value or an inline style may be. */
+  nest: 32,
+  value: 5000,
+  inline: 65_536,
+};
 
 /** `html` read into a document that loads and runs nothing, a piece at a time: after each piece
  *  the open elements, the elements and the time are looked at, and a page that goes past any of
@@ -294,6 +397,12 @@ export const BOUNDS = { depth: 200, elements: 100_000, ms: 500, chunk: 4096, css
  *  `DOMParser`; scripts/preview-dom.test.mjs proves it with the hostile page.) */
 export function parse(html: string): Document {
   if (html.length > BOUNDS.out) throw new TooBig("long");
+  // A `<style>` in a document, even one with no window, is read by the style parser at once, and
+  // that one crashes the renderer on a sheet that nests deep: so no style element is made. Each
+  // start and end tag is written as `<x-style>`, an element that means nothing, and its text is
+  // read later, by `cleanPage`, once `cssDepth` has looked at it. (Every `<style` is changed,
+  // wherever it stands: one in a comment or a value is then no longer one, which costs nothing.)
+  html = html.replace(/<(\/?)style(?=[\s/>])/gi, "<$1x-style");
   const doc = document.implementation.createHTMLDocument("");
   const start = performance.now();
   doc.open();
@@ -326,7 +435,12 @@ export function cleanPage(html: string, o: { head?: string; colour?: Colour; aut
   const out = document.implementation.createHTMLDocument("");
   out.head.replaceChildren();
   const left = { n: 0 };
-  const cssOf = (e: Element) => cleanStyle((e as HTMLElement).style?.cssText ?? "", left);
+  // An inline style is looked at as written before the browser reads it (it parses it when `.style` is first used).
+  const cssOf = (e: Element) => {
+    const raw = e.getAttribute("style") ?? "";
+    if (raw.length > BOUNDS.inline || cssDepth(raw) > BOUNDS.nest) return (left.n++, "");
+    return cleanStyle((e as HTMLElement).style?.cssText ?? "", left);
+  };
 
   // The page's own element and body keep a few attributes; its head is read for its styles only.
   const give = (from: Element, to: Element, tag: string) => {
@@ -345,7 +459,7 @@ export function cleanPage(html: string, o: { head?: string; colour?: Colour; aut
     if (COUNTED.has(tag) || (tag === "link" && /stylesheet/.test(rel)) || (tag === "input" && (e.getAttribute("type") ?? "").toLowerCase() === "image")) left.n++;
   };
 
-  let nodes = 0;
+  let [nodes, cells, tables] = [0, 0, 0];
   const walk = (from: Node, to: Node, depth: number) => {
     if (depth > BOUNDS.depth) throw new TooBig("deep");
     for (let n = from.firstChild; n; n = n.nextSibling) {
@@ -361,10 +475,14 @@ export function cleanPage(html: string, o: { head?: string; colour?: Colour; aut
         if (tag === "svg") left.n++;
         continue;
       }
+      if ((tag === "td" || tag === "th") && ++cells > BOUNDS.cells) throw new TooBig("many");
+      if (tag === "table" && tables >= BOUNDS.tables) throw new TooBig("deep");
       if (KEEP.has(tag)) {
         const made = out.createElement(tag);
         give(e, made, tag);
+        if (tag === "table") tables++;
         walk(e, made, depth + 1);
+        if (tag === "table") tables--;
         to.appendChild(made);
       } else if (tag === "input" && (e.getAttribute("type") ?? "").toLowerCase() === "checkbox") {
         // A task list's boxes: drawn, ticked or not, and never to be changed.
@@ -394,7 +512,7 @@ export function cleanPage(html: string, o: { head?: string; colour?: Colour; aut
   const sheets: string[] = [];
   if (o.head) sheets.push(o.head);
   let cssText = 0;
-  for (const e of Array.from(src.querySelectorAll("style"))) {
+  for (const e of Array.from(src.querySelectorAll("x-style"))) {
     if (e.namespaceURI !== NS || (e.getAttribute("type") && !/^text\/css$/i.test(e.getAttribute("type")!))) continue;
     const text = e.textContent ?? "";
     // What the styles hold is bounded as the page is: the rest is left out.
@@ -404,8 +522,8 @@ export function cleanPage(html: string, o: { head?: string; colour?: Colour; aut
     }
     left.n += text.match(/@import\b/gi)?.length ?? 0;
     const css = sheetText(text, left);
-    const media = e.getAttribute("media") ?? "";
-    if (css) sheets.push(/^[\w\s,():.>=<-]{1,200}$/.test(media) && media.trim() ? `@media ${lt(media)}{${css}}` : css);
+    const media = (e.getAttribute("media") ?? "").slice(0, 201);
+    if (css) sheets.push(/^[\w\s,():.>=<-]{1,200}$/.test(media) && media.trim() && cssDepth(media) <= 8 ? `@media ${lt(media)}{${css}}` : css);
   }
   for (const css of sheets) {
     const style = out.createElement("style");
@@ -445,6 +563,8 @@ export function cleanPage(html: string, o: { head?: string; colour?: Colour; aut
  *  `@supports` around them stay; the rest (`@import`, `@font-face`, animations…) goes. A browser
  *  without constructable sheets leaves all of it out. */
 function sheetText(text: string, left: { n: number }): string {
+  // Before the browser's parser sees it: one that nests too deep crashes the renderer, and the window with it.
+  if (cssDepth(text) > BOUNDS.nest) return (left.n++, "");
   let sheet: CSSStyleSheet;
   try {
     sheet = new CSSStyleSheet();
@@ -464,7 +584,7 @@ function sheetText(text: string, left: { n: number }): string {
         left.n++;
         break;
       }
-      if (r instanceof CSSStyleRule && (r.selectorText.length > BOUNDS.selector || /:has\(/i.test(r.selectorText))) left.n++;
+      if (r instanceof CSSStyleRule && (r.selectorText.length > BOUNDS.selector || /:has\(|:nth-(?:last-)?(?:child|of-type)\([^)]*\bof\b/i.test(r.selectorText))) left.n++;
       else if (r instanceof CSSStyleRule) {
         const nested = r.cssRules?.length ? rules(r.cssRules) : "";
         const body = cleanStyle(r.style.cssText, left) + nested;

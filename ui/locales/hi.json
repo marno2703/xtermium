@@ -1795,5 +1795,7 @@
   "This file is too long to preview.": "यह फ़ाइल पूर्वावलोकन के लिए बहुत लंबी है।",
   "Site": "साइट",
   "Writes to": "इन्हें लिखता है",
-  "The text before @ is a user name, not the site.": "@ से पहले का हिस्सा उपयोगकर्ता नाम है, साइट नहीं।"
+  "The text before @ is a user name, not the site.": "@ से पहले का हिस्सा उपयोगकर्ता नाम है, साइट नहीं।",
+  "The preview couldn't be made.": "पूर्वावलोकन नहीं बन सका।",
+  "The preview of this file didn't finish last time, so it is shown as text. Press Preview to try again.": "इस फ़ाइल का पूर्वावलोकन पिछली बार पूरा नहीं हुआ, इसलिए इसे टेक्स्ट के रूप में दिखाया जा रहा है। दोबारा कोशिश करने के लिए पूर्वावलोकन दबाएँ।"
 }

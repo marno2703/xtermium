@@ -1848,6 +1848,25 @@ async fn preview_markdown(text: String) -> Res<String> {
     tauri::async_runtime::spawn_blocking(move || preview::markdown(&text)).await.map_err(|e| e.to_string())?
 }
 
+/// The page of a window starts drawing a file (preview.rs `Drawing`): noted where a crash of the
+/// page doesn't reach, before the page is read, styled and laid out.
+#[tauri::command]
+async fn preview_drawing(key: String, page: String) {
+    tauri::async_runtime::spawn_blocking(move || preview::drawing_set(&key, &page)).await.ok();
+}
+
+/// The page is up and the window answers: the note goes.
+#[tauri::command]
+async fn preview_drawn(key: String, page: String) {
+    tauri::async_runtime::spawn_blocking(move || preview::drawing_done(&key, &page)).await.ok();
+}
+
+/// Whether the last drawing of this file never finished: it then opens as text.
+#[tauri::command]
+async fn preview_unfinished(key: String, page: String) -> bool {
+    tauri::async_runtime::spawn_blocking(move || preview::drawing_unfinished(&key, &page)).await.unwrap_or(false)
+}
+
 /// Opens a link of a previewed page in the browser: `http`, `https` or `mailto` only, checked
 /// here whatever the page asked (`open_url` has the same chokepoint for plain web links).
 #[tauri::command]
@@ -2829,6 +2848,9 @@ fn main() {
             web::web_marks,
             open_url,
             preview_markdown,
+            preview_drawing,
+            preview_drawn,
+            preview_unfinished,
             preview_open_link,
             preview_open_page,
             window_menu,

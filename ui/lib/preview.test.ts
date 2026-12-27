@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
-import { aboutLink, attributeOf, cleanStyle, dataImage, declarationOk, declarations, hrefOf, isPage, lt, markdownCss, placeOf, POLICY, previewable, SANDBOX, valueOk } from "./preview.ts";
+import { aboutLink, attributeOf, BOUNDS, cleanStyle, cssDepth, namesAttachment, dataImage, declarationOk, declarations, hrefOf, isPage, lt, markdownCss, placeOf, POLICY, previewable, SANDBOX, valueOk } from "./preview.ts";
 
 const PIC = "data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=";
 
@@ -164,4 +164,44 @@ test("the question about a link names the site as the browser will read it", () 
   assert.deepEqual(aboutLink("https://a.example/"), { mail: false, where: "a.example", user: false });
   assert.deepEqual(aboutLink(hrefOf("https://bücher.example/")!), { mail: false, where: "xn--bcher-kva.example", user: false });
   assert.deepEqual(aboutLink("mailto:me%40a.example@b.example?subject=x"), { mail: true, where: "me@a.example@b.example", user: false });
+});
+
+test("a style that nests deeper than a real one is found before the browser reads it", () => {
+  assert.ok(cssDepth("a{b:c} @media x{p{d:e(f(g))}}") <= 5);
+  assert.ok(cssDepth("a{".repeat(20000)) > BOUNDS.nest);
+  assert.ok(cssDepth("@media all{".repeat(20000)) > BOUNDS.nest);
+  assert.ok(cssDepth(":is(".repeat(100000)) > BOUNDS.nest);
+  assert.ok(cssDepth("a{b:" + "[".repeat(500000)) > BOUNDS.nest);
+  assert.ok(cssDepth("a{b:" + "calc(".repeat(100000)) > BOUNDS.nest);
+  // Strings, comments and escapes don't hide it from both countings: closers in a string don't take it down...
+  assert.ok(cssDepth(("a{" + '"' + "}".repeat(40) + '"').repeat(100)) > BOUNDS.nest);
+  // ...nor does a bad string that the parser ends at the line's end and this does not.
+  assert.ok(cssDepth(('a{"x\n' + "{".repeat(20)).repeat(20)) > BOUNDS.nest);
+  assert.ok(cssDepth("/*" + "{".repeat(100) + "*/a{}") > BOUNDS.nest);
+  assert.ok(cssDepth("a{" + "\\{".repeat(100) + "}") > BOUNDS.nest);
+  // A long flat sheet is no deeper than a short one.
+  assert.ok(cssDepth("a{b:c}".repeat(100000)) <= 2);
+});
+
+test("what costs the renderer more than its size is left out of a style", () => {
+  const left = { n: 0 };
+  const css = cleanStyle("column-count: 1000; columns: 9; zoom: 5; filter: blur(9px); will-change: transform; position: sticky; box-shadow: 0 0 999px red; text-shadow: 1px 1px red, 2px 2px red, 3px 3px red, 4px 4px red, 5px 5px red, 6px 6px red, 7px 7px red; grid-template-columns: repeat(100000, 1px); grid-template-columns: subgrid; font-size: 9999px; counter-increment: a; color: red; display: grid; grid-template-columns: repeat(3, 1fr); position: relative; box-shadow: 0 1px 3px #000; font-size: 1.2em", left);
+  assert.equal(css, "color:red;display:grid;grid-template-columns:repeat(3, 1fr);position:relative;box-shadow:0 1px 3px #000;font-size:1.2em;");
+  assert.equal(left.n, 12);
+  assert.equal(cleanStyle(`background:url("${PIC}")`.padEnd(6000, " "), { n: 0 }).includes("url"), true);
+  assert.equal(cleanStyle("margin:" + "1px ".repeat(2000), { n: 0 }), "");
+});
+
+test("spans are clamped to what a page uses, and a mail naming an attachment is no link however it is written", () => {
+  const left = { n: 0 };
+  assert.equal(attributeOf("td", "colspan", "1000", left), String(BOUNDS.span));
+  assert.equal(attributeOf("td", "rowspan", "65534", left), String(BOUNDS.span));
+  assert.equal(attributeOf("td", "colspan", "3", left), "3");
+  assert.equal(attributeOf("td", "colspan", "0", left), null);
+  assert.equal(attributeOf("col", "span", "99", left), String(BOUNDS.span));
+  for (const bad of ["mailto:a@b.example?%61ttachment=x", "mailto:a@b.example?%2561ttachment=x", "mailto:a@b.example?%25252561ttachment=x", "mailto:a@b.example?att%61ch=x", "mailto:a@b.example?%ZZattach=x"]) {
+    assert.ok(namesAttachment(bad), bad);
+    assert.equal(hrefOf(bad), null, bad);
+  }
+  assert.ok(!namesAttachment("mailto:a@b.example?subject=hello%20there"));
 });

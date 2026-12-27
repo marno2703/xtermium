@@ -1795,5 +1795,7 @@
   "This file is too long to preview.": "Filen är för lång för en förhandsvisning.",
   "Site": "Webbplats",
   "Writes to": "Skriver till",
-  "The text before @ is a user name, not the site.": "Texten före @ är ett användarnamn, inte webbplatsen."
+  "The text before @ is a user name, not the site.": "Texten före @ är ett användarnamn, inte webbplatsen.",
+  "The preview couldn't be made.": "Förhandsvisningen kunde inte skapas.",
+  "The preview of this file didn't finish last time, so it is shown as text. Press Preview to try again.": "Förhandsvisningen av filen blev inte klar förra gången, så den visas som text. Tryck på Förhandsvisning för att försöka igen."
 }

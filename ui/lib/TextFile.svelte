@@ -15,7 +15,7 @@
   import Icon from "./Icon.svelte";
   import { menu as menuAt } from "./menu";
   import Modal, { dialogTakesKeys } from "./Modal.svelte";
-  import { aboutLink, cleanPage, hrefOf, isPage, LIMIT, markdownCss, placeOf, previewable, SANDBOX, themeNow, TooBig } from "./preview";
+  import { aboutLink, cleanPage, hrefOf, isPage, LIMIT, markdownCss, placeOf, PAGE, previewable, SANDBOX, themeNow, TooBig } from "./preview";
   import { app, failed, fileTabs, toast } from "./state.svelte";
 
   type Eol = "lf" | "crlf";
@@ -517,13 +517,34 @@
   let decided = false;
   let pause: ReturnType<typeof setTimeout>;
   let made = 0;
+  /** A page is being made, and what came for it meanwhile (the latest only): two are never made at once. */
+  let running = false;
+  let again: [text: string, markdown: boolean] | null = null;
+  /** How long the last page took to make: the next is waited for in proportion, so a page that costs
+   *  a second isn't made again at every change. */
+  let took = 0;
+  const backoff = () => Math.min(5000, Math.max(250, took * 4));
+  let settle: ReturnType<typeof setTimeout>;
+  /** The file's last page didn't get drawn (the window went with it): it opens as text, and is
+   *  made again only when Preview is pressed. */
+  let unfinished = $state(false);
+  const warn = $derived(unfinished && !showing && canPreview);
+  /** What the backend notes a page by, outside the page's memory (src/preview.rs `Drawing`). */
+  const noteKey = $derived(remote ? `ring:${remote}:${session.name}` : far ? `far:${where || needs}:${path}` : `file:${path}`);
+  const note = (what: "preview_drawing" | "preview_drawn") => invoke(what, { key: noteKey, page: PAGE }).catch(() => {});
 
-  // The first time a file is shown, the setting says whether it opens as its page.
+  // The first time a file is shown, the setting says whether it opens as its page, unless the page
+  // it made last time never got drawn.
   $effect(() => {
     if (!stamp || decided || strings) return;
     decided = true;
-    untrack(() => (previewing = !!opt?.editor_preview && previewable(lang) && text.length <= LIMIT));
+    untrack(() => void decide());
   });
+  async function decide() {
+    if (!(opt?.editor_preview && previewable(lang) && text.length <= LIMIT)) return;
+    if (await invoke<boolean>("preview_unfinished", { key: noteKey, page: PAGE }).catch(() => false)) return void (unfinished = true);
+    previewing = true;
+  }
   // A language the page can't be made from (picked in the bar) takes the text back.
   $effect(() => {
     if (stamp && !canPreview) previewing = false;
@@ -531,43 +552,65 @@
 
   /** The page for `source`: Markdown goes through the backend first. Both are then cleaned. */
   async function make(source: string, markdown: boolean) {
-    const mine = ++made;
+    if (running) return void (again = [source, markdown]);
+    running = true;
+    const [mine, began] = [++made, performance.now()];
+    let drawn = false;
     try {
+      // The note first, written where a crash of this page leaves it: the reading of the page, its
+      // styles and its layout are what can take the window down.
+      await note("preview_drawing");
       const html = markdown ? await invoke<string>("preview_markdown", { text: source }) : source;
       if (mine !== made) return;
       hadKeys = !!frame && document.activeElement === frame;
       const done = cleanPage(html, markdown ? { head: markdownCss(themeNow()), colour: codeColours, auto: true } : { head: ":root{color-scheme:light}html{background:#fff;color:#000}" });
-      [page, hidden, pageError] = [done.html, done.left, ""];
+      [page, hidden, pageError, drawn] = [done.html, done.left, "", true];
+      // Cleared once the page is up and the app answers (framed); this one if it never comes.
+      clearTimeout(settle);
+      settle = setTimeout(() => void note("preview_drawn"), 3000);
     } catch (e) {
-      if (mine === made) [page, hidden, pageError] = ["", 0, whyNot(e instanceof TooBig ? e.why : String(e))];
+      if (mine === made) [page, hidden, pageError] = ["", 0, whyNot(e instanceof TooBig ? e.why : typeof e === "string" ? e : "")];
+    } finally {
+      took = performance.now() - began;
+      running = false;
+      if (!drawn) void note("preview_drawn");
+      const next = again;
+      again = null;
+      if (next && showing) pause = setTimeout(() => void make(...next), backoff());
     }
   }
-  /** Why a file that isn't too long for a preview still has none: the words, for the line on top. */
+  /** Why a file that isn't too long for a preview still has none, in words. Whatever else went wrong
+   *  is said in one plain sentence, not as the browser or the backend put it. */
   const whyNot = (why: string) =>
     why === "deep" ? _("This file is nested too deeply to preview.")
     : why === "many" ? _("This file has too many elements to preview.")
     : why === "slow" ? _("This file takes too long to preview.")
     : why === "long" ? _("This file is too long to preview.")
-    : why;
+    : _("The preview couldn't be made.");
   // The page follows the text after a short pause (the first time at once), and the theme.
   $effect(() => {
     if (!showing) {
       // Back to the text: a page still on its way (the pause, Markdown at the backend) is dropped.
       clearTimeout(pause);
       made++;
+      again = null;
+      if (untrack(() => running || !!page)) void note("preview_drawn");
       [page, pageError] = ["", ""];
       return;
     }
     const [now, markdown] = [text, lang === "markdown"];
     if (markdown) void themed;
     clearTimeout(pause);
-    pause = setTimeout(() => void make(now, markdown), untrack(() => page) ? 250 : 0);
+    pause = setTimeout(() => void make(now, markdown), untrack(() => (page ? backoff() : 0)));
   });
 
   /** The frame's page has loaded: it is put where it was, and what its person does in it is heard here. */
   function framed() {
     const [win, doc] = [frame?.contentWindow, frame?.contentDocument];
     if (!win || !doc) return;
+    // The page is up and the app answers: the note that it was being drawn goes.
+    clearTimeout(settle);
+    settle = setTimeout(() => void note("preview_drawn"), 300);
     win.scrollTo(pageAt.x, pageAt.y);
     win.addEventListener("scroll", () => (pageAt = { x: win.scrollX, y: win.scrollY }));
     doc.addEventListener("click", linked, true);
@@ -765,6 +808,10 @@
     clearTimeout(retry);
     clearTimeout(sending);
     clearTimeout(pause);
+    clearTimeout(settle);
+    made++;
+    again = null;
+    if (running || page) void note("preview_drawn");
     for (const f of cleanups) f();
     edits.then((f) => f());
     if (id) invoke("text_tab_close", { id });
@@ -778,7 +825,7 @@
   {#if canPreview}
     <div class="seg" role="group" aria-label={_("Show the file as")}>
       <button class:selected={!showing} aria-pressed={!showing} onclick={() => (previewing = false)}>{_("Text")}</button>
-      <button class:selected={showing} aria-pressed={showing} disabled={tooLong} title={tooLong ? _("A file over 2 MB can't be previewed.") : _("Shows the file as a page. Scripts don't run and nothing is fetched.")} onclick={() => (previewing = true)}>{_("Preview")}</button>
+      <button class:selected={showing} aria-pressed={showing} disabled={tooLong} title={tooLong ? _("A file over 2 MB can't be previewed.") : _("Shows the file as a page. Scripts don't run and nothing is fetched.")} onclick={() => ((previewing = true), (unfinished = false))}>{_("Preview")}</button>
     </div>
   {/if}
 {/snippet}
@@ -872,13 +919,15 @@
       <button class="flat icon-only" title={_("Close (Esc)")} aria-label={_("Close (Esc)")} onclick={closeFind}><Icon name="x" size={16} /></button>
     </div>
   {/if}
-  {#if showing && (hidden || pageError || openable)}
+  {#if warn}
     <div class="note" role="status">
-      {#if pageError}<Icon name="x-circle" /><span class="grow">{pageError}</span>
-      {:else}
-        <span class="grow">{hidden ? _("Not shown: {n} pictures, styles or scripts.", { n: hidden }) : ""}</span>
-        {#if openable && unsaved}<span class="weak">{_("The browser shows the file as last saved.")}</span>{/if}
-      {/if}
+      <Icon name="info-circle" /><span class="grow">{_("The preview of this file didn't finish last time, so it is shown as text. Press Preview to try again.")}</span>
+    </div>
+  {/if}
+  {#if showing && (hidden || openable)}
+    <div class="note" role="status">
+      <span class="grow">{hidden ? _("Not shown: {n} pictures, styles or scripts.", { n: hidden }) : ""}</span>
+      {#if openable && unsaved}<span class="weak">{_("The browser shows the file as last saved.")}</span>{/if}
       {#if openable}<button class="flat" title={_("Opens the saved file in your browser, with its scripts.")} onclick={openPage}>{_("Open in browser")}</button>{/if}
     </div>
   {/if}
@@ -922,6 +971,9 @@
     </div>
     {#if showing}
       <div class="preview">
+        {#if pageError}
+          <p class="reason" role="status"><Icon name="x-circle" />{pageError}</p>
+        {/if}
         {#if page}
           <iframe bind:this={frame} sandbox={SANDBOX} srcdoc={page} onload={framed} title={_("Preview of {name}", { name: session.name || path.split(/[\\/]/).pop() || "" })}></iframe>
         {/if}
@@ -1090,6 +1142,17 @@
     overflow: hidden;
     border: 1px solid var(--line);
     border-radius: var(--r-control);
+  }
+  .reason {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--gap);
+    height: 100%;
+    margin: 0;
+    padding: 21px;
+    color: var(--weak);
+    text-align: center;
   }
   .site {
     font-weight: 600;
