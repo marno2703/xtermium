@@ -17,6 +17,7 @@
   import { menu } from "./menu";
   import { app, lock } from "./state.svelte";
   import LockScreen from "./LockScreen.svelte";
+  import Modal from "./Modal.svelte";
   import Rdp from "./Rdp.svelte";
   import Terminal from "./Terminal.svelte";
   import TitleBar from "./TitleBar.svelte";
@@ -67,8 +68,17 @@
     view?.release();
     emitTo("main", "reattach", { id: tab.id, zoom });
   }
-  /** Ends the tab (the main window drops it and closes this window). */
-  const close = () => emitTo("main", "detached-close", tab.id);
+  /** Ends the tab (the main window drops it and closes this window). A File transfer tab with
+   *  transfers running asks first, here, where the person is. */
+  const end = () => emitTo("main", "detached-close", tab.id);
+  /** What ran when closing was asked: a transfer that ends meanwhile doesn't change the question. */
+  let stopping = $state<{ n: number; over: string } | null>(null);
+  async function close() {
+    if (!transfer) return end();
+    const [n, over] = await invoke<[number, string]>("files_working", { id: tab.id });
+    if (n) stopping = { n, over };
+    else end();
+  }
   const paste = () =>
     desktop
       ? invoke("rdp_input", { id: tab.id, ev: { t: "paste" } })
@@ -131,6 +141,23 @@
       <button onclick={close}><Icon name="x" />{_("Close tab")}</button>
     </div>
   {/if}
+{/if}
+{#if stopping}
+  {@const s = stopping}
+  <Modal title={_("Close {name}?", { name: title })} width={377} onclose={() => (stopping = null)}>
+    <p>
+      {s.over
+        ? _("{name} is being written straight over a file that was already there. If it stops now, that file stays half written and its old contents are gone.", { name: s.over })
+        : s.n === 1
+          ? _("A transfer is still running. It stops if you go on.")
+          : _("{n} transfers are running or waiting. They stop if you go on.", { n: s.n })}
+    </p>
+    <div class="row">
+      <!-- Enter lets it be when that can't be undone (a file written over); else it does the obvious thing, as Close tab does. -->
+      <button class="primary danger" {@attach (el) => void (!s.over && el.focus())} onclick={end}>{s.over ? _("Stop anyway") : _("Close tab")}</button>
+      <button {@attach (el) => void (s.over && el.focus())} onclick={() => (stopping = null)}>{s.over ? _("Let it finish") : _("Cancel")}</button>
+    </div>
+  </Modal>
 {/if}
 <TitleBar title={lock.locked ? "" : title} />
 <LockScreen />

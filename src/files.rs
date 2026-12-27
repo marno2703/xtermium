@@ -1538,16 +1538,16 @@ async fn copy_tree(from: &Arc<Fs>, to: &Arc<Fs>, path: &str, target: &str, repla
 /// link, another share or another tab on the same host, or because the server is this computer. Two
 /// ends that can't be told apart so count a file of the same name, size and time as the same.
 async fn same_file(from: &Arc<Fs>, to: &Arc<Fs>, path: &str, e: &Entry, dst: &str, there: &Entry) -> bool {
-    // Two columns, or one, on one FTP server, whoever they log in as. `there` under another case than
-    // `dst` was found by a name that differs only by case: a server that ignores case has the very file
-    // there, and writing it would empty what is read, so it is the same one. (When the server lists
-    // `dst` as it is written, two names that differ by case are two files.) Their time is often
-    // unknown, so size and time tell nothing: the path does.
+    // Two columns, or one, on one FTP server, whoever they log in as. A server that ignores case has the
+    // very file there under a path that differs only by case (in the name or in any folder), and writing it
+    // would empty what is read. Nothing tells a server that ignores case from one that doesn't, so paths
+    // equal but for case are the same file: a refusal too many on a server that tells them apart is
+    // better than a file lost. Their time is often unknown, so size and time tell nothing: the path does.
     if let (Fs::Ftp(a), Fs::Ftp(b)) = (&**from, &**to)
         && (Arc::ptr_eq(from, to) || a.server() == b.server())
     {
         let (a, b) = (path.trim_matches('/'), dst.trim_matches('/'));
-        return if there.name == last(dst) { a == b } else { a.to_lowercase() == b.to_lowercase() };
+        return a.to_lowercase() == b.to_lowercase();
     }
     // From anywhere else, onto an FTP server that found a name that differs only by case: that is a
     // clash, never an unchanged file.
@@ -1871,10 +1871,15 @@ impl Browser {
 
     /// Whether a transfer runs or waits that nobody has stopped.
     pub fn working(&self) -> bool {
-        self.state.lock().unwrap().transfers.iter().any(|t| {
-            let t = t.lock().unwrap();
-            t.result.is_none() && !t.stop.load(Relaxed)
-        })
+        self.running().0 > 0
+    }
+
+    /// How many transfers run or wait that nobody has stopped, and the file name of the one that is
+    /// written straight over a file that was there ("" when none): what closing the tab would cost.
+    pub fn running(&self) -> (usize, String) {
+        let st = self.state.lock().unwrap();
+        let live: Vec<_> = st.transfers.iter().map(|t| t.lock().unwrap()).filter(|t| t.result.is_none() && !t.stop.load(Relaxed)).collect();
+        (live.len(), live.iter().find(|t| t.over.load(Relaxed)).map(|t| t.label.clone()).unwrap_or_default())
     }
 
     fn closed(&self) -> bool {
@@ -4352,9 +4357,11 @@ mod ftp_tests {
         // The server found the old name under the one asked for: the same file, by one login or two.
         assert!(same_file(&a, &a, "/a/File.txt", &e, "/a/file.txt", &like("File.txt")).await);
         assert!(same_file(&a, &b, "/a/File.txt", &e, "/a/file.txt", &like("File.txt")).await);
-        // The server lists `/a/file.txt` as written: another file than `File.txt`, a copy is fine.
-        assert!(!same_file(&a, &a, "/a/File.txt", &e, "/a/file.txt", &like("file.txt")).await);
-        assert!(!same_file(&a, &b, "/a/File.txt", &e, "/a/file.txt", &like("file.txt")).await);
+        // A folder that differs by case, the name the same: the same file too.
+        assert!(same_file(&a, &b, "/A/x", &e, "/a/x", &like("x")).await);
+        assert!(same_file(&a, &a, "/A/x", &e, "/a/x", &like("x")).await);
+        // Nothing says the server tells the cases apart, so listing both names changes nothing.
+        assert!(same_file(&a, &a, "/a/File.txt", &e, "/a/file.txt", &like("file.txt")).await);
         // Other folders or names stay other files.
         assert!(!same_file(&a, &a, "/a/File.txt", &e, "/b/file.txt", &like("File.txt")).await);
         // Another server: size and time decide (unknown time tells nothing).

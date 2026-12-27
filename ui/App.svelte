@@ -162,6 +162,12 @@
   type Stopping = { t: Tab; again: boolean; /** What ran when it was asked: a transfer that ends meanwhile doesn't change the question. */ n: number; over: string };
   let stopping = $state<Stopping[]>([]);
   const askStop = (t: Tab, again: boolean) => void (stopping.some((x) => x.t.key === t.key) || stopping.push({ t, again, n: t.working ?? 0, over: t.over ?? "" }));
+  /** Asks for a File transfer tab in its own window (closed from Tasks): what runs is the backend's to say. */
+  async function askDetached(t: Tab) {
+    const [n, over] = await invoke<[number, string]>("files_working", { id: t.id });
+    if (n) stopping.some((x) => x.t.key === t.key) || stopping.push({ t, again: false, n, over });
+    else close(t.key, true);
+  }
   /** The answer for one: stopped, then closed or connected again; or let be. */
   function stopFor(s: Stopping, yes: boolean) {
     stopping = stopping.filter((x) => x.t.key !== s.t.key);
@@ -190,7 +196,12 @@
   const unsavedTabs = $derived(tabs.filter((t) => t.unsaved && !t.closed));
   /** File transfer tabs with transfers that run: quitting stops them (`unsaved_go` does). */
   const workingTabs = $derived(tabs.filter((t) => t.working && !t.closed));
-  mine<{ exit: boolean }>("unsaved-close", ({ payload }) => {
+  mine<{ exit: boolean }>("unsaved-close", async ({ payload }) => {
+    // Tabs in their own windows: what runs there is the backend's to say.
+    for (const t of tabs.filter((t) => t.detached && !t.closed && t.id && t.session.kind.type === "files")) {
+      const [working, over] = await invoke<[number, string]>("files_working", { id: t.id });
+      update(t.key, { working, over });
+    }
     if (unsavedTabs.length || workingTabs.length) leaving = { exit: payload.exit, error: "" };
     else invoke("unsaved_go", { exit: payload.exit });
   });
@@ -987,6 +998,8 @@
     if (!force && t?.unsaved) return askDiscard(t);
     // Transfers that run stop with the tab, the usual question or not (the one writing over a file asks with care).
     if (!force && t?.working && !t.closed) return askStop(t, false);
+    // A File transfer tab in a window of its own shows no transfers here: the backend says what runs.
+    if (!force && t?.detached && !t.closed && t.id && t.session.kind.type === "files") return void askDetached(t);
     if (!force && t?.alive && app.settings?.confirm_close && !coopTab(t) && t.session.kind.type !== "file") return void (closing = t);
     const grace = t && (isDesktop(t.session.kind) || t.working) ? 0 : (app.settings?.close_grace ?? 0) * 1000;
     if (t && !now && !grace && app.settings?.close_grace && !t.closed && !t.detached && !coopTab(t)) sayClosed(_("Closed {name}.", { name: titleOf(t) }), () => void open(t.session));

@@ -335,7 +335,7 @@ command line and MCP port. Still to see:
 Seen in the app on Windows after the final review (FTP against pyftpdlib, throttled): a copy of a 40 MB
 file inside one column (down to a file in the temp folder and up again, the row counting both, Stop in
 either half leaving nothing there or on the server); closing a tab, connecting it again and quitting
-while a transfer runs, and while one is written over a file (the question, Enter on Let it finish, Stop
+while a transfer runs (also for a tab in its own window: closed from its menu, from Tasks and by quitting, Enter on Let it finish; the window's own close puts it back unasked), and while one is written over a file (the question, Enter on Let it finish, Stop
 anyway cleaning up, the queued delete never starting); a tab moved to its own window and back with a
 transfer running; a right-click there (the list's menu) and Ctrl+right-click (the window's); Try again
 on a server that was down; a rename of case alone on this computer and on FTP; a long session name

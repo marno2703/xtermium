@@ -1701,6 +1701,14 @@ pub(crate) fn working_in(handle: &AppHandle, only: Option<&str>) -> Option<Strin
     wins::tabs_in(only).into_iter().filter(|(l, ids)| !WORKING_ASKED.lock().unwrap().contains(l) && ids.iter().any(busy)).map(|(l, _)| l).min()
 }
 
+/// What running transfers a File transfer tab has (`files::Browser::running`), added over its two
+/// columns: how many, and the file written over one that was there. The page asks it for a tab in
+/// a window of its own, which no page here shows.
+#[tauri::command]
+fn files_working(app: State<App>, id: u32) -> (usize, String) {
+    file_columns(&app, id).iter().map(files::Browser::running).fold((0, String::new()), |(n, over), (m, o)| (n + m, if over.is_empty() { o } else { over }))
+}
+
 /// The two columns of the File transfer tab `id` (none for any other tab).
 fn file_columns(app: &App, id: u32) -> Vec<files::Browser> {
     let tabs = app.tabs.lock().unwrap();
@@ -3007,6 +3015,7 @@ fn main() {
             files_clash,
             files_tab,
             files_tab_close,
+            files_working,
             files_local,
             tunnel_start,
             tunnel_stop,
