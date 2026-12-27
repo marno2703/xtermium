@@ -1190,6 +1190,24 @@ mod tests {
         assert!(t.host.contains("10.0.7.7:6443"), "{}", t.host);
     }
 
+    /// A place that names no context counts as known while its entry is fresh (its open tab writes it at every list); the moment it
+    /// lapses, the strictest rule of any session holds, whatever else is saved (here an SSH session elsewhere that is read only).
+    #[test]
+    fn a_place_with_no_context_is_known_while_its_entry_is_fresh() {
+        use crate::containers::{cluster_set, cluster_set_aged, kind_key};
+        let (rest, none) = (Store::default(), Tabs::new());
+        let p = kube("", "", "xtm-ct8-guard-current");
+        let key = kind_key(&p).unwrap();
+        let store = Store { sessions: vec![named("current", p.clone(), Same), named("elsewhere", ssh("192.168.4.4", 22), Read)], ..Default::default() };
+        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        cluster_set(&key, Ok(("10.0.4.4".into(), 6443)));
+        assert_eq!(w.rule(Some(&store.sessions[0]), &w.places(&p)), Allow, "its tab listed a moment ago");
+        cluster_set_aged(&key, Ok(("10.0.4.4".into(), 6443)), std::time::Duration::from_secs(40));
+        assert_eq!(w.rule(Some(&store.sessions[0]), &w.places(&p)), Read, "lapsed: every place");
+        cluster_set(&key, Ok(("10.0.4.4".into(), 6443)));
+        assert_eq!(w.rule(Some(&store.sessions[0]), &w.places(&p)), Allow, "written again by the next list");
+    }
+
     fn pinned(on: &str) -> Kind {
         Kind::Containers { engine: crate::config::Engine::Docker, on: on.into(), context: String::new(), namespace: String::new(), program: Default::default(), shell: String::new(), pin: Some(crate::config::Pin { name: "api".into(), container: String::new(), open: crate::config::PinOpen::Shell }), via: None }
     }

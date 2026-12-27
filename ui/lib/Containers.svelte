@@ -186,7 +186,8 @@
     void launch(o, how, container || names[0] || "");
   }
   async function launch(o: Of, how: "shell" | "logs", container: string) {
-    if (o.item.kind === "pod") {
+    // A pod: its uid is read again. A Podman list made with no default connection: a default added since would be where the tab goes.
+    if (o.item.kind === "pod" || kind?.engine === "podman") {
       const key = rowKey(o.item);
       try {
         await invoke("containers_check", { id, target: targetOf(o.item), context: o.context });

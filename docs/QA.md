@@ -531,4 +531,7 @@ commands (2026-12-26 and 2026-12-27).
 - A pod's Details through a real cluster with a failing probe and an environment value of several lines were seen on
   k3s 1.36 only; events that a restricted account may not read say so and still show the pod (a fake program, not a
   real refusal).
+- After a kubeconfig is edited outside xtermium, the address the guard holds for another saved place can be up to 5 minutes
+  old (a place that names no context, 30 seconds, refreshed at every list of its open tab); a tool's own call always reads
+  the address of the context it uses afresh. Seen only against fake programs and one k3s cluster.
 

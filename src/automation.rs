@@ -826,6 +826,20 @@ pub async fn call(handle: &AppHandle, caller: &Caller, tool: &str, args: &Value)
     // A container is acted on in the context its place is in now, found before the person is asked and
     // shown in the question; what runs afterwards is that, whatever the engine's current one becomes.
     let mut settled = None;
+    // What `settle` finds out is never taken from the caller: the first look judges the call as sent, without those fields.
+    let sent;
+    let args = if tool == "container" {
+        let mut a = args.clone();
+        if let Some(o) = a.as_object_mut() {
+            for k in ["server", "context", "id", "image", "state", "owner", "looked_up"] {
+                o.remove(k);
+            }
+        }
+        sent = a;
+        &sent
+    } else {
+        args
+    };
     if tool == "container" && crate::agent_guard::runnable(handle, tool, args) {
         // Counted with the questions before anything is run for it: a flood of calls is turned away here.
         let Some(slot) = crate::agent_guard::reserve() else {
@@ -981,6 +995,10 @@ async fn containers_tool(handle: &AppHandle, tool: &str, args: &Value) -> Result
         return Err("the cluster's address isn't what it was when the person was asked, or can't be read now, so nothing was done. Look again with containers.".into());
     }
     if matches!(action, "shell" | "logs") {
+        // A remote Podman list made with no default connection: a default added since is where the tab would go (it names none).
+        if !kube {
+            tab.0.check(&c::Target { kind: c::ItemKind::Container, name: name.clone(), container: String::new(), namespace: String::new(), id: id.clone(), elsewhere: String::new(), owner: String::new() }, &context).await?;
+        }
         let mut pin = session.clone();
         (pin.id, pin.folder, pin.notes, pin.modified) = (String::new(), String::new(), String::new(), 0);
         pin.name = format!("{name} · {}", session.name);
@@ -3042,6 +3060,40 @@ mod tests {
             call(&handle, &caller, tool, &json!({})).await.unwrap();
         }
         assert!(!dir.join("mark.txt").exists(), "the guard started a program of a saved session");
+        handle.state::<App>().store.lock().unwrap().sessions.retain(|s| !s.name.starts_with("xtm-ct8-"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What a caller writes in `server`, `context` and the other fields `settle` sets is never believed: the first look is of the call as
+    /// the caller sent it with those dropped, so a made-up address can't talk it out of the strictest rule (and nothing is started for it).
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)] // the lock is the point: no other test may lock the app meanwhile
+    async fn a_made_up_server_and_context_get_no_first_look_of_their_own() {
+        use crate::config::{AgentRule, Engine, Portable};
+        use crate::containers::{cluster_set, kind_key};
+        let _one = crate::lock::TESTING.lock().unwrap();
+        let handle = crate::tests::app();
+        let dir = std::env::temp_dir().join(format!("xtm-ct8-forged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("kubectl.cmd"), "@echo off\r\necho %*>> \"%~dp0calls.log\"\r\nexit /b 1\r\n").unwrap();
+        let place = |program: &str, context: &str| Kind::Containers { engine: Engine::Kubernetes, on: String::new(), context: context.into(), namespace: String::new(), program: Portable::One(program.into()), shell: String::new(), pin: None, via: None };
+        let mine = place(&dir.join("kubectl.cmd").to_string_lossy(), "");
+        // a stricter session on the real cluster, known to be at 10.0.0.5
+        let strict = place("xtm-ct8-forged-strict", "strict");
+        cluster_set(&kind_key(&strict).unwrap(), Ok(("10.0.0.5".into(), 6443)));
+        {
+            let state = handle.state::<App>();
+            let mut store = state.store.lock().unwrap();
+            store.sessions.push(Session { id: "id-xtm-ct8-forged".into(), agent_rule: AgentRule::Allow, ..Session::new("xtm-ct8-forged", "", mine) });
+            store.sessions.push(Session { id: "id-xtm-ct8-strict".into(), agent_rule: AgentRule::Read, ..Session::new("xtm-ct8-strict", "", strict) });
+        }
+        let caller = Caller { who: "test".into(), hung_up: tokio::sync::watch::channel(false).1 };
+        let args = json!({ "session": "xtm-ct8-forged", "name": "web-1", "namespace": "shop", "action": "start", "server": "10.9.9.9:6443", "context": "somewhere-else", "id": "u1", "looked_up": true });
+        let said = call(&handle, &caller, "container", &args).await.unwrap_err();
+        assert!(said.contains("read only"), "{said}");
+        assert!(!dir.join("calls.log").exists(), "a program was started for a call the strictest rule refuses: {}", std::fs::read_to_string(dir.join("calls.log")).unwrap_or_default());
         handle.state::<App>().store.lock().unwrap().sessions.retain(|s| !s.name.starts_with("xtm-ct8-"));
         std::fs::remove_dir_all(&dir).unwrap();
     }

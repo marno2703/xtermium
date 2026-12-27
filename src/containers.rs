@@ -1600,7 +1600,13 @@ pub fn cluster_known(key: &str) -> Option<Cluster> {
 }
 
 pub fn cluster_set(key: &str, r: Cluster) {
-    CLUSTERS.lock().unwrap().insert(key.into(), (std::time::Instant::now(), r));
+    cluster_set_aged(key, r, Duration::ZERO);
+}
+
+/// `cluster_set` for an answer that is already `age` old (the clock of the tests, which don't sleep).
+pub fn cluster_set_aged(key: &str, r: Cluster, age: Duration) {
+    let at = std::time::Instant::now().checked_sub(age).unwrap_or_else(std::time::Instant::now);
+    CLUSTERS.lock().unwrap().insert(key.into(), (at, r));
 }
 
 // ---- what a place's tab does
@@ -1808,6 +1814,8 @@ impl PlaceTab {
 
     async fn list_now(&self) -> Result<Listed, String> {
         let mut place = self.effective();
+        // (whether this list follows the context in use: none named by the session or a picker)
+        let followed = place.context.is_empty();
         place.context = self.context(&place).await?;
         let done = self.runner.go(argv(&place, &Action::List, None)?).await?;
         if place.engine == Engine::Kubernetes {
@@ -1816,7 +1824,7 @@ impl PlaceTab {
                 // A plain refusal to list across namespaces: the program's words, and the way on.
                 if all && e.to_lowercase().contains("forbidden") { format!("{e}\nPick a namespace above, or type one: this account may not list pods in every namespace.") } else { e }
             })?;
-            self.learn_cluster(&place).await;
+            self.learn_cluster(&place, followed).await;
             return Ok(Listed { actionable: items.iter().map(Item::actionable).collect(), items, context: place.context, namespace: place.namespace, said });
         }
         let (mut items, mut said) = read(place.engine, &done.out, &done.err, done.code)?;
@@ -1890,17 +1898,22 @@ impl PlaceTab {
     }
 
     /// What the guard may know of this tab's cluster: its address for the context a list resolved, read here (never by the guard)
-    /// when none counts. A place that names no context also tells it for "", for a short while.
-    async fn learn_cluster(&self, place: &Place) {
+    /// when none counts; and for "" when that list followed the context in use.
+    async fn learn_cluster(&self, place: &Place, followed_current: bool) {
         let key = cluster_key(&self.owner.1, place);
-        if cluster_known(&key).is_some() {
-            return;
+        let r = match cluster_known(&key) {
+            Some(r) => r,
+            None => {
+                let r = self.read_address(place).await;
+                cluster_set(&key, r.clone());
+                r
+            }
+        };
+        // A list that resolved the context in use says which cluster that is now, at every list and with no program of its own: the
+        // entry for "" (a saved place naming no context) stays known while the tab lists. A list of a picked context says nothing of it.
+        if followed_current {
+            cluster_set(&cluster_key(&self.owner.1, &Place { context: String::new(), ..place.clone() }), r);
         }
-        let r = self.read_address(place).await;
-        if self.place.context.is_empty() {
-            cluster_set(&cluster_key(&self.owner.1, &self.place), r.clone());
-        }
-        cluster_set(&key, r);
     }
 
     async fn read_address(&self, place: &Place) -> Cluster {
@@ -1923,10 +1936,26 @@ impl PlaceTab {
         r
     }
 
+    /// A remote Podman whose list was made with no default connection (nothing named, `CONTAINER_HOST` or nothing): a default added since
+    /// is where a plain `podman` goes now, so what was clicked in that list isn't sent (the page checks before a shell, logs or pin).
+    async fn default_moved(&self, place: &Place, context: &str) -> Result<(), String> {
+        if context.is_empty() && self.place.context.is_empty() && place.engine == Engine::Podman && *self.remote.lock().unwrap() == Some(true) {
+            let now = self.runner.go(argv(place, &Action::Context, None)?).await?;
+            let now = connection_of(&now.out, &now.err, now.code)?;
+            if !now.is_empty() {
+                return Err(format!("the list was made with no default connection, and \"{}\" is the default now, which podman would use: refresh the list, then try again", shown(&cut(&now, 64), false)));
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the pod `target` is still the one its row was, before something is done to it or a tab opens on it:
     /// kubectl acts by name, so its uid is read again, in the context of the list it was clicked in. Another uid is a pod
     /// made again under the name (a StatefulSet's); the gap that is left is the time of one kubectl call.
     pub async fn check(&self, target: &Target, context: &str) -> Result<(), String> {
+        if self.place.engine == Engine::Podman {
+            return self.default_moved(&self.place.clone(), context).await;
+        }
         if self.place.engine != Engine::Kubernetes {
             return Ok(());
         }
@@ -2039,15 +2068,7 @@ impl PlaceTab {
                 return Err("this list is out of date or wasn't read yet: refresh it, then try again".into());
             }
             place.context = context.into();
-            // A remote Podman whose list was made with no default connection (nothing named, `CONTAINER_HOST` or nothing): a default added
-            // since would be where a plain `podman` goes now, so the click isn't sent: the list is out of date.
-            if context.is_empty() && place.engine == Engine::Podman && *self.remote.lock().unwrap() == Some(true) {
-                let now = self.runner.go(argv(&place, &Action::Context, None)?).await?;
-                let now = connection_of(&now.out, &now.err, now.code)?;
-                if !now.is_empty() {
-                    return Err(format!("the list was made with no default connection, and \"{}\" is the default now, which podman would use: refresh the list, then try again", shown(&cut(&now, 64), false)));
-                }
-            }
+            self.default_moved(&place, context).await?;
         }
         let words = argv(&place, &a, Some(target))?;
         let program = words[0].clone();
@@ -2401,6 +2422,37 @@ fn kube_label(key: &str) -> bool {
     )
 }
 
+/// `s` with the login of any address or image reference in it left out: in a word with an `@` that isn't a digest's (`@sha256:`), what
+/// stands before the `@` (after a `scheme://`) is `[left out]`.
+fn hide_logins(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        if let Some(at) = word.match_indices('@').find(|(i, _)| !word[i + 1..].starts_with("sha")).map(|(i, _)| i) {
+            let from = word.find("://").map_or(0, |i| i + 3);
+            if from <= at {
+                out.push_str(&word[..from]);
+                out.push_str("[left out]");
+                out.push_str(&word[at..]);
+                word.clear();
+                return;
+            }
+        }
+        out.push_str(word);
+        word.clear();
+    };
+    for ch in s.chars() {
+        if ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | '(' | ')') {
+            flush(&mut word, &mut out);
+            out.push(ch);
+        } else {
+            word.push(ch);
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
 /// Events whose message can hold what a probe or a command printed: it is left out. (Every other message goes through the logs' filter.)
 fn echoes_output(reason: &str, message: &str) -> bool {
     matches!(reason, "Unhealthy" | "ProbeWarning" | "FailedPostStartHook" | "FailedPreStopHook") || message.to_lowercase().contains("probe failed") || message.contains("exited with")
@@ -2449,7 +2501,7 @@ pub fn kube_details(pod: &str, uid: &str, events: Result<&str, String>) -> Resul
                                 "last": said(&at(&e)),
                                 "from": said(&from),
                                 "object": said(&s("/involvedObject/fieldPath")),
-                                "message": if echoes_output(&reason, &message) { "[left out]".to_string() } else { said(message.trim()) },
+                                "message": if echoes_output(&reason, &message) { "[left out]".to_string() } else { said(&hide_logins(message.trim())) },
                             })
                         })
                         .collect(),
@@ -4204,6 +4256,97 @@ mod tests {
         assert_eq!((l.context.as_str(), l.namespace.as_str()), ("b", "other"));
         assert!(calls(&dir).iter().any(|l| l.contains("--context b get pods") && l.ends_with("-n other")), "{:?}", calls(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A place that names no context is known to the guard (by ""), for as long as its tab lists: each list says again which cluster
+    /// it resolved, without a program more than it reads now for the context it resolved. A saved SSH session with a stricter rule
+    /// doesn't refuse the place meanwhile (that is `agent_guard`'s test); here the entry itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_places_entry_for_no_context_stays_known_while_its_tab_lists() {
+        let dir = scratch("kube-current");
+        let f = kube_fake(&dir);
+        std::fs::write(dir.join("n"), "").unwrap(); // the context in use stays `b`: the same one at every list
+        let t = ktab(&f, "", "").owned_by("s1", "");
+        let empty = cluster_key("", &t.place);
+        t.list().await.unwrap();
+        assert_eq!(cluster_known(&empty), Some(Ok(("10.0.0.5".into(), 6443))));
+        // it lapses after 30 seconds as it always did (nothing sleeps: the entry is made that old) …
+        cluster_set_aged(&empty, Ok(("10.0.0.5".into(), 6443)), Duration::from_secs(40));
+        assert_eq!(cluster_known(&empty), None);
+        let views = || calls(&dir).iter().filter(|l| l.contains("config view")).count();
+        let before = views();
+        // … and the next list of the open tab writes it again; the context it resolved is known already, so no program reads it
+        let l = t.list().await.unwrap();
+        assert_eq!(cluster_known(&empty), Some(Ok(("10.0.0.5".into(), 6443))), "the tab is listing: it is known again");
+        assert!(views() <= before + 1, "at most the read of the context this list resolved ({}), not one more for the entry: {before} then {}", l.context, views());
+        let after = views();
+        t.list().await.unwrap();
+        t.list().await.unwrap();
+        assert!(views() <= after + 1, "contexts already known aren't read again");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Only a list that resolved the context in use writes the entry for "": with a context picked in the tab the list is of another
+    /// cluster, and a saved place with no context must not be believed to reach it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_picked_context_doesnt_write_the_entry_for_none() {
+        let dir = scratch("kube-pick-entry");
+        let f = kube_fake(&dir);
+        let t = ktab(&f, "", "").owned_by("s1", "");
+        let empty = cluster_key("", &t.place);
+        t.pick(Some("b"), None).unwrap();
+        t.list().await.unwrap();
+        assert_eq!(cluster_known(&cluster_key("", &Place { context: "b".into(), ..t.place.clone() })), Some(Ok(("10.0.0.5".into(), 6443))), "b is known for b");
+        assert_eq!(cluster_known(&empty), None, "but not for the context in use");
+        // following the context in use again writes it
+        t.pick(Some(""), None).unwrap();
+        t.list().await.unwrap();
+        assert!(cluster_known(&empty).is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A list made with no default connection on a remote Podman is what a shell, logs or pin opened from it was: if a default exists now,
+    /// plain podman would go there, so the page's check refuses with the sentence of the action's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_podman_tab_from_a_list_with_no_connection_checks_the_default_again() {
+        let dir = scratch("podman-check");
+        let f = podman_fake(&dir, "true", "[]");
+        let t = tab(Place { engine: Engine::Podman, ..at(&dir, &f) });
+        let l = t.list().await.unwrap();
+        let target = target_of(&l.items[0]);
+        t.check(&target, &l.context).await.unwrap();
+        std::fs::write(dir.join("conns.json"), "[{\"Name\":\"lab\",\"Default\":true}]").unwrap();
+        let e = t.check(&target, &l.context).await.unwrap_err();
+        assert!(e.contains("refresh") && e.contains("lab"), "{e}");
+        // a place that names its own connection, and a local Podman, are never in doubt
+        let mut named = Place { engine: Engine::Podman, ..at(&dir, &f) };
+        named.context = "lab".into();
+        let n = tab(named);
+        n.list().await.unwrap();
+        n.check(&target, "lab").await.unwrap();
+        let local = podman_fake(&scratch("podman-check-local"), "false", "[{\"Name\":\"lab\",\"Default\":true}]");
+        let t2 = tab(Place { engine: Engine::Podman, ..at(&dir, &local) });
+        let l2 = t2.list().await.unwrap();
+        t2.check(&target_of(&l2.items[0]), &l2.context).await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An event's message can carry an image reference with a login (`Pulling image "user:secret@registry/app:1"`): the login goes there
+    /// as it does in `image`; a digest isn't one.
+    #[test]
+    fn an_events_message_loses_a_login_in_an_image() {
+        for (said, gone) in [
+            ("Pulling image \"user:s3cr3tlogin@registry.example.com/app:1\"", "s3cr3tlogin"),
+            ("Failed to pull image \"https://u:p4ss@r.example/x\": rpc error", "p4ss"),
+            ("Back-off pulling image \"admin:hunter2@10.0.0.9:5000/team/app@sha256:abcd\"", "hunter2"),
+        ] {
+            let events = serde_json::json!({ "items": [{ "type": "Warning", "reason": "Failed", "message": said, "lastTimestamp": "2026-12-27T00:00:00Z" }] }).to_string();
+            let d = kube_details(KUBE_POD, &probe_uid(), Ok(&events)).unwrap();
+            assert!(!d.contains(gone), "{gone} is shown:\n{d}");
+            assert!(d.contains("image") && d.contains("[left out]"), "{d}");
+        }
+        let events = serde_json::json!({ "items": [{ "type": "Normal", "reason": "Pulled", "message": "Container image \"busybox@sha256:73aaf0\" already present", "lastTimestamp": "2026-12-27T00:00:00Z" }] }).to_string();
+        assert!(kube_details(KUBE_POD, &probe_uid(), Ok(&events)).unwrap().contains("busybox@sha256:73aaf0"), "a digest stays");
     }
 
     /// A pod made again under its name (a StatefulSet's) between the list and the yes is another pod: nothing is done.
