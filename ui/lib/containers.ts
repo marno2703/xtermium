@@ -31,7 +31,7 @@ export type Item = {
 /** `namespace` is the one a Kubernetes list was read in ("" every one). */
 export type Listed = { items: Item[]; actionable: boolean[]; context: string; namespace: string; said: string };
 /** What the context picker offers: the kubeconfig's contexts and the one in use. */
-export type Choices = { contexts: string[]; current: string };
+export type Choices = { contexts: string[]; current: string; /** Names of contexts that xtermium won't pass to kubectl: not offered. */ skipped: string[] };
 /** What an action is done to (src/containers.rs `Target`). */
 export type Target = { kind: Item["kind"]; name: string; id?: string; container?: string; namespace?: string; elsewhere?: string; owner?: string };
 

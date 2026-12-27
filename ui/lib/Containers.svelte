@@ -373,7 +373,8 @@
   }
   function pickSpace(name: string) {
     spaces = null;
-    void choose({ namespace: name });
+    // The cluster stays the one this list was read in, whatever the context in use becomes meanwhile.
+    void choose({ namespace: name, ...(picked.context === undefined && listed?.context ? { context: listed.context } : {}) });
   }
   const spaceHits = $derived(spaces ? spaces.list.filter((n) => n.includes(spaces!.typed.trim().toLowerCase())) : []);
   const where = $derived(kind?.engine === "kubernetes" ? "" : listed?.context ? (kind?.engine === "podman" ? _("connection: {context}", { context: listed.context }) : _("context: {context}", { context: listed.context })) : "");
@@ -522,6 +523,7 @@
     {:else}
       <button disabled>{_("The kubeconfig has no contexts.")}</button>
     {/each}
+    {#if cs.skipped.length}<button class="sep" disabled title={cs.skipped.join("\n")}>{_("{n} contexts have a name xtermium won't pass to kubectl, so they aren't listed.", { n: cs.skipped.length })}</button>{/if}
   </div>
 {/if}
 
@@ -539,7 +541,7 @@
       placeholder={_("Search or type a namespace")}
       aria-label={_("Search or type a namespace")}
       spellcheck="false"
-      onkeydown={(e) => e.key === "Enter" && (e.preventDefault(), spaces && pickSpace(spaceHits[0] ?? spaces.typed.trim()))}
+      onkeydown={(e) => e.key === "Enter" && (e.preventDefault(), spaces?.typed.trim() && pickSpace(spaceHits[0] ?? spaces.typed.trim()))}
       {@attach (el) => el.focus()}
     />
     <div class="choices" role="group" aria-label={_("Namespaces")}>
@@ -618,6 +620,8 @@
     gap: 3px;
   }
   .pick .val {
+    /* a context's name is what a program printed: it reads in its own order beside the words of the interface */
+    unicode-bidi: isolate;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -633,6 +637,7 @@
   .choices {
     display: flex;
     flex-direction: column;
+    align-items: flex-start;
     gap: 2px;
     max-height: 233px;
     overflow-y: auto;

@@ -524,4 +524,11 @@ commands (2026-12-26 and 2026-12-27).
 - Settings › Appearance's "Spacing" at 0 and a display scaled above 100% for the list and its dialogs.
 - Every container string is machine-translated in the 12 languages, and the Arabic list was seen only on the
   Kubernetes place's own page; no native speaker has read any of it.
+- An SSH session to the API server's own host doesn't get the rule of a Kubernetes session nobody has opened yet: the
+  guard never starts a program, so a cluster's address is known only after its place's tab has listed (or a tool's call
+  read it). Until then a Kubernetes place takes the strictest rule of any session, and a saved Kubernetes session whose
+  address isn't known holds its rule for every Kubernetes place, but not for a host that isn't one.
+- A pod's Details through a real cluster with a failing probe and an environment value of several lines were seen on
+  k3s 1.36 only; events that a restricted account may not read say so and still show the pod (a fake program, not a
+  real refusal).
 

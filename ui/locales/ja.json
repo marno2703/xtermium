@@ -1901,5 +1901,6 @@
   "Asked from the pod {name}.": "ポッド {name} から要求されました。",
   "Pod or owner": "ポッドまたは所有者",
   "Container in it": "その中のコンテナ",
-  "the only one": "1つだけの場合"
+  "the only one": "1つだけの場合",
+  "{n} contexts have a name xtermium won't pass to kubectl, so they aren't listed.": "{n} 件のコンテキストは、xtermium が kubectl に渡さない名前のため、一覧にありません。"
 }

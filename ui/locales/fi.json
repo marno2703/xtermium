@@ -1901,5 +1901,6 @@
   "Asked from the pod {name}.": "Pyydetty podista {name}.",
   "Pod or owner": "Pod tai omistaja",
   "Container in it": "Kontti siinä",
-  "the only one": "ainoa"
+  "the only one": "ainoa",
+  "{n} contexts have a name xtermium won't pass to kubectl, so they aren't listed.": "{n} kontekstin nimeä xtermium ei välitä kubectl:lle, joten niitä ei luetella."
 }

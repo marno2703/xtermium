@@ -1901,5 +1901,6 @@
   "Asked from the pod {name}.": "طُلب من الحاضنة {name}.",
   "Pod or owner": "الحاضنة أو مالكها",
   "Container in it": "الحاوية فيها",
-  "the only one": "الوحيدة"
+  "the only one": "الوحيدة",
+  "{n} contexts have a name xtermium won't pass to kubectl, so they aren't listed.": "{n} سياقات لها اسم لن ينقله xtermium إلى kubectl، لذا لا تظهر في القائمة."
 }

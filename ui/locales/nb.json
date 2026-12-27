@@ -1901,5 +1901,6 @@
   "Asked from the pod {name}.": "Bedt om fra poden {name}.",
   "Pod or owner": "Pod eller eier",
   "Container in it": "Container i den",
-  "the only one": "den eneste"
+  "the only one": "den eneste",
+  "{n} contexts have a name xtermium won't pass to kubectl, so they aren't listed.": "{n} kontekster har et navn xtermium ikke sender videre til kubectl, så de står ikke i listen."
 }

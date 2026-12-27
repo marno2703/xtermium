@@ -1901,5 +1901,6 @@
   "Asked from the pod {name}.": "पॉड {name} से माँगा गया।",
   "Pod or owner": "पॉड या स्वामी",
   "Container in it": "उसमें कंटेनर",
-  "the only one": "इकलौता"
+  "the only one": "इकलौता",
+  "{n} contexts have a name xtermium won't pass to kubectl, so they aren't listed.": "{n} संदर्भों के नाम को xtermium kubectl को नहीं देता, इसलिए वे सूची में नहीं हैं।"
 }

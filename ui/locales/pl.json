@@ -1901,5 +1901,6 @@
   "Asked from the pod {name}.": "Zażądano z poda {name}.",
   "Pod or owner": "Pod lub właściciel",
   "Container in it": "Kontener w nim",
-  "the only one": "jedyny"
+  "the only one": "jedyny",
+  "{n} contexts have a name xtermium won't pass to kubectl, so they aren't listed.": "{n} kontekstów ma nazwę, której xtermium nie przekazuje do kubectl, więc nie ma ich na liście."
 }

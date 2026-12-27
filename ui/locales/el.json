@@ -1901,5 +1901,6 @@
   "Asked from the pod {name}.": "Ζητήθηκε από το pod {name}.",
   "Pod or owner": "Pod ή ιδιοκτήτης",
   "Container in it": "Container μέσα σε αυτό",
-  "the only one": "το μοναδικό"
+  "the only one": "το μοναδικό",
+  "{n} contexts have a name xtermium won't pass to kubectl, so they aren't listed.": "{n} περιβάλλοντα έχουν όνομα που το xtermium δεν περνά στο kubectl, γι' αυτό δεν εμφανίζονται."
 }

@@ -1901,5 +1901,6 @@
   "Asked from the pod {name}.": "由 Pod {name} 发起。",
   "Pod or owner": "Pod 或所有者",
   "Container in it": "其中的容器",
-  "the only one": "唯一的那个"
+  "the only one": "唯一的那个",
+  "{n} contexts have a name xtermium won't pass to kubectl, so they aren't listed.": "有 {n} 个上下文的名称 xtermium 不会传给 kubectl，因此没有列出。"
 }
