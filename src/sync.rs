@@ -644,7 +644,8 @@ impl Device {
             && k.ssh.is_empty()
             && k.ca.is_empty()
             && k.rdp.is_empty()
-            && k.https.is_empty())
+            && k.https.is_empty()
+            && k.ftp.is_empty())
     }
 }
 

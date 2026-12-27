@@ -182,6 +182,11 @@ pub fn holds(label: &str, ids: Vec<u32>) {
     KNOWN.lock().unwrap().tabs.insert(label.into(), ids);
 }
 
+/// The tabs the windows have (`only`: that one's), by label and id, as each window reported them (`holds`).
+pub fn tabs_in(only: Option<&str>) -> Vec<(String, Vec<u32>)> {
+    KNOWN.lock().unwrap().tabs.iter().filter(|(l, _)| only.is_none_or(|o| o == l.as_str())).map(|(l, ids)| (l.clone(), ids.clone())).collect()
+}
+
 /// The window a tab is in; None with only one window, where it goes without saying.
 pub fn holder(h: &AppHandle, id: u32) -> Option<String> {
     if shown(h).len() < 2 {
@@ -270,6 +275,8 @@ pub fn watch(w: &WebviewWindow) {
         }
         WindowEvent::CloseRequested { api, .. } => {
             let keep = h.state::<App>().settings.lock().unwrap().keep_running;
+            // (Asked before the lock below is taken: it looks at the windows' tabs.)
+            let working = crate::working_in(&h, Some(&label)).is_some();
             // Those whose page is up first; one still loading can take the tabs too (`take` waits for it).
             let ready: Vec<String> = able(&h).into_iter().filter(|l| *l != label).collect();
             let mut windows = if ready.is_empty() { shown(&h) } else { ready };
@@ -289,8 +296,9 @@ pub fn watch(w: &WebviewWindow) {
                 }
                 let does = closing(&label, &windows, &k.used, &k.lead, keep, k.ready.contains(&label));
                 // Its editor tabs with unsaved changes wouldn't outlive this (a hidden window keeps
-                // them): the window asks first, and closes again once that is answered.
-                if matches!(does, Closing::HandOver(_) | Closing::Quit) && crate::unsaved_in(&h, Some(&label)).is_some() {
+                // them), nor would its transfers if this quits xtermium (they go on in whatever window
+                // takes its tabs): the window asks first, and closes again once that is answered.
+                if matches!(does, Closing::HandOver(_) | Closing::Quit) && (crate::unsaved_in(&h, Some(&label)).is_some() || (working && matches!(does, Closing::Quit))) {
                     drop(k);
                     api.prevent_close();
                     let _ = h.emit_to(&label, "unsaved-close", json!({ "exit": false }));

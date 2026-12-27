@@ -571,7 +571,9 @@ fn log_path(template: &str, session: &Session, now: chrono::DateTime<chrono::Loc
     let host = match &session.kind {
         Kind::Ssh(s) => s.target.host.clone(),
         Kind::Rdp { host, .. } | Kind::Telnet { host, .. } | Kind::Winrm { host, .. } | Kind::Vnc { host, .. } | Kind::Kvm { host, .. } => host.clone(),
-        _ => "local".into(),
+        Kind::Shell { .. } | Kind::Serial { .. } | Kind::Agent { .. } | Kind::Browser { .. } | Kind::File { .. } => "local".into(),
+        // A Files tab has no terminal, so it never writes a log.
+        Kind::Files { .. } => unreachable!("a Files tab has no log"),
     };
     // A value never adds a level, but the folder's own.
     let one = |s: &str| crate::clean::file_name(s);
@@ -667,6 +669,7 @@ fn target(k: &Kind) -> String {
         Kind::Rdp { host, .. } => host.clone(),
         Kind::Browser { url, .. } => url.clone(),
         Kind::File { path, .. } => path.clone(),
+        Kind::Files { target, .. } => format!("files {}", target.label()),
         Kind::Telnet { host, port } => format!("telnet {host}:{port}"),
         Kind::Winrm { host, port, .. } => format!("winrm {host}:{port}"),
         Kind::Vnc { host, port, .. } => format!("vnc {host}:{port}"),
@@ -1287,8 +1290,8 @@ impl Tab {
                     done(r)
                 });
             }
-            Kind::Rdp { .. } | Kind::Vnc { .. } | Kind::Browser { .. } | Kind::Kvm { .. } | Kind::File { .. } => {
-                unreachable!("remote desktops are rdp::RdpTab, vnc::VncTab; websites and consoles are web.rs views; a file is the page's own (TextFile.svelte)")
+            Kind::Rdp { .. } | Kind::Vnc { .. } | Kind::Browser { .. } | Kind::Kvm { .. } | Kind::File { .. } | Kind::Files { .. } => {
+                unreachable!("remote desktops are rdp::RdpTab, vnc::VncTab; websites and consoles are web.rs views; a file is the page's own (TextFile.svelte), and so is a Files tab")
             }
         }
     }

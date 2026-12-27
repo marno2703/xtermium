@@ -453,6 +453,13 @@
         "canonical": "#d8d2bc",
         "light": "#6f6a55",
         "purpose": "Local and server files in an editor tab."
+      },
+      "k-files": {
+        "role": "secondary",
+        "displayName": "Fern",
+        "canonical": "#78c26e",
+        "light": "#3f7f2f",
+        "purpose": "Files sessions, the two-column file manager."
       }
     },
     "typographyMeta": {
