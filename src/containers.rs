@@ -28,6 +28,12 @@ pub enum Action {
     Stop,
     Restart,
     Details,
+    /// Docker's own account of this node (`info`): whether it is a Swarm's manager.
+    Info,
+    /// The Swarm's services, asked of a manager.
+    Services,
+    /// The tasks of these services (every one's, in one program).
+    Tasks(Vec<String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -47,9 +53,14 @@ pub struct Target {
     pub container: String,
     #[serde(default)]
     pub namespace: String,
-    /// The container's own id, as the list gave it: acting goes by it when it is here.
+    /// The container's own id, as the list gave it: acting goes by it when it is here. For a Swarm
+    /// service, the service's; for a task, its container's.
     #[serde(default)]
     pub id: String,
+    /// A Swarm task that runs on another node: that node's name ("" for one that runs on this node, and for
+    /// everything that isn't a task). Such a task has no shell or logs here.
+    #[serde(default)]
+    pub elsewhere: String,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -131,13 +142,27 @@ fn container_id(id: &str) -> Result<&str, String> {
     }
 }
 
-/// Docker's context names: `[A-Za-z0-9][A-Za-z0-9_.+-]*`, so never an option.
+/// Docker's context names: `[A-Za-z0-9][A-Za-z0-9_.+-]*`, so never an option. Podman's connections are
+/// held to the same rule (a name outside it is refused, not passed).
 pub fn context(c: &str) -> Result<(), String> {
+    named_context(c, "context", "Docker context's")
+}
+
+fn named_context(c: &str, word: &str, whose: &str) -> Result<(), String> {
     let mut chars = c.chars();
     if chars.next().is_some_and(|c| c.is_ascii_alphanumeric()) && chars.all(|c| c.is_ascii_alphanumeric() || "_.+-".contains(c)) {
         Ok(())
     } else {
-        Err(format!("the context \"{}\" isn't a Docker context's name", shown(&cut(c, 64), false)))
+        Err(format!("the {word} \"{}\" isn't a {whose} name", shown(&cut(c, 64), false)))
+    }
+}
+
+/// A Swarm service's id as `service ls` gives it: 12 (as listed) to 25 (as inspected) lower case letters and digits.
+fn service_id(id: &str) -> Result<&str, String> {
+    if (12..=25).contains(&id.len()) && id.chars().all(|c| matches!(c, '0'..='9' | 'a'..='z')) {
+        Ok(id)
+    } else {
+        Err(format!("the service id \"{}\" isn't one a list gives", shown(&cut(id, 64), false)))
     }
 }
 
@@ -157,50 +182,102 @@ fn shell_words(shell: &str) -> Result<Vec<String>, String> {
 
 /// The words of a program and its arguments for `action`. A name goes in only through `named`.
 pub fn argv(place: &Place, action: &Action, target: Option<&Target>) -> Result<Vec<String>, String> {
-    if place.engine != Engine::Docker {
+    if place.engine == Engine::Kubernetes {
         return Err("not yet".into());
     }
+    let podman = place.engine == Engine::Podman;
     let mut out = if place.program.is_empty() { program_words(place.engine, "") } else { place.program.clone() };
     if out[0].is_empty() {
-        return Err("the program is empty: name it in the session, or leave it blank for docker".into());
+        return Err(format!("the program is empty: name it in the session, or leave it blank for {}", name_of(place.engine)));
     }
     if out[0].starts_with('-') || out.iter().any(|w| w.chars().any(char::is_control)) {
         return Err(format!("the program \"{}\" can't be used", shown(&cut(&out.join(" "), 64), false)));
     }
     let words = |rest: &[&str]| rest.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     if matches!(action, Action::Context) {
-        out.extend(words(&["context", "show"]));
+        out.extend(if podman { words(&["system", "connection", "list", "--format", "json"]) } else { words(&["context", "show"]) });
         return Ok(out);
     }
     if !place.context.is_empty() {
-        context(&place.context)?;
-        out.extend(["--context".into(), place.context.clone()]);
+        if podman {
+            named_context(&place.context, "connection", "Podman connection's")?;
+            out.extend(["--connection".into(), place.context.clone()]);
+        } else {
+            context(&place.context)?;
+            out.extend(["--context".into(), place.context.clone()]);
+        }
     }
     let t = match action {
         Action::List => {
-            out.extend(words(&["ps", "-a", "--no-trunc", "--format", "json"]));
+            out.extend(if podman { words(&["ps", "-a", "--pod", "--format", "json"]) } else { words(&["ps", "-a", "--no-trunc", "--format", "json"]) });
+            return Ok(out);
+        }
+        Action::Info | Action::Services | Action::Tasks(_) if podman => return Err("Swarm is Docker's: Podman has no services".into()),
+        Action::Info => {
+            out.extend(words(&["info", "--format", "json"]));
+            return Ok(out);
+        }
+        Action::Services => {
+            out.extend(words(&["service", "ls", "--format", "json"]));
+            return Ok(out);
+        }
+        Action::Tasks(services) => {
+            out.extend(words(&["service", "ps", "--no-trunc", "--filter", "desired-state=running", "--format", "json"]));
+            for s in services {
+                out.push(named(s)?.to_string());
+            }
             return Ok(out);
         }
         _ => target.ok_or("no container was chosen")?,
     };
-    if t.kind != ItemKind::Container {
-        return Err("not yet".into()); // Swarm services and tasks come with Podman and Swarm
-    }
     let name = named(&t.name)?;
-    // The container's own id when the list gave it: Docker takes a name, or the start of an id, for the
-    // same word, so only the id says which container was meant.
-    let name = if t.id.is_empty() { name } else { container_id(&t.id)? };
-    match action {
-        Action::List | Action::Context => {}
-        Action::Shell { shell } => {
-            out.extend(words(&["exec", "-it", name]));
-            out.extend(shell_words(shell)?);
+    match t.kind {
+        ItemKind::Container => {
+            // The container's own id when the list gave it: Docker takes a name, or the start of an id, for the
+            // same word, so only the id says which container was meant.
+            let name = if t.id.is_empty() { name } else { container_id(&t.id)? };
+            match action {
+                Action::Shell { shell } => {
+                    out.extend(words(&["exec", "-it", name]));
+                    out.extend(shell_words(shell)?);
+                }
+                Action::Logs => out.extend(words(&["logs", "-f", "--tail", "500", name])),
+                Action::Start => out.extend(words(&["start", name])),
+                Action::Stop => out.extend(words(&["stop", name])),
+                Action::Restart => out.extend(words(&["restart", name])),
+                Action::Details => out.extend(words(&["inspect", "--type", "container", name])),
+                _ => return Err("not something to do to a container".into()),
+            }
         }
-        Action::Logs => out.extend(words(&["logs", "-f", "--tail", "500", name])),
-        Action::Start => out.extend(words(&["start", name])),
-        Action::Stop => out.extend(words(&["stop", name])),
-        Action::Restart => out.extend(words(&["restart", name])),
-        Action::Details => out.extend(words(&["inspect", "--type", "container", name])),
+        ItemKind::Service if !podman => {
+            let who = if t.id.is_empty() { name } else { service_id(&t.id)? };
+            match action {
+                Action::Logs => out.extend(words(&["service", "logs", "-f", "--tail", "500", who])),
+                Action::Details => out.extend(words(&["service", "inspect", who])),
+                Action::Shell { .. } => return Err("A service has no shell. Open one in one of its tasks.".into()),
+                _ => return Err("Swarm runs a service's tasks: start, stop or scale a service with docker service commands, not from here.".into()),
+            }
+        }
+        // A task is its container on the node it runs on, named `<service>.<slot>.<task id>`.
+        ItemKind::Task if !podman => {
+            let (for_what, shell) = match action {
+                Action::Shell { shell } => ("a shell", Some(shell)),
+                Action::Logs => ("its logs", None),
+                _ => return Err("Swarm starts and stops a task by itself: change its service with docker service commands, not from here.".into()),
+            };
+            if !t.elsewhere.is_empty() {
+                return Err(format!("It runs on {}. Open a place on that node for {for_what}.", shown(&cut(&t.elsewhere, 64), false)));
+            }
+            let name = if t.id.is_empty() { name } else { container_id(&t.id)? };
+            match shell {
+                Some(shell) => {
+                    out.extend(words(&["exec", "-it", name]));
+                    out.extend(shell_words(shell)?);
+                }
+                None => out.extend(words(&["logs", "-f", "--tail", "500", name])),
+            }
+        }
+        _ => return Err("not yet".into()),
     }
     Ok(out)
 }
@@ -270,28 +347,119 @@ fn field(v: &serde_json::Value, key: &str) -> String {
     shown(&cut(v.get(key).and_then(|x| x.as_str()).unwrap_or(""), MAX_FIELD), false)
 }
 
-/// One `docker ps --format json` line, if it is a container.
-fn container(v: &serde_json::Value) -> Option<Item> {
-    let name = v.get("Names")?.as_str()?.split(',').next().unwrap_or("");
-    if name.is_empty() {
-        return None;
-    }
-    let state = field(v, "Status");
-    Some(Item {
-        kind: ItemKind::Container,
-        id: field(v, "ID"),
+/// An item of the common shape, every text bounded and shown as text.
+fn item(kind: ItemKind, id: String, name: &str, image: String, state: String, running: bool, ports: String) -> Item {
+    Item {
+        kind,
+        id,
         name: shown(&cut(name, MAX_FIELD), false),
-        group: String::new(), // Compose's project label isn't read: compose isn't in this version
-        image: field(v, "Image"),
-        state: if state.is_empty() { field(v, "State") } else { state },
-        running: v.get("State").and_then(|x| x.as_str()) == Some("running"),
-        ports: shown(&cut(&ports(v.get("Ports").and_then(|x| x.as_str()).unwrap_or("")), MAX_FIELD), false),
+        group: String::new(),
+        image,
+        state,
+        running,
+        ports: shown(&cut(&ports, MAX_FIELD), false),
         node: String::new(),
         here: true,
         containers: vec![],
         namespace: String::new(),
         restarts: 0,
-    })
+    }
+}
+
+/// One `docker ps --format json` line, if it is a container. (The line of a container that isn't listed
+/// at all, as a pod's infra, is `Some(None)` in Podman's.)
+fn container(v: &serde_json::Value) -> Option<Option<Item>> {
+    let name = v.get("Names")?.as_str()?.split(',').next().unwrap_or("");
+    if name.is_empty() {
+        return None;
+    }
+    let state = field(v, "Status");
+    // Compose's project label isn't read: compose isn't in this version
+    Some(Some(item(
+        ItemKind::Container,
+        field(v, "ID"),
+        name,
+        field(v, "Image"),
+        if state.is_empty() { field(v, "State") } else { state },
+        v.get("State").and_then(|x| x.as_str()) == Some("running"),
+        ports(v.get("Ports").and_then(|x| x.as_str()).unwrap_or("")),
+    )))
+}
+
+/// Podman's ports are objects (`host_ip`, `host_port`, `container_port`, `range`, `protocol`): written as
+/// Docker prints them and read by `ports`.
+fn podman_ports(v: &serde_json::Value) -> String {
+    let n = |p: &serde_json::Value, k: &str| p.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+    let span = |first: u64, range: u64| if range > 1 { format!("{first}-{}", first + range - 1) } else { first.to_string() };
+    let one = |p: &serde_json::Value| {
+        let (host, cont, range) = (n(p, "host_port"), n(p, "container_port"), n(p, "range").max(1));
+        let proto = p.get("protocol").and_then(|x| x.as_str()).filter(|x| !x.is_empty()).unwrap_or("tcp");
+        let ip = p.get("host_ip").and_then(|x| x.as_str()).unwrap_or("");
+        match (host, cont) {
+            (_, 0) => String::new(),
+            (0, c) => format!("{}/{proto}", span(c, range)),
+            (h, c) => format!("{ip}:{}->{}/{proto}", span(h, range), span(c, range)),
+        }
+    };
+    let all: Vec<String> = v.get("Ports").and_then(|p| p.as_array()).map(|a| a.iter().map(one).filter(|s| !s.is_empty()).collect()).unwrap_or_default();
+    ports(&all.join(", "))
+}
+
+/// One container of `podman ps -a --pod --format json`. A pod's infra container is Podman's own (it holds the
+/// pod's network and its published ports, which show on the pod's containers as well): left out.
+fn podman_container(v: &serde_json::Value) -> Option<Option<Item>> {
+    let name = v.get("Names")?.as_array()?.first()?.as_str().filter(|n| !n.is_empty())?;
+    if v.get("IsInfra").and_then(|x| x.as_bool()) == Some(true) {
+        return Some(None);
+    }
+    let state = field(v, "Status");
+    let mut i = item(
+        ItemKind::Container,
+        field(v, "Id"),
+        name,
+        field(v, "Image"),
+        if state.is_empty() { field(v, "State") } else { state },
+        v.get("State").and_then(|x| x.as_str()) == Some("running"),
+        podman_ports(v),
+    );
+    i.group = field(v, "PodName");
+    Some(Some(i))
+}
+
+/// One `docker service ls --format json` line: `3/3` is "3 of 3 replicas".
+fn service(v: &serde_json::Value) -> Option<Option<Item>> {
+    let name = v.get("Name")?.as_str().filter(|n| !n.is_empty())?;
+    let replicas = field(v, "Replicas");
+    let head = replicas.split_once(' ').map_or(replicas.as_str(), |(h, _)| h);
+    let (state, running) = match head.split_once('/').and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))) {
+        Some((up, want)) => {
+            let rest = replicas.split_once(' ').map_or(String::new(), |(_, r)| format!(" {r}"));
+            (format!("{up} of {want} replicas{rest}"), up == want && want > 0)
+        }
+        None => (replicas, false),
+    };
+    Some(Some(item(ItemKind::Service, field(v, "ID"), name, field(v, "Image"), state, running, ports(v.get("Ports").and_then(|x| x.as_str()).unwrap_or("")))))
+}
+
+/// One `docker service ps --format json` line. The task is its container's name, `<service>.<slot>.<task id>`; it is
+/// on `node` when that is the node it was given.
+fn task(v: &serde_json::Value, node: &str) -> Option<Option<Item>> {
+    let (name, id) = (v.get("Name")?.as_str().filter(|n| !n.is_empty())?, v.get("ID")?.as_str().filter(|n| !n.is_empty())?);
+    let (state, error) = (field(v, "CurrentState"), field(v, "Error"));
+    let on = field(v, "Node");
+    let mut i = item(
+        ItemKind::Task,
+        String::new(),
+        &format!("{name}.{id}"),
+        field(v, "Image").split('@').next().unwrap_or_default().to_string(),
+        if error.is_empty() { state.clone() } else { format!("{state}: {error}") },
+        state.starts_with("Running"),
+        String::new(),
+    );
+    i.group = shown(&cut(name.rsplit_once('.').map_or(name, |(s, _)| s), MAX_FIELD), false);
+    i.here = !on.is_empty() && on == node;
+    i.node = on;
+    Some(Some(i))
 }
 
 /// A program's own words: standard error, else standard output, trimmed, bounded, with what
@@ -335,11 +503,44 @@ fn name_of(engine: Engine) -> &'static str {
 ///   of docker's list couldn't be read"). When no line is one, that is the error: `err`'s words,
 ///   else that the program answered with something that isn't a list.
 /// - More than 4 MiB of output isn't read.
+///
+/// Docker's list is a JSON document for each line, Podman's one array.
 pub fn read(engine: Engine, out: &[u8], err: &[u8], code: u32) -> Result<(Vec<Item>, String), String> {
-    if engine != Engine::Docker {
-        return Err("not yet".into());
+    match engine {
+        Engine::Docker => read_with("docker", "docker's list", out, err, code, false, &container),
+        Engine::Podman => read_with("podman", "podman's list", out, err, code, true, &podman_container),
+        Engine::Kubernetes => Err("not yet".into()),
     }
-    let name = name_of(engine);
+}
+
+/// A Swarm manager's services (`service ls --format json`), by the rules of `read`.
+pub fn read_services(out: &[u8], err: &[u8], code: u32) -> Result<(Vec<Item>, String), String> {
+    read_with("docker", "docker's service list", out, err, code, false, &service)
+}
+
+/// The tasks of those services (`service ps`), by the rules of `read`. A task is the container of the same name on its
+/// node: when it runs on `node` (this one) it takes that container's id, and the container is taken out of
+/// `containers`, so it is shown once, as the task. Nothing is taken out when the tasks can't be read.
+pub fn read_tasks(out: &[u8], err: &[u8], code: u32, node: &str, containers: &mut Vec<Item>) -> Result<(Vec<Item>, String), String> {
+    let (mut tasks, said) = read_with("docker", "docker's task list", out, err, code, false, &|v| task(v, node))?;
+    for t in &mut tasks {
+        if let Some(at) = containers.iter().position(|c| c.kind == ItemKind::Container && c.name == t.name) {
+            let c = containers.remove(at);
+            (t.id, t.here) = (c.id, true);
+        }
+    }
+    Ok((tasks, said))
+}
+
+fn read_with(
+    name: &str,
+    what: &str,
+    out: &[u8],
+    err: &[u8],
+    code: u32,
+    array: bool,
+    parse: &dyn Fn(&serde_json::Value) -> Option<Option<Item>>,
+) -> Result<(Vec<Item>, String), String> {
     if code != 0 {
         return Err(failure(name, code, out, err));
     }
@@ -347,30 +548,73 @@ pub fn read(engine: Engine, out: &[u8], err: &[u8], code: u32) -> Result<(Vec<It
         return Err(format!("{name} answered with a list too long to read (over 4 MiB)"));
     }
     let text = String::from_utf8_lossy(out);
+    let warning = words_of(err, b"");
+    let isnt = |first: &str| warning.clone().unwrap_or_else(|| format!("{name} answered with something that isn't a list: {}", shown(&cut(first, 200), false)));
+    // what was said, one for each entry: the entry (None when it didn't read as JSON) and how it was said
+    let entries: Vec<(Option<serde_json::Value>, String)> = if array {
+        match text.trim() {
+            "" => vec![],
+            t => match serde_json::from_str::<serde_json::Value>(t) {
+                Ok(serde_json::Value::Array(a)) => a.into_iter().map(|v| (Some(v.clone()), v.to_string())).collect(),
+                _ => return Err(isnt(t)),
+            },
+        }
+    } else {
+        text.lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| (serde_json::from_str(l).ok(), l.to_string())).collect()
+    };
     let mut items = vec![];
-    let (mut unread, mut first): (usize, Option<&str>) = (0, None);
-    for l in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        match serde_json::from_str::<serde_json::Value>(l).ok().as_ref().and_then(container) {
-            Some(i) => items.push(i),
+    let (mut unread, mut first): (usize, Option<String>) = (0, None);
+    for (v, raw) in entries {
+        match v.as_ref().and_then(parse) {
+            Some(Some(i)) => items.push(i),
+            Some(None) => {}
             None => {
                 unread += 1;
-                first = first.or(Some(l));
+                first = first.or(Some(raw));
             }
         }
     }
-    let warning = words_of(err, b"");
     if items.is_empty()
         && let Some(l) = first
     {
-        return Err(warning.unwrap_or_else(|| format!("{name} answered with something that isn't a list: {}", shown(&cut(l, 200), false))));
+        return Err(isnt(&l));
     }
-    items.sort_by_key(|i| !i.running); // stable: running first, Docker's order within
+    items.sort_by_key(|i| !i.running); // stable: running first, the program's order within
     let mut said = vec![];
     said.extend(warning);
     if unread > 0 {
-        said.push(format!("{unread} line{} of {name}'s list couldn't be read", if unread == 1 { "" } else { "s" }));
+        said.push(format!("{unread} line{} of {what} couldn't be read", if unread == 1 { "" } else { "s" }));
     }
     Ok((items, said.join("\n")))
+}
+
+/// Whether this node is a Swarm manager, from `docker info --format json`: its own name when it is (what the
+/// tasks that run on it name as their node), nothing for a worker, for a node in no Swarm and for what isn't an answer.
+pub fn swarm_of(info: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(info).ok()?;
+    let s = v.get("Swarm")?;
+    (s.get("LocalNodeState").and_then(|x| x.as_str()) == Some("active") && s.get("ControlAvailable").and_then(|x| x.as_bool()) == Some(true)).then(|| field(&v, "Name"))
+}
+
+/// The connection Podman uses when none is named (`podman system connection list --format json`): its name, or ""
+/// when none is the default, where Podman uses its own local socket and nothing is passed.
+pub fn connection_of(out: &[u8], err: &[u8], code: u32) -> Result<String, String> {
+    let said = |why: String| format!("couldn't tell which connection podman uses: {why}");
+    if code != 0 {
+        return Err(said(failure("podman", code, out, err)));
+    }
+    let text = String::from_utf8_lossy(out);
+    if text.trim().is_empty() {
+        return Ok(String::new());
+    }
+    let Ok(serde_json::Value::Array(all)) = serde_json::from_str::<serde_json::Value>(text.trim()) else {
+        return Err(said(format!("it answered \"{}\"", shown(&cut(text.trim(), 64), false))));
+    };
+    let Some(name) = all.iter().find(|c| c.get("Default").and_then(|d| d.as_bool()) == Some(true)).map(|c| c.get("Name").and_then(|n| n.as_str()).unwrap_or("")) else {
+        return Ok(String::new());
+    };
+    named_context(name, "connection", "Podman connection's").map_err(said)?;
+    Ok(name.into())
 }
 
 /// What the program printed so far, when it stopped at a question: its last line has no line
@@ -467,9 +711,10 @@ fn says_gone(printed: &str, name: &str) -> bool {
     said == format!("no such container: {name}") || said == format!("no container with name or id \"{name}\" found: no such container")
 }
 
-/// `code` is the program's exit code when it is known: the engine ends with 1 for a container that isn't there.
+/// `code` is the program's exit code when it is known: the engine ends with 1 (Docker) or 125 (Podman) for a container that isn't there.
 pub fn ending(pin: &Pinned, failed: bool, code: Option<u32>, printed: &str) -> Ending {
-    if failed && code == Some(1) && says_gone(printed, &pin.name) {
+    // Docker ends with 1 for a container that isn't there, Podman with 125 (checked on Podman 6).
+    if failed && matches!(code, Some(1 | 125)) && says_gone(printed, &pin.name) {
         return Ending { said: format!("There is no container named {} on {}.", pin.name, pin.place), ended: false, refused: true };
     }
     // Logs end when the container does: nobody left them, so the tab stays to be read.
@@ -495,7 +740,12 @@ pub fn place_of(kind: &Kind) -> Result<(Place, String), String> {
 pub fn pinned(kind: &Kind) -> Result<(Vec<String>, Option<Ssh>, String), String> {
     let Kind::Containers { pin: Some(pin), via, .. } = kind else { return Err("not a pinned container".into()) };
     let (place, shell) = place_of(kind)?;
-    let target = Target { kind: ItemKind::Container, name: pin.name.clone(), container: pin.container.clone(), namespace: place.namespace.clone(), id: String::new() };
+    // A Swarm service is `service/NAME` (no container is named with a slash); a task is its container, by its name.
+    let (kind, name) = match pin.name.strip_prefix("service/") {
+        Some(n) if place.engine == Engine::Docker => (ItemKind::Service, n.to_string()),
+        _ => (ItemKind::Container, pin.name.clone()),
+    };
+    let target = Target { kind, name, container: pin.container.clone(), namespace: place.namespace.clone(), id: String::new(), elsewhere: String::new() };
     let action = match pin.open {
         crate::config::PinOpen::Shell => Action::Shell { shell },
         crate::config::PinOpen::Logs => Action::Logs,
@@ -835,6 +1085,11 @@ pub struct PlaceTab {
     listing: Mutex<Option<(u64, u64, tokio::sync::watch::Receiver<Answer>)>>,
     /// The contexts this tab's own lists resolved: an action in a context of none of them is refused.
     resolved: Mutex<std::collections::HashSet<String>>,
+    /// What `docker info` said of this node's Swarm, in which context and when: the manager's own name, or nothing
+    /// (a worker, no Swarm). A manager stays one until its service list fails; the others are asked again after five
+    /// minutes, at a refresh (`recheck`), and in another context, so the poll adds no program for the many who have no Swarm.
+    swarm: Mutex<Option<(String, std::time::Instant, Option<String>)>>,
+    recheck: std::sync::atomic::AtomicBool,
     /// The saved session this tab was opened for (its id, and the server's id): how a tool finds the
     /// tab that is open for a place rather than starting a second program and connection.
     owner: (String, String),
@@ -854,7 +1109,7 @@ impl Drop for Slot<'_> {
 
 impl PlaceTab {
     pub fn new(place: Place, runner: Runner) -> Self {
-        Self { place, runner, epoch: 0.into(), seq: 0.into(), listing: Mutex::new(None), resolved: Default::default(), owner: Default::default() }
+        Self { place, runner, epoch: 0.into(), seq: 0.into(), listing: Mutex::new(None), resolved: Default::default(), swarm: Default::default(), recheck: false.into(), owner: Default::default() }
     }
 
     /// Says which saved session (`id`, its server's id `on`) this tab is the list of.
@@ -878,6 +1133,12 @@ impl PlaceTab {
     /// Ends the running program and the connection; the tab's asks end with an error.
     pub fn close(&self) {
         self.runner.close();
+    }
+
+    /// `list`, after asking again whether this node is a Swarm manager (a person's refresh).
+    pub async fn list_fresh(&self) -> Result<Listed, String> {
+        self.recheck.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.list().await
     }
 
     /// The place's containers. A second ask while one runs gets its answer.
@@ -914,24 +1175,30 @@ impl PlaceTab {
     /// looked up once here and every action and tab from this list carries it, so a click can't go where
     /// the current one moved to. With DOCKER_HOST set, `docker context show` says `default`, and
     /// `--context default` is that DOCKER_HOST (checked on Docker 29), so the name stays true to where the list went.
+    /// Podman's is its default connection (`system connection list`), or "" when it has none.
     pub async fn context(&self) -> Result<String, String> {
         let place = &self.place;
-        if place.engine != Engine::Docker || !place.context.is_empty() {
+        if place.engine == Engine::Kubernetes || !place.context.is_empty() {
             return Ok(place.context.clone());
         }
         let done = self.runner.go(argv(place, &Action::Context, None)?).await?;
-        let name = String::from_utf8_lossy(&done.out).lines().next().unwrap_or("").trim().to_string();
-        if done.code != 0 || context(&name).is_err() {
-            let program = name_of(place.engine);
-            return Err(format!(
-                "couldn't tell which context {program} uses: {}",
-                if done.code != 0 {
-                    failure(program, done.code, &done.out, &done.err)
-                } else {
-                    format!("it answered \"{}\"", shown(&cut(&name, 64), false))
-                }
-            ));
-        }
+        let program = name_of(place.engine);
+        let name = if place.engine == Engine::Podman {
+            connection_of(&done.out, &done.err, done.code)?
+        } else {
+            let name = String::from_utf8_lossy(&done.out).lines().next().unwrap_or("").trim().to_string();
+            if done.code != 0 || context(&name).is_err() {
+                return Err(format!(
+                    "couldn't tell which context {program} uses: {}",
+                    if done.code != 0 {
+                        failure(program, done.code, &done.out, &done.err)
+                    } else {
+                        format!("it answered \"{}\"", shown(&cut(&name, 64), false))
+                    }
+                ));
+            }
+            name
+        };
         self.resolved.lock().unwrap().insert(name.clone());
         Ok(name)
     }
@@ -940,8 +1207,77 @@ impl PlaceTab {
         let mut place = self.place.clone();
         place.context = self.context().await?;
         let done = self.runner.go(argv(&place, &Action::List, None)?).await?;
-        let (items, said) = read(place.engine, &done.out, &done.err, done.code)?;
+        let (mut items, mut said) = read(place.engine, &done.out, &done.err, done.code)?;
+        if place.engine == Engine::Docker {
+            self.swarm_rows(&place, &mut items, &mut said).await;
+        }
         Ok(Listed { actionable: items.iter().map(Item::actionable).collect(), items, context: place.context, said })
+    }
+
+    /// The manager's own name when this node is a Swarm manager. `info` is asked on the first list, at a refresh, after
+    /// five minutes for a node that isn't one, and again once the service list says it no longer is.
+    async fn manager(&self, place: &Place) -> Option<String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let fresh = self.recheck.swap(false, Relaxed);
+        if let Some((context, at, manager)) = self.swarm.lock().unwrap().as_ref()
+            && *context == place.context
+            && !fresh
+            && (manager.is_some() || at.elapsed() < Duration::from_secs(300))
+        {
+            return manager.clone();
+        }
+        // A program that can't say isn't remembered: it is asked again next time.
+        let done = self.runner.go(argv(place, &Action::Info, None).ok()?).await.ok().filter(|d| d.code == 0)?;
+        let manager = swarm_of(&done.out);
+        *self.swarm.lock().unwrap() = Some((place.context.clone(), std::time::Instant::now(), manager.clone()));
+        manager
+    }
+
+    /// Adds a manager's services, and their tasks under them, to the containers of the list. What fails here is said
+    /// beside the list and never costs it: a worker, or no Swarm, asks for nothing more than `info`.
+    async fn swarm_rows(&self, place: &Place, items: &mut Vec<Item>, said: &mut String) {
+        let Some(node) = self.manager(place).await else { return };
+        let mut note = |text: String| {
+            if !said.is_empty() {
+                said.push('\n');
+            }
+            said.push_str(&text);
+        };
+        let asked = async |action: Action| -> Result<Done, String> {
+            let done = self.runner.go(argv(place, &action, None)?).await?;
+            if done.code != 0 {
+                return Err(failure(name_of(place.engine), done.code, &done.out, &done.err));
+            }
+            Ok(done)
+        };
+        let (services, more) = match asked(Action::Services).await.and_then(|d| read_services(&d.out, &d.err, d.code)) {
+            Ok(r) => r,
+            Err(e) => {
+                // Maybe no longer a manager (it stepped down, or left; the daemon's words differ while it does): what the
+                // node is now is asked at the next list, which costs one program while this keeps failing.
+                *self.swarm.lock().unwrap() = None;
+                note(format!("The services couldn't be listed: {e}"));
+                return;
+            }
+        };
+        if !more.is_empty() {
+            note(more);
+        }
+        let names: Vec<String> = services.iter().filter(|s| s.actionable()).map(|s| s.name.clone()).collect();
+        if !names.is_empty() {
+            match asked(Action::Tasks(names)).await.and_then(|d| read_tasks(&d.out, &d.err, d.code, &node, items)) {
+                Ok((tasks, more)) => {
+                    if !more.is_empty() {
+                        note(more);
+                    }
+                    items.extend(services);
+                    items.extend(tasks);
+                    return;
+                }
+                Err(e) => note(format!("The tasks couldn't be read: {e}")),
+            }
+        }
+        items.extend(services);
     }
 
     /// `start`, `stop`, `restart` (the program's own answer, usually the name) or `details`
@@ -1022,6 +1358,40 @@ pub fn always_asked(action: &str) -> bool {
     matches!(action, "stop" | "restart")
 }
 
+/// The row a tool's name means: `service/NAME` is a Swarm service, any other name a container, or a task by its
+/// container's name (`web.1.<task id>`). A container and a service may share a name, so the prefix tells them apart.
+pub fn find<'a>(items: &'a [Item], name: &str) -> Option<&'a Item> {
+    match name.strip_prefix("service/") {
+        Some(s) if !s.is_empty() => items.iter().find(|i| i.kind == ItemKind::Service && i.name == s),
+        Some(_) => None,
+        None => items.iter().find(|i| matches!(i.kind, ItemKind::Container | ItemKind::Task) && i.name == name),
+    }
+}
+
+/// The name a tool takes `item` by (`find` finds it again).
+pub fn tool_name(i: &Item) -> String {
+    if i.kind == ItemKind::Service { format!("service/{}", i.name) } else { i.name.clone() }
+}
+
+/// What an action is done to: the row as the list gave it.
+pub fn target_of(i: &Item) -> Target {
+    Target { kind: i.kind, name: i.name.clone(), container: String::new(), namespace: i.namespace.clone(), id: i.id.clone(), elsewhere: if i.here { String::new() } else { i.node.clone() } }
+}
+
+/// Whether a tool may do `action` (shell, logs, start, stop or restart) to `item`, by the words of the command that
+/// would run: a refusal is the sentence a person gets, found before anyone is asked.
+pub fn allowed(place: &Place, item: &Item, action: &str) -> Result<(), String> {
+    let a = match action {
+        "shell" => Action::Shell { shell: String::new() },
+        "logs" => Action::Logs,
+        "start" => Action::Start,
+        "stop" => Action::Stop,
+        "restart" => Action::Restart,
+        other => return Err(format!("\"{}\" isn't something a tool does to a container", shown(&cut(other, 32), false))),
+    };
+    argv(place, &a, Some(&target_of(item))).map(|_| ())
+}
+
 /// The answer of `containers`: the list's items without their empty fields, those matching `grep`
 /// (against name, image, state, group and node), the first `limit`; what was left out is counted.
 pub fn answer(l: &Listed, grep: Option<&regex::Regex>, limit: usize) -> serde_json::Value {
@@ -1037,7 +1407,7 @@ pub fn answer(l: &Listed, grep: Option<&regex::Regex>, limit: usize) -> serde_js
         .iter()
         .take(limit)
         .map(|(i, ok)| {
-            let mut v = json!({ "name": i.name, "image": i.image, "state": i.state, "ports": i.ports, "group": i.group, "node": i.node, "namespace": i.namespace, "restarts": (i.restarts > 0).then_some(i.restarts) });
+            let mut v = json!({ "name": tool_name(i), "image": i.image, "state": i.state, "ports": i.ports, "group": i.group, "node": i.node, "namespace": i.namespace, "restarts": (i.restarts > 0).then_some(i.restarts) });
             if i.kind != ItemKind::Container {
                 v["kind"] = json!(i.kind);
             }
@@ -1066,17 +1436,32 @@ fn plain_env(name: &str) -> bool {
 fn harmless_key(key: &str) -> bool {
     matches!(
         key,
-        "Id" | "Created" | "Path" | "Image" | "Name" | "Driver" | "Platform" | "Status" | "StartedAt" | "FinishedAt" | "Hostname" | "Domainname"
+        "Id" | "ID" | "Created" | "Path" | "Image" | "Name" | "Driver" | "Platform" | "Status" | "StartedAt" | "FinishedAt" | "Hostname" | "Domainname"
             | "WorkingDir" | "ResolvConfPath" | "HostnamePath" | "HostsPath" | "LogPath" | "Type" | "Source" | "Destination" | "Mode"
             | "Propagation" | "IPAddress" | "Gateway" | "MacAddress" | "NetworkID" | "EndpointID" | "GlobalIPv6Address" | "IPv6Gateway"
             | "MountLabel" | "ProcessLabel" | "AppArmorProfile" | "NetworkMode" | "RestartPolicy" | "Isolation" | "CgroupnsMode"
             | "IpcMode" | "PidMode" | "UsernsMode" | "UTSMode" | "VolumeDriver" | "Health" | "SandboxKey" | "SandboxID" | "Pid"
+            // Podman's own: what ran it, where it keeps it, what it was made from
+            | "ImageName" | "ImageDigest" | "OCIRuntime" | "OCIConfigPath" | "StaticDir" | "ConmonPidFile" | "PidFile" | "Pod" | "Namespace" | "StopSignal"
+            | "Bridge" | "LinkLocalIPv6Address" | "BoundingCaps" | "EffectiveCaps" | "InheritableCaps" | "PermittedCaps" | "AmbientCaps" | "CgroupManager" | "CgroupMode" | "Cgroups" | "Runtime" | "OciVersion" | "CheckpointedAt" | "RestoredAt"
+            // a Swarm service's own: how it is published, restarted and updated
+            | "Protocol" | "PublishMode" | "Condition" | "FailureAction" | "Order" | "Architecture" | "OS" | "Addr" | "CreatedAt" | "UpdatedAt" | "Target"
     ) || key.starts_with("HostPort") || key == "HostIp"
 }
 
 /// Labels that say what built or grouped the container, and nothing a person types in: kept.
 fn harmless_label(key: &str) -> bool {
     key.starts_with("com.docker.compose.") && !key.ends_with(".config-hash") || key.starts_with("org.opencontainers.image.")
+}
+
+/// Every string in `v` left out.
+fn blank(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::String(s) => *s = "[left out]".into(),
+        serde_json::Value::Array(a) => a.iter_mut().for_each(blank),
+        serde_json::Value::Object(m) => m.values_mut().for_each(blank),
+        _ => {}
+    }
 }
 
 /// Hides what `inspect` can't vouch for in `v`, in place; `key` is the name it was found under,
@@ -1102,6 +1487,8 @@ fn hide(v: &mut serde_json::Value, key: &str, free: bool) {
                 };
             }
         }
+        // A secret's or a config's file name is the name of a secret: nothing of it is kept.
+        Value::Array(a) if matches!(key, "Secrets" | "Configs") && !free => a.iter_mut().for_each(blank),
         Value::Array(a) => a.iter_mut().for_each(|e| hide(e, key, free)),
         Value::Object(m) => {
             let is_free = matches!(key, "Labels" | "Annotations" | "Options" | "DriverOpts" | "Sysctls" | "StorageOpt" | "Tmpfs");
@@ -1126,9 +1513,9 @@ fn hide(v: &mut serde_json::Value, key: &str, free: bool) {
 /// read into a sorted map), and indented by four as Docker does.
 pub fn details(text: &str) -> Result<String, String> {
     use serde::Serialize;
-    let mut v: serde_json::Value = serde_json::from_str(text).map_err(|_| "docker's description couldn't be read as JSON, so it isn't shown")?;
+    let mut v: serde_json::Value = serde_json::from_str(text).map_err(|_| "the engine's description couldn't be read as JSON, so it isn't shown")?;
     if !v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(|x| x.is_object())) {
-        return Err("docker's description isn't the list of objects expected, so it isn't shown".into());
+        return Err("the engine's description isn't the list of objects expected, so it isn't shown".into());
     }
     hide(&mut v, "", false);
     let mut out = vec![];
@@ -1155,7 +1542,7 @@ mod tests {
     }
 
     fn target(name: &str) -> Target {
-        Target { kind: ItemKind::Container, name: name.into(), container: String::new(), namespace: String::new(), id: String::new() }
+        Target { kind: ItemKind::Container, name: name.into(), container: String::new(), namespace: String::new(), id: String::new(), elsewhere: String::new() }
     }
 
     fn v(words: &[&str]) -> Vec<String> {
@@ -1265,12 +1652,12 @@ mod tests {
         }
         // which context is in use is asked of the program itself, with no context of its own
         assert_eq!(line(&place(&["sudo", "docker"], "prod"), &Action::Context, None), v(&["sudo", "docker", "context", "show"]));
-        // an action with no container chosen, and one on a kind Docker lists only in a Swarm
+        // an action with no container chosen, and one on a kind that isn't one (a pod is Kubernetes')
         let p = place(&[], "");
         assert!(argv(&p, &Action::Logs, None).is_err());
-        let mut svc = target("web");
-        svc.kind = ItemKind::Service;
-        assert!(argv(&p, &Action::Logs, Some(&svc)).is_err());
+        let mut pod = target("web");
+        pod.kind = ItemKind::Pod;
+        assert!(argv(&p, &Action::Logs, Some(&pod)).is_err());
     }
 
     #[test]
@@ -1477,13 +1864,437 @@ mod tests {
     }
 
     #[test]
-    fn the_other_engines_come_later() {
-        for e in [Engine::Podman, Engine::Kubernetes] {
-            let mut p = place(&[], "");
-            p.engine = e;
-            assert_eq!(argv(&p, &Action::List, None), Err("not yet".into()));
-            assert_eq!(read(e, b"", b"", 0), Err("not yet".into()));
+    fn kubernetes_comes_later() {
+        let mut p = place(&[], "");
+        p.engine = Engine::Kubernetes;
+        assert_eq!(argv(&p, &Action::List, None), Err("not yet".into()));
+        assert_eq!(read(Engine::Kubernetes, b"", b"", 0), Err("not yet".into()));
+    }
+
+    // ---- Podman and Swarm (task 7)
+
+    const PODMAN_PS: &[u8] = include_bytes!("containers/samples/podman-ps.json");
+    const PODMAN_PODS: &str = include_str!("containers/samples/podman-pods.json");
+    const PODMAN_INSPECT: &str = include_str!("containers/samples/podman-inspect.json");
+    const PODMAN_CONNECTIONS: &[u8] = include_bytes!("containers/samples/podman-connections.json");
+    const INFO_MANAGER: &[u8] = include_bytes!("containers/samples/docker-info-swarm.json");
+    const INFO_WORKER: &[u8] = include_bytes!("containers/samples/docker-info-worker.json");
+    const SERVICES: &[u8] = include_bytes!("containers/samples/docker-service-ls.jsonl");
+    const TASKS: &[u8] = include_bytes!("containers/samples/docker-service-ps.jsonl");
+    const SWARM_PS: &[u8] = include_bytes!("containers/samples/docker-ps-swarm.jsonl");
+    const SERVICE_INSPECT: &str = include_str!("containers/samples/docker-service-inspect.json");
+
+    fn podman(context: &str) -> Place {
+        Place { engine: Engine::Podman, ..place(&[], context) }
+    }
+
+    fn by_name<'a>(items: &'a [Item], name: &str) -> &'a Item {
+        items.iter().find(|i| i.name == name).unwrap_or_else(|| panic!("{name} isn't in {:?}", items.iter().map(|i| &i.name).collect::<Vec<_>>()))
+    }
+
+    #[test]
+    fn podman_list_is_read() {
+        let (items, said) = read(Engine::Podman, PODMAN_PS, b"", 0).unwrap();
+        assert_eq!(said, "");
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        // the pod's infra container is podman's own and is left out: no name of a person's, no shell to open, and its
+        // published ports are shown on the pod's own containers as well
+        assert!(!names.iter().any(|n| n.ends_with("-infra")), "{names:?}");
+        assert_eq!(items.len(), 7, "{names:?}");
+        // the pods are the groups, and the pods the program reports are the same names
+        let pods: serde_json::Value = serde_json::from_str(PODMAN_PODS).unwrap();
+        let pod = pods[0]["Name"].as_str().unwrap();
+        assert_eq!(pod, "shop");
+        for n in ["shop-web", "shop-cache"] {
+            assert_eq!(by_name(&items, n).group, pod, "{n}");
+            assert!(pods[0]["Containers"].as_array().unwrap().iter().any(|c| c["Names"] == n), "{n} is in the pod's own list");
         }
+        for n in ["solo", "done", "made", "napper", "worker"] {
+            assert_eq!(by_name(&items, n).group, "", "{n} is in no pod");
+        }
+        assert_eq!(items.iter().map(|i| i.running).collect::<Vec<_>>(), [true, true, true, true, false, false, false], "running first");
+        let solo = by_name(&items, "solo");
+        assert_eq!((solo.ports.as_str(), solo.image.as_str(), solo.kind), ("18082→80, 5353→53/udp", "docker.io/library/nginx:alpine", ItemKind::Container));
+        assert_eq!(by_name(&items, "shop-web").ports, "18081→80");
+        assert!(solo.id.len() == 64 && solo.id.chars().all(|c| c.is_ascii_hexdigit()) && solo.here && solo.state.starts_with("Up "), "{solo:?}");
+        let worker = by_name(&items, "worker");
+        assert!(!worker.running && worker.state.starts_with("Exited (3)"), "{}", worker.state);
+        assert_eq!(by_name(&items, "made").state, "Created");
+        assert!(items.iter().all(Item::actionable));
+        // paused is written by hand here (the sample's nested Podman can't pause: no cgroups): what is not "running" is not running
+        let l = r#"[{"Id":"abc123abc123","Names":["nap"],"Image":"alpine","State":"paused","Status":"Up 2 minutes (Paused)","PodName":"","IsInfra":false,"Ports":null}]"#;
+        let (nap, _) = read(Engine::Podman, l.as_bytes(), b"", 0).unwrap();
+        assert!(!nap[0].running && nap[0].state.contains("Paused"), "{:?}", nap[0]);
+        // a name the engines wouldn't take is still listed and kept off; a container with no name isn't one
+        let l = r#"[{"Id":"abc123abc123","Names":["web; rm -rf /"],"State":"running"},{"Id":"def","Names":[]},{"Id":"x","Names":["ok"],"State":"running","Ports":[{"host_ip":"","container_port":9000,"host_port":9000,"range":3,"protocol":"tcp"}]}]"#;
+        let (odd, said) = read(Engine::Podman, l.as_bytes(), b"", 0).unwrap();
+        assert!(!by_name(&odd, "web; rm -rf /").actionable() && odd.len() == 2 && said.contains("1 line"), "{said}");
+        assert_eq!(by_name(&odd, "ok").ports, "9000-9002→9000-9002", "a range");
+    }
+
+    #[test]
+    fn podman_says_what_isnt_a_list() {
+        assert_eq!(read(Engine::Podman, b"", b"", 0).unwrap().0.len(), 0);
+        assert_eq!(read(Engine::Podman, b"[]\n", b"", 0).unwrap().0.len(), 0);
+        let e = read(Engine::Podman, b"NAME  IMAGE\nweb  nginx\n", b"", 0).unwrap_err();
+        assert!(e.contains("podman answered with something that isn't a list"), "{e}");
+        let e = read(Engine::Podman, b"", b"Error: cannot connect to Podman socket\n", 125).unwrap_err();
+        assert!(e.contains("cannot connect to Podman socket"), "{e}");
+        let e = read(Engine::Podman, br#"{"Names":["a"]}"#, b"", 0).unwrap_err();
+        assert!(e.contains("isn't a list"), "{e}");
+        // a list with one thing that isn't a container still gives the others, and says so
+        let (items, said) = read(Engine::Podman, br#"[{"Names":["a"],"State":"running","Id":"x"}, 5]"#, b"", 0).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(said.contains("1 line of podman's list couldn't be read"), "{said}");
+    }
+
+    #[test]
+    fn podman_lines() {
+        let t = target("web-1");
+        let by_id = Target { id: "d133d876033b33f348245024fd31f1737c0397ec7b04c304bf0de2f459de6186".into(), ..target("web-1") };
+        for (ctx, head) in [("", v(&["podman"])), ("lab", v(&["podman", "--connection", "lab"]))] {
+            let p = podman(ctx);
+            let with = |rest: &[&str]| [head.clone(), v(rest)].concat();
+            assert_eq!(line(&p, &Action::List, None), with(&["ps", "-a", "--pod", "--format", "json"]));
+            assert_eq!(line(&p, &Action::Logs, Some(&t)), with(&["logs", "-f", "--tail", "500", "web-1"]));
+            assert_eq!(line(&p, &Action::Shell { shell: "/bin/ash".into() }, Some(&t)), with(&["exec", "-it", "web-1", "/bin/ash"]));
+            for (a, w) in [(Action::Start, "start"), (Action::Stop, "stop"), (Action::Restart, "restart")] {
+                assert_eq!(line(&p, &a, Some(&t)), with(&[w, "web-1"]));
+            }
+            assert_eq!(line(&p, &Action::Details, Some(&by_id)).last(), Some(&by_id.id), "by the id, as Docker's");
+            assert_eq!(line(&p, &Action::Details, Some(&t)), with(&["inspect", "--type", "container", "web-1"]));
+        }
+        // which connection is the default is asked of the program, with no connection of its own
+        assert_eq!(line(&podman("lab"), &Action::Context, None), v(&["podman", "system", "connection", "list", "--format", "json"]));
+        // a connection's name is never an option or a word of a command line
+        for bad in ["-H", "--url=ssh://x", "a b", "a\nb", "a;b", "$(id)"] {
+            let e = argv(&podman(bad), &Action::List, None).unwrap_err();
+            assert!(!e.contains('\n') && e.contains("connection"), "{e:?}");
+        }
+        // Swarm is Docker's
+        for a in [Action::Info, Action::Services, Action::Tasks(v(&["web"]))] {
+            assert!(argv(&podman(""), &a, None).is_err());
+        }
+        let mut svc = target("web");
+        svc.kind = ItemKind::Service;
+        assert!(argv(&podman(""), &Action::Logs, Some(&svc)).is_err());
+    }
+
+    #[test]
+    fn podman_connection_is_read() {
+        assert_eq!(connection_of(PODMAN_CONNECTIONS, b"", 0).unwrap(), "lab");
+        // none defined (rootless, local): none is passed
+        assert_eq!(connection_of(b"[]\n", b"", 0).unwrap(), "");
+        assert_eq!(connection_of(b"", b"", 0).unwrap(), "");
+        let two = br#"[{"Name":"a","Default":false},{"Name":"b","Default":true}]"#;
+        assert_eq!(connection_of(two, b"", 0).unwrap(), "b");
+        let none = br#"[{"Name":"a","Default":false}]"#;
+        assert_eq!(connection_of(none, b"", 0).unwrap(), "");
+        for bad in [&b"not json"[..], br#"{"Name":"a"}"#, br#"[{"Name":"-H","Default":true}]"#, br#"[{"Name":"a b","Default":true}]"#] {
+            let e = connection_of(bad, b"", 0).unwrap_err();
+            assert!(e.contains("couldn't tell which connection podman uses") && !e.contains('\n'), "{e}");
+        }
+        let e = connection_of(b"", b"Error: no such thing\n", 125).unwrap_err();
+        assert!(e.contains("couldn't tell which connection podman uses") && e.contains("no such thing"), "{e}");
+    }
+
+    #[test]
+    fn podman_details_are_walked() {
+        let d = details(PODMAN_INSPECT).unwrap();
+        // what the engine itself made stays
+        for kept in [
+            "\"Name\": \"solo\"", "\"ImageName\": \"docker.io/library/nginx:alpine\"", "\"OCIRuntime\": \"crun\"", "\"Status\": \"running\"", "\"Driver\": \"overlay\"",
+            "\"NetworkMode\": \"bridge\"", "\"HostPort\": \"18082\"", "\"IPAddress\": \"10.88.0.5\"", "\"Path\": \"/docker-entrypoint.sh\"", "\"StopSignal\": \"SIGQUIT\"",
+            "\"PATH=/usr/local/sbin", "\"Hostname\":",
+        ] {
+            assert!(d.contains(kept), "{kept} is missing from {d}");
+        }
+        // what a person typed doesn't: the command line that made it, the labels, the arguments, the image's own variables
+        for gone in ["blue", "\"run\"", "daemon off", "PKG_RELEASE=1", "io.container.manager\": \"libpod"] {
+            assert!(!d.contains(gone), "{gone} shows in {d}");
+        }
+        assert!(d.contains("\"CreateCommand\": [\n") && d.contains("\"[left out]\""), "the shape stays");
+        let j: serde_json::Value = serde_json::from_str(&d).unwrap();
+        assert_eq!(j.as_array().unwrap().len(), 1);
+        // a secret in an environment, by name or by shape, is never shown
+        let l = r#"[{"Name":"x","Config":{"Env":["SECRET_TOKEN=hunter2","PATH=/bin"],"CreateCommand":["podman","run","-e","SECRET_TOKEN=hunter2"]}}]"#;
+        let d = details(l).unwrap();
+        assert!(!d.contains("hunter2") && d.contains("PATH=/bin"), "{d}");
+    }
+
+    /// The services and tasks of the samples, from a manager named f5997a837c21: it runs web.1, web.2 and api.1; web.3 and cache.1 run on
+    /// the node 8e56dd8e3100. (`docker service ps` of a real swarm of two Docker-in-Docker nodes.)
+    fn swarm() -> (Vec<Item>, Vec<Item>, Vec<Item>) {
+        let mut containers = read(Engine::Docker, SWARM_PS, b"", 0).unwrap().0;
+        let services = read_services(SERVICES, b"", 0).unwrap().0;
+        let tasks = read_tasks(TASKS, b"", 0, "f5997a837c21", &mut containers).unwrap().0;
+        (containers, services, tasks)
+    }
+
+    #[test]
+    fn swarm_services_and_tasks() {
+        assert_eq!(swarm_of(INFO_MANAGER).as_deref(), Some("f5997a837c21"));
+        let all = read(Engine::Docker, SWARM_PS, b"", 0).unwrap().0;
+        assert_eq!(all.len(), 3, "the three containers of its tasks");
+        let (containers, services, tasks) = swarm();
+        let (web, api, cache) = (by_name(&services, "web"), by_name(&services, "api"), by_name(&services, "cache"));
+        assert_eq!((web.state.as_str(), api.state.as_str()), ("3 of 3 replicas", "1 of 1 replicas"));
+        assert!(web.running && web.kind == ItemKind::Service && web.image == "nginx:alpine" && web.id == "gre8zmeb0hse" && web.group.is_empty());
+        assert_eq!((api.ports.as_str(), cache.ports.as_str()), ("18080→80", ""));
+        assert!(services.iter().all(Item::actionable));
+        // a container that is a task is shown once: as the task, with its service, not again among the containers
+        assert!(containers.is_empty(), "{:?}", containers.iter().map(|i| &i.name).collect::<Vec<_>>());
+        assert_eq!(tasks.len(), 5);
+        let t = |n: &str| tasks.iter().find(|t| t.name.starts_with(&format!("{n}."))).unwrap();
+        for here in ["web.1", "web.2", "api.1"] {
+            let task = t(here);
+            let c = all.iter().find(|c| c.name == task.name).unwrap_or_else(|| panic!("{here}: no container of that name"));
+            assert!(task.here && task.kind == ItemKind::Task && task.node == "f5997a837c21", "{task:?}");
+            assert_eq!((task.id.as_str(), task.group.as_str()), (c.id.as_str(), here.split('.').next().unwrap()), "its container's id, under its service");
+            assert!(task.running && task.state.starts_with("Running "), "{}", task.state);
+            assert!(task.name.starts_with(&format!("{here}.")) && task.actionable(), "{}: a name that passes the name rule", task.name);
+            assert!(!task.image.contains('@'), "the digest is cut: {}", task.image);
+        }
+        for away in ["web.3", "cache.1"] {
+            let task = t(away);
+            assert!(!task.here && task.node == "8e56dd8e3100" && task.id.is_empty(), "{task:?}");
+        }
+        // the words of the refusal, and what a task here goes by
+        let p = place(&[], "default");
+        let task_of = |task: &Item| Target { kind: ItemKind::Task, name: task.name.clone(), id: task.id.clone(), elsewhere: if task.here { String::new() } else { task.node.clone() }, ..target("") };
+        let e = argv(&p, &Action::Shell { shell: String::new() }, Some(&task_of(t("web.3")))).unwrap_err();
+        assert_eq!(e, "It runs on 8e56dd8e3100. Open a place on that node for a shell.");
+        let e = argv(&p, &Action::Logs, Some(&task_of(t("web.3")))).unwrap_err();
+        assert_eq!(e, "It runs on 8e56dd8e3100. Open a place on that node for its logs.");
+        let here = task_of(t("web.1"));
+        assert_eq!(
+            line(&p, &Action::Shell { shell: "sh".into() }, Some(&here)),
+            [v(&["docker", "--context", "default", "exec", "-it", &here.id]), v(&["sh"])].concat(),
+            "through its container's id on this node"
+        );
+        assert_eq!(line(&p, &Action::Logs, Some(&here)), v(&["docker", "--context", "default", "logs", "-f", "--tail", "500", &here.id]));
+        // a task has nothing else to do here: Swarm starts and stops them
+        for a in [Action::Start, Action::Stop, Action::Restart, Action::Details] {
+            assert!(argv(&p, &a, Some(&here)).is_err());
+        }
+        // a task that failed, and one not placed yet: the engine's words in the state, no node for the second
+        let l = br#"{"CurrentState":"Failed 3 seconds ago","DesiredState":"Running","Error":"task: non-zero exit (1)","ID":"abcdefghijklmnopqrstuvwxy","Image":"x:1","Name":"x.1","Node":"n1","Ports":""}
+{"CurrentState":"Pending 1 second ago","DesiredState":"Running","Error":"","ID":"bbbbbbbbbbbbbbbbbbbbbbbbb","Image":"x:1","Name":"x.2","Node":"","Ports":""}"#;
+        let (odd, _) = read_tasks(l, b"", 0, "n1", &mut vec![]).unwrap();
+        assert!(!odd[0].running && odd[0].state == "Failed 3 seconds ago: task: non-zero exit (1)" && odd[0].here, "{:?}", odd[0]);
+        assert!(!odd[1].here && odd[1].node.is_empty(), "{:?}", odd[1]);
+    }
+
+    #[test]
+    fn a_service_has_logs_and_details_only() {
+        let svc = |name: &str| Target { kind: ItemKind::Service, id: "gre8zmeb0hse".into(), ..target(name) };
+        let p = place(&["sudo", "docker"], "prod");
+        let head = v(&["sudo", "docker", "--context", "prod"]);
+        let with = |rest: &[&str]| [head.clone(), v(rest)].concat();
+        assert_eq!(line(&p, &Action::Logs, Some(&svc("web"))), with(&["service", "logs", "-f", "--tail", "500", "gre8zmeb0hse"]));
+        assert_eq!(line(&p, &Action::Details, Some(&svc("web"))), with(&["service", "inspect", "gre8zmeb0hse"]));
+        assert_eq!(line(&p, &Action::Logs, Some(&Target { id: String::new(), ..svc("web") })).last().map(String::as_str), Some("web"));
+        for a in [Action::Shell { shell: String::new() }, Action::Start, Action::Stop, Action::Restart] {
+            let e = argv(&p, &a, Some(&svc("web"))).unwrap_err();
+            assert!(e.contains("service") && !e.contains('\n'), "{e}");
+        }
+        for bad in ["web;id", "-x", "a b", "$(id)"] {
+            assert!(argv(&p, &Action::Logs, Some(&svc(bad))).is_err(), "{bad}");
+        }
+        for bad in ["--all", "GRE8ZMEB0HSE", "gre8zmeb0hse; id", "a"] {
+            assert!(argv(&p, &Action::Logs, Some(&Target { id: bad.into(), ..svc("web") })).is_err(), "{bad}");
+        }
+        // the three programs of a place in a Swarm, asked of its manager
+        assert_eq!(line(&p, &Action::Info, None), with(&["info", "--format", "json"]));
+        assert_eq!(line(&p, &Action::Services, None), with(&["service", "ls", "--format", "json"]));
+        assert_eq!(
+            line(&p, &Action::Tasks(v(&["api", "web"])), None),
+            with(&["service", "ps", "--no-trunc", "--filter", "desired-state=running", "--format", "json", "api", "web"])
+        );
+        assert!(argv(&p, &Action::Tasks(v(&["web;id"])), None).is_err());
+        // a pinned service's logs (the tab a click on its logs opens) run the same words
+        let kind = |name: &str| Kind::Containers {
+            engine: Engine::Docker,
+            on: String::new(),
+            context: "prod".into(),
+            namespace: String::new(),
+            program: Default::default(),
+            shell: String::new(),
+            pin: Some(crate::config::Pin { name: name.into(), container: String::new(), open: crate::config::PinOpen::Logs }),
+            via: None,
+        };
+        let (words, ..) = pinned(&kind("service/web")).unwrap();
+        assert_eq!(words, v(&["docker", "--context", "prod", "service", "logs", "-f", "--tail", "500", "web"]));
+        assert!(pinned(&kind("service/web;id")).is_err());
+        let (words, ..) = pinned(&kind("web.1.wfvc6r4ijxjs1qn4o8fco4k8p")).unwrap();
+        assert_eq!(words.last().map(String::as_str), Some("web.1.wfvc6r4ijxjs1qn4o8fco4k8p"), "a task is a container by its name");
+    }
+
+    #[test]
+    fn a_services_details_hide_what_they_cannot_vouch_for() {
+        let d = details(SERVICE_INSPECT).unwrap();
+        // the sample's service holds an environment, a secret, a label and a command: none of it shows
+        for gone in ["hunter2", "db_pass", "55xx5z8ne6im80giy7vhrs3uj", "\"tier\": \"back\"", "\"sleep\"", "3600"] {
+            assert!(!d.contains(gone), "{gone} shows in {d}");
+        }
+        for kept in [
+            "\"Name\": \"api\"", "\"Image\": \"alpine:latest@sha256:", "\"PublishedPort\": 18080", "\"Replicas\": 1", "\"Mode\": \"vip\"", "\"PublishMode\": \"ingress\"",
+            "\"API_KEY=[left out]\"", "\"Condition\": \"any\"",
+        ] {
+            assert!(d.contains(kept), "{kept} is missing from {d}");
+        }
+        // a secret's or a config's file name is the name of a secret: hidden whatever the key it sits under
+        let l = r#"[{"Spec":{"TaskTemplate":{"ContainerSpec":{"Configs":[{"File":{"Name":"cfg_name","UID":"0"},"ConfigName":"cfg_name"}]}}}}]"#;
+        assert!(!details(l).unwrap().contains("cfg_name"));
+    }
+
+    #[test]
+    fn a_service_is_named_as_the_tools_say_it() {
+        let (_, services, tasks) = swarm();
+        let mut all = services.clone();
+        all.extend(tasks.clone());
+        all.push(Item { name: "web".into(), kind: ItemKind::Container, id: "0123456789ab".into(), ..services[0].clone() });
+        // `web` is a container, `service/web` the service of the same name; a task is found by its container's name
+        assert_eq!(find(&all, "web").unwrap().kind, ItemKind::Container);
+        assert_eq!(find(&all, "service/web").unwrap().kind, ItemKind::Service);
+        let task = tasks.iter().find(|t| t.here).unwrap();
+        assert_eq!(find(&all, &task.name).unwrap().kind, ItemKind::Task);
+        assert!(find(&all, "service/nothing").is_none() && find(&all, "web.9").is_none() && find(&all, "service/").is_none());
+        // the list a tool reads names a service the way a tool takes it back
+        let l = Listed { actionable: all.iter().map(Item::actionable).collect(), items: all, context: "default".into(), said: String::new() };
+        let a = answer(&l, None, 100);
+        let names: Vec<&str> = a["items"].as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap()).collect();
+        assert!(names.contains(&"service/web") && names.contains(&"web") && names.iter().any(|n| n.starts_with("web.1.")), "{names:?}");
+        let svc = a["items"].as_array().unwrap().iter().find(|i| i["name"] == "service/api").unwrap();
+        assert_eq!((svc["kind"].as_str(), svc["state"].as_str()), (Some("service"), Some("1 of 1 replicas")));
+        // what a tool may do to each: a service has logs only, a task elsewhere has the sentence
+        let p = place(&[], "default");
+        let (web, remote) = (find(&l.items, "service/web").unwrap(), tasks.iter().find(|t| !t.here).unwrap());
+        assert!(allowed(&p, web, "shell").is_err() && allowed(&p, web, "stop").is_err() && allowed(&p, web, "restart").is_err() && allowed(&p, web, "start").is_err());
+        assert!(allowed(&p, web, "logs").is_ok());
+        assert_eq!(allowed(&p, remote, "shell").unwrap_err(), format!("It runs on {}. Open a place on that node for a shell.", remote.node));
+        assert!(allowed(&p, task, "shell").is_ok() && allowed(&p, task, "logs").is_ok() && allowed(&p, task, "stop").is_err());
+        assert!(allowed(&p, find(&l.items, "web").unwrap(), "stop").is_ok(), "a container takes them all");
+    }
+
+    // The programs of a place in a Swarm, each asked for what it is, and how often.
+    fn swarm_fake(dir: &Path, info: &[u8]) -> PathBuf {
+        for (f, b) in [("info.json", info), ("svc-ls.jsonl", SERVICES), ("svc-ps.jsonl", TASKS), ("ps.jsonl", SWARM_PS)] {
+            std::fs::write(dir.join(f), b).unwrap();
+        }
+        fake(
+            dir,
+            "echo %*>>\"%~dp0log.txt\"\nif \"%1\"==\"context\" (echo default& exit /b 0)\nif \"%3\"==\"info\" (type \"%~dp0info.json\"& exit /b 0)\nif \"%3\"==\"service\" if exist \"%~dp0down\" (echo This node is not a swarm manager. 1>&2 & exit /b 1)\nif \"%3\"==\"service\" if \"%4\"==\"ls\" (type \"%~dp0svc-ls.jsonl\"& exit /b 0)\nif \"%3\"==\"service\" if \"%4\"==\"ps\" (type \"%~dp0svc-ps.jsonl\"& exit /b 0)\nif \"%3\"==\"ps\" (type \"%~dp0ps.jsonl\"& exit /b 0)\nexit /b 0",
+            "d=\"$(dirname \"$0\")\"\necho \"$@\" >> \"$d/log.txt\"\nif [ \"$1\" = context ]; then echo default; exit 0; fi\ncase \"$3\" in\n  info) cat \"$d/info.json\";;\n  service) if [ -e \"$d/down\" ]; then echo 'This node is not a swarm manager.' >&2; exit 1; fi\n    case \"$4\" in ls) cat \"$d/svc-ls.jsonl\";; ps) cat \"$d/svc-ps.jsonl\";; esac;;\n  ps) cat \"$d/ps.jsonl\";;\nesac",
+        )
+    }
+
+    fn count(dir: &Path, word: &str) -> usize {
+        calls(dir).iter().filter(|l| l.split_whitespace().nth(2) == Some(word)).count()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_shows_no_services() {
+        assert_eq!(swarm_of(INFO_WORKER), None, "a worker can't list services");
+        let mut off: serde_json::Value = serde_json::from_slice(INFO_MANAGER).unwrap();
+        off["Swarm"]["LocalNodeState"] = "inactive".into();
+        assert_eq!(swarm_of(off.to_string().as_bytes()), None, "no Swarm");
+        for odd in [&b""[..], b"not json", b"{}", b"[]"] {
+            assert_eq!(swarm_of(odd), None);
+        }
+        let dir = scratch("worker");
+        let f = swarm_fake(&dir, INFO_WORKER);
+        let t = tab(at(&dir, &f));
+        let l = t.list().await.unwrap();
+        assert!(l.items.iter().all(|i| i.kind == ItemKind::Container) && l.items.len() == 3, "the containers as before, the tasks' too: {:?}", l.items.len());
+        assert_eq!((count(&dir, "info"), count(&dir, "service")), (1, 0), "{:?}", calls(&dir));
+        // the poll doesn't ask again for the many with no Swarm: not for minutes, but at a refresh
+        for _ in 0..3 {
+            t.list().await.unwrap();
+        }
+        assert_eq!(count(&dir, "info"), 1, "{:?}", calls(&dir));
+        t.list_fresh().await.unwrap();
+        assert_eq!(count(&dir, "info"), 2, "a refresh asks again: {:?}", calls(&dir));
+        // after the minutes it is asked again by a poll too
+        let old = t.swarm.lock().unwrap().take().map(|(c, _, m)| (c, std::time::Instant::now() - Duration::from_secs(301), m));
+        *t.swarm.lock().unwrap() = old;
+        t.list().await.unwrap();
+        assert_eq!(count(&dir, "info"), 3);
+        assert_eq!(count(&dir, "service"), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_manager_lists_services_and_a_failing_list_costs_nothing() {
+        let dir = scratch("manager");
+        let f = swarm_fake(&dir, INFO_MANAGER);
+        let t = tab(at(&dir, &f));
+        let l = t.list().await.unwrap();
+        assert_eq!(l.items.iter().filter(|i| i.kind == ItemKind::Service).count(), 3);
+        assert_eq!(l.items.iter().filter(|i| i.kind == ItemKind::Task).count(), 5);
+        assert_eq!(l.items.iter().filter(|i| i.kind == ItemKind::Container).count(), 0, "the containers that are tasks are the tasks");
+        assert_eq!(l.items.len(), l.actionable.len());
+        assert_eq!(l.said, "");
+        // one program for every service's tasks, never one for each
+        assert_eq!((count(&dir, "info"), count(&dir, "service")), (1, 2), "{:?}", calls(&dir));
+        // (a Windows shim has cmd quote what has an `=`)
+        assert!(calls(&dir).iter().any(|c| c.replace('"', "").ends_with("service ps --no-trunc --filter desired-state=running --format json api cache web")), "{:?}", calls(&dir));
+        // a manager is a manager: the next polls ask no `info`
+        t.list().await.unwrap();
+        t.list().await.unwrap();
+        assert_eq!((count(&dir, "info"), count(&dir, "service")), (1, 6));
+        // it steps down: the services fail to list, the containers still show, and the words are said
+        std::fs::write(dir.join("down"), "").unwrap();
+        let l = t.list().await.unwrap();
+        assert_eq!(l.items.len(), 3, "the containers, as a node with no Swarm lists them");
+        assert!(l.items.iter().all(|i| i.kind == ItemKind::Container));
+        assert!(l.said.contains("not a swarm manager"), "{}", l.said);
+        // and the next list asks what the node is now (a worker, here)
+        std::fs::write(dir.join("info.json"), INFO_WORKER).unwrap();
+        let l = t.list().await.unwrap();
+        assert_eq!(count(&dir, "info"), 2, "{:?}", calls(&dir));
+        assert_eq!(l.said, "");
+        assert!(l.items.iter().all(|i| i.kind == ItemKind::Container));
+        // tasks that fail to read leave the services, and say so
+        let dir2 = scratch("manager2");
+        let f2 = swarm_fake(&dir2, INFO_MANAGER);
+        std::fs::write(dir2.join("svc-ps.jsonl"), "not json\n").unwrap();
+        let l = tab(at(&dir2, &f2)).list().await.unwrap();
+        assert_eq!(l.items.iter().filter(|i| i.kind == ItemKind::Service).count(), 3);
+        assert_eq!(l.items.iter().filter(|i| i.kind == ItemKind::Task).count(), 0);
+        assert_eq!(l.items.iter().filter(|i| i.kind == ItemKind::Container).count(), 3, "no task was read: the containers stay");
+        assert!(l.said.contains("tasks"), "{}", l.said);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir2).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn podman_actions_go_where_the_list_came_from() {
+        let dir = scratch("podman");
+        // a fake podman: the default connection is "lab" at first and "other" afterwards
+        let f = fake(
+            &dir,
+            "echo %*>>\"%~dp0log.txt\"\nif \"%1\"==\"system\" (\n  if exist \"%~dp0n\" (echo [{\"Name\":\"other\",\"Default\":true}]) else (echo [{\"Name\":\"lab\",\"Default\":true}]& type nul>\"%~dp0n\")\n  exit /b 0\n)\necho []\nexit /b 0",
+            "d=\"$(dirname \"$0\")\"\necho \"$@\" >> \"$d/log.txt\"\nif [ \"$1\" = system ]; then if [ -e \"$d/n\" ]; then echo '[{\"Name\":\"other\",\"Default\":true}]'; else echo '[{\"Name\":\"lab\",\"Default\":true}]'; : > \"$d/n\"; fi; exit 0; fi\necho '[]'",
+        );
+        let f = {
+            let g = dir.join(if cfg!(windows) { "podman.cmd" } else { "podman" });
+            std::fs::rename(&f, &g).unwrap();
+            g
+        };
+        let t = tab(Place { engine: Engine::Podman, ..at(&dir, &f) });
+        let first = t.list().await.unwrap();
+        assert_eq!(first.context, "lab");
+        let second = t.list().await.unwrap();
+        assert_eq!(second.context, "other", "a new list names the new default");
+        // a click on the first list goes to the connection that list came from
+        t.act(&target("web"), "stop", &first.context).await.unwrap();
+        let log = calls(&dir);
+        assert!(log.iter().any(|l| l.ends_with("--connection lab stop web")), "{log:?}");
+        assert!(log.iter().any(|l| l.contains("--connection lab ps -a --pod")) && log.iter().any(|l| l.contains("--connection other ps -a --pod")), "{log:?}");
+        // one that no list of this tab named is refused
+        assert!(t.act(&target("web"), "stop", "elsewhere").await.unwrap_err().contains("refresh"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // ---- details: secrets stay out
@@ -1951,6 +2762,10 @@ mod tests {
             assert_eq!(e.said, "There is no container named api on this computer.", "{printed}");
             assert!(e.refused && !e.ended, "a retry on its own wouldn't help");
         }
+        // Podman ends with 125 where Docker ends with 1, and says it in its own words (this is its real output)
+        let e = ending(&pin, true, Some(125), "Error: no container with name or ID \"api\" found: no such container\r\n");
+        assert_eq!(e.said, "There is no container named api on this computer.");
+        assert!(ending(&pin, true, Some(125), "Error: something else entirely").said.is_empty());
         // a container that is there but stopped: Docker's own words stay, nothing is added
         let e = ending(&pin, true, Some(1), "Error response from daemon: container 5f2 is not running");
         assert!(e.said.is_empty() && !e.refused && !e.ended);

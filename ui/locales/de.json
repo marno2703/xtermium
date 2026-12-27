@@ -1852,5 +1852,16 @@
   "Start a container, or open its shell or logs": "Einen Container starten oder seine Shell oder Logs öffnen",
   "Stop or restart a container": "Einen Container stoppen oder neu starten",
   "xtermium always asks you before it stops or restarts a container, whatever Settings › Permissions says.": "xtermium fragt Sie immer, bevor es einen Container stoppt oder neu startet, was auch in Einstellungen › Berechtigungen steht.",
-  "Containers of a Containers session: containers (what runs there), container (shell, logs, start, stop, restart). Stop and restart always ask you.": "Container einer Container-Sitzung: containers (was dort läuft), container (shell, logs, start, stop, restart). Stoppen und Neustarten fragen immer bei Ihnen nach."
+  "Containers of a Containers session: containers (what runs there), container (shell, logs, start, stop, restart). Stop and restart always ask you.": "Container einer Container-Sitzung: containers (was dort läuft), container (shell, logs, start, stop, restart). Stoppen und Neustarten fragen immer bei Ihnen nach.",
+  "connection: {context}": "Verbindung: {context}",
+  "The connection this list was read in": "Die Verbindung, über die diese Liste gelesen wurde",
+  "Services (Swarm)": "Dienste (Swarm)",
+  "A service has no shell. Open one in one of its tasks.": "Ein Dienst hat keine Shell. Öffne eine in einer seiner Aufgaben.",
+  "It runs on {node}. Open a place on that node for a shell.": "Läuft auf {node}. Öffne einen Ort auf diesem Knoten, um eine Shell zu bekommen.",
+  "It runs on {node}. Open a place on that node for its logs.": "Läuft auf {node}. Öffne einen Ort auf diesem Knoten, um ihre Logs zu sehen.",
+  "Swarm hasn't put it on a node yet.": "Swarm hat sie noch keinem Knoten zugewiesen.",
+  "Its container isn't on this node yet.": "Ihr Container ist noch nicht auf diesem Knoten.",
+  "The node it runs on": "Der Knoten, auf dem sie läuft",
+  "Connection": "Verbindung",
+  "the default one": "die Standardverbindung"
 }

@@ -507,8 +507,8 @@
       .slice(0, 5),
   );
   function open(session: Session, from?: Tab): number | undefined {
-    // A pinned container is a terminal tab; a place is a list, for Docker so far.
-    if (session.kind.type === "containers" && !session.kind.pin && session.kind.engine !== "docker") {
+    // A pinned container is a terminal tab; a place is a list, for Docker and Podman so far.
+    if (session.kind.type === "containers" && !session.kind.pin && session.kind.engine === "kubernetes") {
       toast(_("{engine} places can't be opened yet.", { engine: ENGINES.find(([e]) => e === (session.kind as { engine: string }).engine)?.[1] ?? "" }));
       return;
     }

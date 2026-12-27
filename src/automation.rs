@@ -886,8 +886,8 @@ fn named_place(app: &App, args: &Value) -> Result<(Session, crate::containers::P
     };
     app.store.lock().unwrap().resolve(&mut session.kind);
     let (place, shell) = crate::containers::place_of(&session.kind)?;
-    if place.engine != crate::config::Engine::Docker {
-        return Err("only Docker places work through tools yet".into());
+    if place.engine == crate::config::Engine::Kubernetes {
+        return Err("Kubernetes places don't work through tools yet".into());
     }
     Ok((session, place, shell))
 }
@@ -905,18 +905,27 @@ fn place_tab(app: &App, session: &Session, place: &crate::containers::Place) -> 
 }
 
 /// `container`'s arguments with what the question shows set (whatever the caller put there is replaced),
-/// found before the person is asked: the context the place is in now and the one container of its list that
-/// has exactly that name, by its id, image and state. A name that isn't in the list, an id or the start of
-/// one included, is refused here.
+/// found before the person is asked: the context the place is in now and the one row of its list that
+/// has exactly that name (`service/NAME` for a Swarm service), by its id, image and state. A name that isn't in the
+/// list, an id or the start of one included, is refused here, and so is an action the row doesn't offer (a shell in a
+/// service, a stop of a task, a shell in a task that runs on another node).
 async fn settle(handle: &AppHandle, args: &Value) -> Result<Value, String> {
     let app = handle.state::<App>();
     let (session, place, _) = named_place(&app, args)?;
-    let (name, _) = crate::containers::asked(args)?;
+    let (name, action) = crate::containers::asked(args)?;
     let tab = place_tab(&app, &session, &place);
     let listed = tab.0.list().await?;
-    let item = listed.items.iter().find(|i| i.kind == crate::containers::ItemKind::Container && i.name == name && !i.id.is_empty()).ok_or_else(|| {
+    let item = crate::containers::find(&listed.items, &name).ok_or_else(|| {
         format!("no container named \"{name}\" in {}: give a name exactly as `containers` lists it (an id, the start of one or a part of a name isn't one)", crate::agent_guard::visible(&session.name, false))
     })?;
+    let mut with_context = place.clone();
+    if with_context.context.is_empty() {
+        with_context.context = listed.context.clone();
+    }
+    crate::containers::allowed(&with_context, item, action)?;
+    if item.id.is_empty() {
+        return Err(format!("{name} has no container on this node yet: look again with containers"));
+    }
     let mut settled = args.clone();
     (settled["context"], settled["image"], settled["state"], settled["id"]) = (json!(listed.context), json!(item.image), json!(item.state), json!(item.id));
     Ok(settled)
@@ -959,9 +968,9 @@ async fn containers_tool(handle: &AppHandle, tool: &str, args: &Value) -> Result
             }
             *p = Some(crate::config::Pin { name: name.clone(), container: String::new(), open: if action == "logs" { crate::config::PinOpen::Logs } else { crate::config::PinOpen::Shell } });
         }
-        // The tab runs by the name: it has to be, still, the container that was asked about.
+        // The tab runs by the name: it has to be, still, the container (or service) that was asked about.
         let now = tab.0.list().await?;
-        if !now.items.iter().any(|i| i.name == name && i.id == id) {
+        if !c::find(&now.items, &name).is_some_and(|i| i.id == id) {
             return Err(gone(&name, &id));
         }
         let window = crate::wins::named(handle, "").await?;
@@ -971,7 +980,7 @@ async fn containers_tool(handle: &AppHandle, tool: &str, args: &Value) -> Result
         };
     }
     tab.0.knows(&context);
-    let target = c::Target { kind: c::ItemKind::Container, name: name.clone(), container: String::new(), namespace: String::new(), id: id.clone() };
+    let target = c::Target { kind: c::ItemKind::Container, name: name.clone(), container: String::new(), namespace: String::new(), id: id.clone(), elsewhere: String::new() };
     let said = tab.0.act(&target, action, &context).await.map_err(|e| if e.to_lowercase().contains("no such container") { gone(&name, &id) } else { e })?;
     // `told` is what the person sees in a toast (`Shown`); the program's own words are kept when they say more than the name.
     let done = match action {
@@ -1406,10 +1415,8 @@ async fn one(handle: &AppHandle, tool: &str, args: &Value) -> Result<Value, Stri
             let session = asked_session(&app.store.lock().unwrap(), args)?.0;
             // A place opens its list, for the person; a pinned container opens its terminal.
             let place = matches!(&session.kind, Kind::Containers { pin: None, .. });
-            if let Kind::Containers { engine, pin: None, .. } = &session.kind
-                && *engine != crate::config::Engine::Docker
-            {
-                return Err(format!("{} places can't be opened yet.", if *engine == crate::config::Engine::Podman { "Podman" } else { "Kubernetes" }));
+            if let Kind::Containers { engine: crate::config::Engine::Kubernetes, pin: None, .. } = &session.kind {
+                return Err("Kubernetes places can't be opened yet.".into());
             }
             let window = crate::wins::named(handle, args.get("window").and_then(Value::as_str).unwrap_or_default()).await?;
             match asked(&app, handle, Some(&window), "automation-open", json!({ "session": session })).await? {
@@ -2812,9 +2819,82 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// `containers` and `container` on a Podman place and on a Swarm manager's: the rows of both, a service named
+    /// `service/NAME`, and every action a row doesn't offer refused before anyone is asked (a stop of a service
+    /// or a task, a shell in a service, a shell in a task that runs on another node).
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)] // the lock is the point: no other test may lock the app meanwhile
+    async fn container_tools_know_podman_and_swarm_rows() {
+        use crate::config::{AgentRule, Engine, Portable};
+        let _one = crate::lock::TESTING.lock().unwrap();
+        let handle = crate::tests::app();
+        let dir = std::env::temp_dir().join(format!("xtm-ct7-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (f, b) in [
+            ("info.json", &include_bytes!("containers/samples/docker-info-swarm.json")[..]),
+            ("svc-ls.jsonl", include_bytes!("containers/samples/docker-service-ls.jsonl")),
+            ("svc-ps.jsonl", include_bytes!("containers/samples/docker-service-ps.jsonl")),
+            ("ps.jsonl", include_bytes!("containers/samples/docker-ps-swarm.jsonl")),
+            ("podman-ps.json", include_bytes!("containers/samples/podman-ps.json")),
+        ] {
+            std::fs::write(dir.join(f), b).unwrap();
+        }
+        let docker = "@echo off\r\necho %*>> \"%~dp0calls.log\"\r\nif \"%1\"==\"context\" (echo ctx-a& exit /b 0)\r\nif \"%3\"==\"info\" (type \"%~dp0info.json\"& exit /b 0)\r\n\
+            if \"%3\"==\"service\" if \"%4\"==\"ls\" (type \"%~dp0svc-ls.jsonl\"& exit /b 0)\r\nif \"%3\"==\"service\" if \"%4\"==\"ps\" (type \"%~dp0svc-ps.jsonl\"& exit /b 0)\r\n\
+            if \"%3\"==\"ps\" (type \"%~dp0ps.jsonl\"& exit /b 0)\r\nexit /b 1\r\n";
+        let podman = "@echo off\r\necho %*>> \"%~dp0calls.log\"\r\nif \"%1\"==\"system\" (echo [] & exit /b 0)\r\nif \"%1\"==\"ps\" (type \"%~dp0podman-ps.json\"& exit /b 0)\r\nexit /b 1\r\n";
+        std::fs::write(dir.join("docker.cmd"), docker).unwrap();
+        std::fs::write(dir.join("podman.cmd"), podman).unwrap();
+        let place = |name: &str, engine, file: &str| {
+            let program = Portable::One(dir.join(file).to_string_lossy().into_owned());
+            let kind = Kind::Containers { engine, on: String::new(), context: String::new(), namespace: String::new(), program, shell: String::new(), pin: None, via: None };
+            Session { id: format!("id-{name}"), agent_rule: AgentRule::Allow, ..Session::new(name, "", kind) }
+        };
+        let mine = vec![place("xtm-ct7-swarm", Engine::Docker, "docker.cmd"), place("xtm-ct7-pod", Engine::Podman, "podman.cmd")];
+        handle.state::<App>().store.lock().unwrap().sessions.extend(mine);
+        let caller = Caller { who: "test".into(), hung_up: tokio::sync::watch::channel(false).1 };
+        let names = |v: &Value| v["items"].as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        // Podman: its pod's containers, no infra container, and no context to show (it has no default connection here)
+        let pod = call(&handle, &caller, "containers", &json!({ "session": "xtm-ct7-pod" })).await.unwrap();
+        let listed = names(&pod);
+        assert!(listed.contains(&"shop-web".to_string()) && !listed.iter().any(|n| n.ends_with("-infra")), "{pod}");
+        assert!(pod["items"].as_array().unwrap().iter().any(|i| i["name"] == "shop-web" && i["group"] == "shop"), "{pod}");
+        assert!(pod.get("context").is_none() && pod["place"].as_str().unwrap().contains("podman"), "{pod}");
+        // Swarm: a manager's services are named as a tool takes them back, with their tasks
+        let swarm = call(&handle, &caller, "containers", &json!({ "session": "xtm-ct7-swarm" })).await.unwrap();
+        let listed = names(&swarm);
+        for n in ["service/web", "service/api", "service/cache"] {
+            assert!(listed.contains(&n.to_string()), "{n} in {listed:?}");
+        }
+        assert_eq!(listed.iter().filter(|n| n.starts_with("web.")).count(), 3, "{listed:?}");
+        let (here, away) = (listed.iter().find(|n| n.starts_with("web.1.")).unwrap().clone(), listed.iter().find(|n| n.starts_with("web.3.")).unwrap().clone());
+        // what a row doesn't offer is refused with its words, and nobody is asked (a question would wait here for minutes)
+        let act = |name: &str, action: &str| json!({ "session": "xtm-ct7-swarm", "name": name, "action": action });
+        for (name, action, words) in [
+            ("service/web", "stop", "Swarm runs a service's tasks"),
+            ("service/web", "restart", "Swarm runs a service's tasks"),
+            ("service/web", "start", "Swarm runs a service's tasks"),
+            ("service/web", "shell", "no shell"),
+            (here.as_str(), "stop", "Swarm starts and stops a task by itself"),
+            (away.as_str(), "shell", "It runs on 8e56dd8e3100. Open a place on that node for a shell."),
+            (away.as_str(), "logs", "It runs on 8e56dd8e3100"),
+            ("service/nothing", "logs", "no container named"),
+            ("web", "logs", "no container named"),
+        ] {
+            let said = call(&handle, &caller, "container", &act(name, action)).await.unwrap_err();
+            assert!(said.contains(words), "{name} {action}: {said}");
+        }
+        let log = std::fs::read_to_string(dir.join("calls.log")).unwrap_or_default();
+        assert!(!log.contains(" stop ") && !log.contains(" restart ") && !log.contains(" exec "), "nothing ran: {log}");
+        handle.state::<App>().store.lock().unwrap().sessions.retain(|s| !s.name.starts_with("xtm-ct7-"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The list a place opens in is for the person: its number answers "no tab" to every tool, through
-    /// the rules or without them, and `tabs` doesn't list it. `open` says so, and turns away the engines
-    /// that have no list yet.
+    /// the rules or without them, and `tabs` doesn't list it. `open` says so, and turns away the engine
+    /// that has no list yet.
     #[cfg(any(windows, target_os = "linux"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_places_list_is_no_tab_to_drive() {
@@ -2833,13 +2913,13 @@ mod tests {
         let tabs = one(&handle, "tabs", &json!({})).await.unwrap();
         assert!(!tabs["tabs"].as_array().unwrap().iter().any(|t| t["id"] == id), "{tabs}");
         state.places.lock().unwrap().remove(&id);
-        let podman = Session {
-            id: "id-xtm-ct6-podman".into(),
-            ..Session::new("xtm-ct6-podman", "", Kind::Containers { engine: Engine::Podman, on: String::new(), context: String::new(), namespace: String::new(), program: Default::default(), shell: String::new(), pin: None, via: None })
+        let kube = Session {
+            id: "id-xtm-ct6-kube".into(),
+            ..Session::new("xtm-ct6-kube", "", Kind::Containers { engine: Engine::Kubernetes, on: String::new(), context: String::new(), namespace: String::new(), program: Default::default(), shell: String::new(), pin: None, via: None })
         };
-        state.store.lock().unwrap().sessions.push(podman);
-        assert_eq!(one(&handle, "open", &json!({ "session": "xtm-ct6-podman" })).await.unwrap_err(), "Podman places can't be opened yet.");
-        state.store.lock().unwrap().sessions.retain(|s| s.name != "xtm-ct6-podman");
+        state.store.lock().unwrap().sessions.push(kube);
+        assert_eq!(one(&handle, "open", &json!({ "session": "xtm-ct6-kube" })).await.unwrap_err(), "Kubernetes places can't be opened yet.");
+        state.store.lock().unwrap().sessions.retain(|s| s.name != "xtm-ct6-kube");
     }
 
     #[tokio::test]

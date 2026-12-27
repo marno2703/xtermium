@@ -3,13 +3,14 @@
   // terminal tab of its own (`onopen`), starts, stops or restarts the container, or shows its
   // details in a read-only editor tab (`ondetails`). The backend reads the list with the engine's own
   // program (src/containers.rs); this asks for it when the tab opens, on Refresh, and every 5
-  // seconds while the tab is on screen. Everything a program printed is drawn as text.
+  // seconds while the tab is on screen. Everything a program printed is drawn as text. A Swarm manager's
+  // services come under the containers, each with its tasks.
   import { _ } from "./i18n.svelte";
   import { Channel, invoke } from "@tauri-apps/api/core";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { copyName, ENGINES, sshSessions, type Session } from "./api";
-  import { listTakes, offers, phase, pinned, pinSession, polls, rows, tone, type Item, type Listed } from "./containers";
+  import { listTakes, offers, pinned, pinSession, polls, rowKey, rows, targetOf, tone, type Item, type Listed } from "./containers";
   import Icon from "./Icon.svelte";
   import { menu as menuAt } from "./menu";
   import Modal from "./Modal.svelte";
@@ -61,9 +62,9 @@
   let failure = $state("");
   let reading = $state(false);
   let query = $state("");
-  /** The row the keyboard is on, by name: rows move between lists, the name stays. */
+  /** The row the keyboard is on, by `rowKey`: rows move between lists, the key stays. */
   let cursor = $state<string | null>(null);
-  /** What runs now, by name: "Stopping…". */
+  /** What runs now, by row (`rowKey`): "Stopping…". */
   let working = $state<Record<string, string>>({});
   /** What an engine answered to an action that failed, until dismissed. */
   let notes = $state<{ key: string; name: string; text: string }[]>([]);
@@ -120,7 +121,8 @@
     inflight = true;
     if (!poll) reading = true;
     try {
-      const l = await invoke<Listed>("containers_list", { id });
+      // A person's refresh asks the backend to look again whether this node is a Swarm manager; the poll leaves that be.
+      const l = await invoke<Listed>("containers_list", { id, fresh: !poll });
       if (mine !== seq || gone) return;
       [listed, since, failure] = [l, Date.now(), ""];
     } catch (e) {
@@ -157,8 +159,8 @@
 
   // ---- what is shown ----
   const shown = $derived(rows(listed?.items ?? [], query));
-  const names = $derived(shown.map((r) => r.item.name));
-  const at = (name: string) => shown.find((r) => r.item.name === name);
+  const names = $derived(shown.map((r) => rowKey(r.item)));
+  const at = (key: string) => shown.find((r) => rowKey(r.item) === key);
 
   // The scroll place outlives the tab being hidden (a hidden tab loses it).
   let scrolled = 0;
@@ -182,32 +184,31 @@
     const b = (e.currentTarget as HTMLElement).getBoundingClientRect();
     menu = e.detail > 0 ? { ...o, x: e.clientX, y: e.clientY } : { ...o, x: Math.round(b.left), y: Math.round(b.bottom) };
   }
-  const target = (i: Item) => ({ kind: i.kind, id: i.id, name: i.name, container: "", namespace: i.namespace });
   const note = (name: string, key: string, text: string) => (notes = [...notes.filter((n) => n.key !== key), { key, name, text }]);
 
   async function run(o: Of, action: "start" | "stop" | "restart") {
-    const name = o.item.name;
-    working[name] = { start: _("Starting…"), stop: _("Stopping…"), restart: _("Restarting…") }[action];
-    notes = notes.filter((n) => n.name !== name);
+    const [name, key] = [o.item.name, rowKey(o.item)];
+    working[key] = { start: _("Starting…"), stop: _("Stopping…"), restart: _("Restarting…") }[action];
+    notes = notes.filter((n) => !n.key.startsWith(`${key}/`));
     try {
-      await invoke("containers_do", { id, target: target(o.item), action, context: o.context });
+      await invoke("containers_do", { id, target: targetOf(o.item), action, context: o.context });
     } catch (e) {
-      note(name, `${name}/${action}`, String(e));
+      note(name, `${key}/${action}`, String(e));
     } finally {
-      delete working[name];
+      delete working[key];
       // What it did shows at once.
       refresh();
     }
   }
   async function details(o: Of) {
-    const name = o.item.name;
-    working[name] = _("Reading…");
+    const [name, key] = [o.item.name, rowKey(o.item)];
+    working[key] = _("Reading…");
     try {
-      ondetails(_("{name}: details", { name }), await invoke<string>("containers_do", { id, target: target(o.item), action: "details", context: o.context }));
+      ondetails(_("{name}: details", { name }), await invoke<string>("containers_do", { id, target: targetOf(o.item), action: "details", context: o.context }));
     } catch (e) {
-      note(name, `${name}/details`, String(e));
+      note(name, `${key}/details`, String(e));
     } finally {
-      delete working[name];
+      delete working[key];
     }
   }
   /** Stop and restart ask first, naming the container and the place. */
@@ -220,21 +221,23 @@
   }
 
   // ---- the keyboard ----
-  function reveal(name: string) {
-    list?.querySelector<HTMLElement>(`[data-name="${CSS.escape(name)}"]`)?.scrollIntoView({ block: "nearest" });
+  function reveal(key: string) {
+    list?.querySelector<HTMLElement>(`[data-key="${CSS.escape(key)}"]`)?.scrollIntoView({ block: "nearest" });
   }
   /** A menu for the row the keyboard is on (the menu key, Shift+F10), at its right end. */
   function menuOfCursor() {
     const r = cursor !== null ? at(cursor) : undefined;
-    const el = list?.querySelector<HTMLElement>(`[data-name="${CSS.escape(cursor ?? "")}"]`);
-    if (!r || !el) return;
+    const el = list?.querySelector<HTMLElement>(`[data-key="${CSS.escape(cursor ?? "")}"]`);
+    if (!r || !el || !hasMenu(r)) return;
     const b = el.getBoundingClientRect();
     menu = { ...ofRow(r), x: Math.round(rtl ? b.left : b.right - 34), y: Math.round(b.bottom) };
   }
+  /** Whether a row has anything to put in a menu (a task on another node has not). */
+  const hasMenu = (r: { item: Item; at: number }) => Object.values(offers(r.item, !!listed?.actionable[r.at])).some(Boolean);
   /** The cursor follows the keyboard: the row whose button has the focus is the row keys act on. */
   function focused(e: FocusEvent) {
-    const name = (e.target as HTMLElement).closest<HTMLElement>("[data-name]")?.dataset.name;
-    if (name !== undefined) cursor = name;
+    const key = (e.target as HTMLElement).closest<HTMLElement>("[data-key]")?.dataset.key;
+    if (key !== undefined) cursor = key;
   }
   function keydown(e: KeyboardEvent) {
     if (e.altKey || e.ctrlKey || e.metaKey || !listTakes(e.key, !!(e.target as HTMLElement).closest("button"))) return;
@@ -266,6 +269,23 @@
 
   const tip = (can: boolean, ok: boolean, yes: string, no: string) => (can ? yes : ok ? no : _("{engine} wouldn't take this name.", { engine }));
   const stopped = (i: Item) => _("{name} isn't running, so it has no shell.", { name: i.name });
+  /** Why a row has no shell or no logs, where that isn't plain from its state: a service has no shell, a task
+   *  runs on the node it is on (it is told where) and has a container only there. */
+  function without(i: Item, what: "shell" | "logs"): string {
+    if (i.kind === "service") return what === "shell" ? _("A service has no shell. Open one in one of its tasks.") : "";
+    if (i.kind === "task") {
+      if (!i.here) {
+        if (!i.node) return _("Swarm hasn't put it on a node yet.");
+        return what === "shell" ? _("It runs on {node}. Open a place on that node for a shell.", { node: i.node }) : _("It runs on {node}. Open a place on that node for its logs.", { node: i.node });
+      }
+      if (!i.id) return _("Its container isn't on this node yet.");
+    }
+    return what === "shell" ? stopped(i) : "";
+  }
+  /** The sentence for a task that runs on another node, shown under the row the keyboard is on. */
+  const elsewhere = (i: Item) => (i.kind === "task" && !i.here && i.node ? without(i, "shell") : "");
+  /** What names the place the list was read in: a Docker context, or a Podman connection. */
+  const where = $derived(listed?.context ? (kind?.engine === "podman" ? _("connection: {context}", { context: listed.context }) : _("context: {context}", { context: listed.context })) : "");
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -286,7 +306,7 @@
     <div class="row head">
       <SessionIcon icon={lookOf(session).icon} color={lookOf(session).color} size={13} />
       <h3 title={place}>{place}</h3>
-      {#if listed?.context}<span class="weak ctx" title={_("The context this list was read in")}>{_("context: {context}", { context: listed.context })}</span>{/if}
+      {#if where}<span class="weak ctx" title={kind?.engine === "podman" ? _("The connection this list was read in") : _("The context this list was read in")}>{where}</span>{/if}
       <span class="grow"></span>
       <input bind:this={search} type="search" bind:value={query} class="find" placeholder={_("Search")} aria-label={_("Search the list")} spellcheck="false" onkeydown={searchKey} />
       <button class="icon-only" title={_("Refresh")} aria-label={_("Refresh")} onclick={() => refresh()}><Icon name={reading ? "loader-alt" : "refresh"} spin={reading} /></button>
@@ -327,22 +347,25 @@
         onkeydown={keydown}
         onfocusin={focused}
       >
-        {#each shown as r, i (`${r.item.kind}/${r.item.name}`)}
+        {#each shown as r, i (rowKey(r.item))}
           {@const o = ofRow(r)}
           {@const can = offers(r.item, o.ok)}
-          {@const busy = working[r.item.name]}
+          {@const key = rowKey(r.item)}
+          {@const busy = working[key]}
           {#if r.head}<div class="group" role="presentation">{r.head}</div>{/if}
+          {#if r.swarm}<div class="group" role="presentation">{_("Services (Swarm)")}</div>{/if}
           <!-- svelte-ignore a11y_click_events_have_key_events, a11y_interactive_supports_focus -->
           <div
             class="entry"
-            class:cursor={cursor === r.item.name}
+            class:cursor={cursor === key}
+            class:nested={r.nested}
             id="ct-{id}-{i}"
             role="option"
-            aria-selected={cursor === r.item.name}
-            data-name={r.item.name}
-            onclick={() => (cursor = r.item.name)}
+            aria-selected={cursor === key}
+            data-key={key}
+            onclick={() => (cursor = key)}
             ondblclick={(e) => !(e.target as HTMLElement).closest("button") && enter(r)}
-            oncontextmenu={(e) => (e.preventDefault(), (cursor = r.item.name), (menu = { ...o, x: e.clientX, y: e.clientY }))}
+            oncontextmenu={(e) => (e.preventDefault(), (cursor = key), hasMenu(r) && (menu = { ...o, x: e.clientX, y: e.clientY }))}
           >
             <span class="dot {tone(r.item)}" aria-hidden="true"></span>
             <span class="name" title={r.item.name}>{r.item.name}</span>
@@ -351,14 +374,22 @@
               <span class="state" title={r.item.state}>
                 {#if busy}<Icon name="loader-alt" size={13} spin /> {busy}{:else}{r.item.state}{/if}
               </span>
-              <span class="ports weak" title={r.item.ports}>{r.item.ports}</span>
+              {#if r.item.kind === "task"}
+                <span class="ports weak" title={_("The node it runs on")}>{r.item.node}</span>
+              {:else}
+                <span class="ports weak" title={r.item.ports}>{r.item.ports}</span>
+              {/if}
             </span>
             <span class="acts">
-              <button class="flat icon-only" disabled={!can.shell || !!busy} title={tip(can.shell, o.ok, _("Open a shell in {name}", { name: r.item.name }), stopped(r.item))} aria-label={_("Open a shell in {name}", { name: r.item.name })} onclick={() => openIn(o, "shell")}><Icon name="terminal" /></button>
-              <button class="flat icon-only" disabled={!can.logs || !!busy} title={tip(can.logs, o.ok, _("Follow the logs of {name}", { name: r.item.name }), "")} aria-label={_("Follow the logs of {name}", { name: r.item.name })} onclick={() => openIn(o, "logs")}><Icon name="menu" /></button>
-              <button class="flat icon-only" disabled={!o.ok || !!busy} aria-haspopup="menu" title={_("More for {name}", { name: r.item.name })} aria-label={_("More for {name}", { name: r.item.name })} onclick={(e) => openMenu(e, o)}><Icon name="dots-vertical-rounded" /></button>
+              <button class="flat icon-only" disabled={!can.shell || !!busy} title={tip(can.shell, o.ok, _("Open a shell in {name}", { name: r.item.name }), without(r.item, "shell"))} aria-label={_("Open a shell in {name}", { name: r.item.name })} onclick={() => openIn(o, "shell")}><Icon name="terminal" /></button>
+              <button class="flat icon-only" disabled={!can.logs || !!busy} title={tip(can.logs, o.ok, _("Follow the logs of {name}", { name: r.item.name }), without(r.item, "logs"))} aria-label={_("Follow the logs of {name}", { name: r.item.name })} onclick={() => openIn(o, "logs")}><Icon name="menu" /></button>
+              <button class="flat icon-only" disabled={!hasMenu(r) || !!busy} aria-haspopup="menu" title={_("More for {name}", { name: r.item.name })} aria-label={_("More for {name}", { name: r.item.name })} onclick={(e) => openMenu(e, o)}><Icon name="dots-vertical-rounded" /></button>
             </span>
-            {#if !o.ok}<span class="why weak">{_("{engine} wouldn't take this name, so there is nothing to do with it here.", { engine })}</span>{/if}
+            {#if !o.ok}
+              <span class="why weak">{_("{engine} wouldn't take this name, so there is nothing to do with it here.", { engine })}</span>
+            {:else if cursor === key && elsewhere(r.item)}
+              <span class="why weak">{elsewhere(r.item)}</span>
+            {/if}
           </div>
         {:else}
           <div class="empty weak">{query.trim() ? _("Nothing matches “{query}”.", { query: query.trim() }) : _("Nothing runs here, and nothing is stopped.")}</div>
@@ -390,7 +421,7 @@
     <p class="said">
       {a.action === "stop" ? _("{name} stops on {place}. Start it again from this list.", { name: a.item.name, place }) : _("{name} restarts on {place}. What is open in it is cut off.", { name: a.item.name, place })}
     </p>
-    {#if a.context}<p class="weak said">{_("context: {context}", { context: a.context })}</p>{/if}
+    {#if a.context}<p class="weak said">{kind?.engine === "podman" ? _("connection: {context}", { context: a.context }) : _("context: {context}", { context: a.context })}</p>{/if}
     <div class="row">
       <button class="primary danger" onclick={() => answered(true)}>{a.action === "stop" ? _("Stop") : _("Restart")}</button>
       <button data-enter {@attach (el) => el.focus()} onclick={() => answered(false)}>{_("Cancel")}</button>
@@ -479,6 +510,19 @@
   }
   .entry:hover {
     background: var(--raised);
+  }
+  /* a Swarm task, under its service: its name is set in, and the columns stay where the others are */
+  .entry.nested .dot {
+    position: relative;
+    inset-inline-start: 13px;
+  }
+  /* (a name is drawn left to right in any language, so its side is the physical one) */
+  .entry.nested .name {
+    padding-left: 13px;
+  }
+  [dir="rtl"] .entry.nested .name {
+    padding-left: 0;
+    padding-right: 13px;
   }
   .entry.cursor {
     background: var(--gold-soft);

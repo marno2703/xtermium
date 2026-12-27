@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Session } from "./api.ts";
-import { listTakes, nameOk, offers, phase, pinned, pinSession, placeFor, polls, rows, tone, type Item } from "./containers.ts";
+import { listTakes, nameOk, offers, phase, pinned, pinSession, placeFor, polls, rowKey, rows, targetOf, tone, type Item } from "./containers.ts";
 
 const item = (name: string, more: Partial<Item> = {}): Item => ({
   kind: "container",
+  id: "",
   name,
   group: "",
   image: "nginx:alpine",
@@ -75,10 +76,79 @@ test("what a row offers follows from its state", () => {
   assert.equal(loop.stop, true);
 });
 
-test("a name docker wouldn't take, and anything that isn't a container, offers nothing", () => {
+test("a name docker wouldn't take, and anything that isn't a container, a service or a task, offers nothing", () => {
   const none = { shell: false, logs: false, start: false, stop: false, restart: false, details: false, pin: false };
   assert.deepEqual(offers(item("web; rm -rf /"), false), none);
-  assert.deepEqual(offers(item("web", { kind: "service" }), true), none);
+  assert.deepEqual(offers(item("web; rm -rf /", { kind: "service" }), false), none);
+  assert.deepEqual(offers(item("web", { kind: "pod" }), true), none);
+});
+
+const service = (name: string, more: Partial<Item> = {}) => item(name, { kind: "service", id: "gre8zmeb0hse", state: "3 of 3 replicas", ...more });
+const task = (name: string, service: string, more: Partial<Item> = {}) =>
+  item(name, { kind: "task", id: "d894199aaf8f", group: service, node: "mgr", state: "Running 2 minutes ago", ...more });
+
+test("a service has its logs and details, a task its shell and logs where it runs, and neither is pinned", () => {
+  const o = offers(service("web"), true);
+  assert.deepEqual([o.shell, o.logs, o.details, o.start, o.stop, o.restart, o.pin], [false, true, true, false, false, false, false]);
+  const here = offers(task("web.1.abc", "web"), true);
+  assert.deepEqual([here.shell, here.logs, here.details, here.stop, here.restart, here.start, here.pin], [true, true, false, false, false, false, false]);
+  // a task that isn't running yet has its container's logs, and no shell
+  const starting = offers(task("web.1.abc", "web", { running: false, state: "Starting 1 second ago" }), true);
+  assert.deepEqual([starting.shell, starting.logs], [false, true]);
+  // one that runs on another node has nothing here; one with no container on this node has nothing either
+  const away = task("web.3.abc", "web", { here: false, id: "", node: "worker" });
+  assert.deepEqual(Object.values(offers(away, true)), [false, false, false, false, false, false, false]);
+  assert.deepEqual(Object.values(offers(task("web.4.abc", "web", { id: "" }), true)), [false, false, false, false, false, false, false]);
+});
+
+test("a task elsewhere names its node to the backend, and a service is pinned by a name with a slash", () => {
+  assert.equal(targetOf(task("web.3.abc", "web", { here: false, node: "worker" })).elsewhere, "worker");
+  assert.equal(targetOf(task("web.1.abc", "web")).elsewhere, "");
+  assert.equal(targetOf(item("web", { id: "d89" })).elsewhere, "");
+  assert.equal(targetOf(service("web")).id, "gre8zmeb0hse");
+  assert.notEqual(rowKey(service("web")), rowKey(item("web")), "a container and a service may share a name");
+  const pin = (i: Item) => (pinned(place(), i, "logs", "default").kind as { pin: { name: string } }).pin.name;
+  assert.equal(pin(service("web")), "service/web");
+  assert.equal(pin(task("web.1.abc", "web")), "web.1.abc");
+  assert.equal(pin(item("web")), "web");
+});
+
+test("a Swarm's services come after the containers, each with its tasks under it", () => {
+  const all = [
+    task("web.2.b", "web"),
+    service("web"),
+    item("solo"),
+    task("web.10.c", "web", { running: false, state: "Failed 3 seconds ago" }),
+    service("api", { state: "0 of 1 replicas", running: false }),
+    task("web.1.a", "web", { here: false, id: "", node: "worker" }),
+    item("zed", { running: false, state: "Exited (0) 1 hour ago" }),
+    task("api.1.d", "api", { running: false, state: "Pending 1 second ago", node: "" }),
+  ];
+  const r = rows(all, "");
+  assert.deepEqual(names(r), ["solo", "zed", "web", "web.1.a", "web.2.b", "web.10.c", "api", "api.1.d"]);
+  assert.deepEqual(r.map((x) => !!x.swarm), [false, false, true, false, false, false, false, false], "the section starts at the first service");
+  assert.deepEqual(r.map((x) => !!x.nested), [false, false, false, true, true, true, false, true]);
+  assert.deepEqual(rows(all, "").map((x) => x.at), [2, 6, 1, 5, 0, 3, 4, 7], "each knows its place in the list");
+  // a search keeps the tasks that match and the service they are under, not the other services
+  assert.deepEqual(names(rows(all, "failed")), ["web", "web.10.c"]);
+  assert.deepEqual(names(rows(all, "worker")), ["web", "web.1.a"], "by node");
+  assert.deepEqual(names(rows(all, "api")), ["api", "api.1.d"], "the service's own name finds its tasks");
+  assert.deepEqual(names(rows(all, "solo")), ["solo"]);
+  // no Swarm: nothing changes
+  assert.deepEqual(rows([item("a")], "").map((x) => [x.swarm, x.nested]), [[undefined, undefined]]);
+});
+
+test("a service and a task are told by their replicas and their words", () => {
+  assert.equal(tone(service("a")), "ok");
+  assert.equal(tone(service("a", { state: "2 of 3 replicas" })), "warn");
+  assert.equal(tone(service("a", { state: "0 of 3 replicas" })), "error");
+  assert.equal(tone(service("a", { state: "0 of 0 replicas" })), "off", "scaled to none");
+  assert.equal(tone(service("a", { state: "something else" })), "off");
+  assert.equal(tone(task("a.1.x", "a")), "ok");
+  assert.equal(tone(task("a.1.x", "a", { running: false, state: "Failed 3 seconds ago: task: non-zero exit (1)" })), "error");
+  assert.equal(tone(task("a.1.x", "a", { running: false, state: "Rejected 1 second ago" })), "error");
+  assert.equal(tone(task("a.1.x", "a", { running: false, state: "Starting 1 second ago" })), "warn");
+  assert.equal(tone(task("a.1.x", "a", { running: false, state: "Shutdown 2 seconds ago" })), "off");
 });
 
 test("a state is told by its words, and its tone sums them up", () => {

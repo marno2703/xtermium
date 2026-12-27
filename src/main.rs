@@ -2153,8 +2153,8 @@ fn containers_tab(app: State<App>, mut session: Session) -> Res<u32> {
         return Err("a pinned container opens as a terminal".into());
     }
     let (place, _) = containers::place_of(&session.kind)?;
-    if place.engine != config::Engine::Docker {
-        return Err("only Docker can be opened yet".into());
+    if place.engine == config::Engine::Kubernetes {
+        return Err("only Docker and Podman can be opened yet".into());
     }
     let runner = match &session.kind {
         Kind::Containers { via: Some(ssh), .. } => containers::Runner::on((**ssh).clone(), app.prompter.clone()),
@@ -2177,11 +2177,12 @@ fn containers_tab_close(app: State<App>, id: u32) {
     }
 }
 
-/// What runs in the place now. A second ask while one is being read gets that one's answer.
+/// What runs in the place now. A second ask while one is being read gets that one's answer. `fresh` is a person's refresh, not the poll.
 #[tauri::command]
-async fn containers_list(app: State<'_, App>, id: u32) -> Res<containers::Listed> {
+async fn containers_list(app: State<'_, App>, id: u32, fresh: Option<bool>) -> Res<containers::Listed> {
     let place = app.places.lock().unwrap().get(&id).cloned().ok_or("this tab is closed")?;
-    place.list().await
+    // A person's refresh asks again whether the node is a Swarm manager; the poll leaves it be.
+    if fresh == Some(true) { place.list_fresh().await } else { place.list().await }
 }
 
 /// `start`, `stop`, `restart` or `details` on `target`, in the context the list it was clicked in

@@ -24,7 +24,13 @@ export type Item = {
 /** `actionable[i]` is whether `items[i]` may be acted on (its name is one the program takes). */
 export type Listed = { items: Item[]; actionable: boolean[]; context: string; said: string };
 /** What an action is done to (src/containers.rs `Target`). */
-export type Target = { kind: Item["kind"]; name: string; container?: string; namespace?: string };
+export type Target = { kind: Item["kind"]; name: string; id?: string; container?: string; namespace?: string; elsewhere?: string };
+
+/** What a row is called among the others: a container and a service may share a name. */
+export const rowKey = (i: Item) => `${i.kind}/${i.name}`;
+
+/** The target of an action: the row as the list gave it. A Swarm task that runs on another node says which. */
+export const targetOf = (i: Item): Target => ({ kind: i.kind, id: i.id, name: i.name, container: "", namespace: i.namespace, elsewhere: i.kind === "task" && !i.here ? i.node : "" });
 
 export type Phase = "running" | "paused" | "restarting" | "stopped";
 /** What a container is doing, from the words its engine gave: a paused one is `running: false` too. */
@@ -35,9 +41,21 @@ export function phase(i: Item): Phase {
   return "stopped";
 }
 
-/** How a state looks: the dot's colour. Never the only thing that says it: the words are beside it. */
+/** How a state looks: the dot's colour. Never the only thing that says it: the words are beside it. A service is
+ *  well when every replica runs ("3 of 3 replicas"), a task by what Swarm says of it. */
 export type Tone = "ok" | "warn" | "error" | "off";
 export function tone(i: Item): Tone {
+  if (i.kind === "service") {
+    const m = /^(\d+) of (\d+) replicas/.exec(i.state);
+    if (!m) return "off";
+    const [up, want] = [Number(m[1]), Number(m[2])];
+    return up === want ? (want > 0 ? "ok" : "off") : up > 0 ? "warn" : "error";
+  }
+  if (i.kind === "task") {
+    if (i.running) return "ok";
+    if (/^(failed|rejected|orphaned)\b/i.test(i.state)) return "error";
+    return /^(shutdown|complete|remove)\b/i.test(i.state) ? "off" : "warn";
+  }
   const p = phase(i);
   if (p === "running") return "ok";
   if (p !== "stopped") return "warn";
@@ -50,46 +68,65 @@ export type Offer = { shell: boolean; logs: boolean; start: boolean; stop: boole
 /** What can be done to a row. From what Docker 29 does (tried by hand): a paused container can't
  *  start or take a shell, but logs, stop and restart work; one that is restarting takes no shell
  *  and starts by itself. What can't be known (a container that went away since the list) is left to
- *  the engine's own words. A name the program wouldn't take, or an item that isn't a container (a Swarm service or
- *  task: a pin couldn't open it), offers nothing, pinning included. */
+ *  the engine's own words. A name the program wouldn't take offers nothing, pinning included. A Swarm
+ *  service has its logs and its details (Swarm runs the rest); a task has a shell and logs where it
+ *  runs, through its container on this node, and nothing on another node. Neither is pinned (a pin
+ *  names a container, or a Kubernetes item). */
 export function offers(i: Item, actionable: boolean): Offer {
   const none = { shell: false, logs: false, start: false, stop: false, restart: false, details: false, pin: false };
-  if (!actionable || i.kind !== "container") return none;
+  if (!actionable) return none;
+  if (i.kind === "service") return { ...none, logs: true, details: true };
+  if (i.kind === "task") return { ...none, shell: i.here && i.running && !!i.id, logs: i.here && !!i.id };
+  if (i.kind !== "container") return none;
   const p = phase(i);
   return { shell: p === "running", logs: true, start: p === "stopped", stop: p !== "stopped", restart: p !== "stopped", details: true, pin: true };
 }
 
-/** A row of the list: the item, its place in the backend's list (`Listed.actionable` goes by it), and
- *  the group's name when it is the first row of one. */
-export type Row = { item: Item; at: number; head: string | null };
+/** A row of the list: the item, its place in the backend's list (`Listed.actionable` goes by it), the group's
+ *  name when it is the first row of one, `swarm` when it opens the Swarm's services, and `nested` for a
+ *  task, drawn under its service. */
+export type Row = { item: Item; at: number; head: string | null; swarm?: boolean; nested?: boolean };
 
 const order = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
-/** The rows to show: those holding every word of `query` (in name, image, state or group, in any
+/** The rows to show: those holding every word of `query` (in name, image, state, group or node, in any
  *  case), the group of no name first and then the others as they came, each with the running first
- *  and then by name, so a poll doesn't shuffle them. */
+ *  and then by name, so a poll doesn't shuffle them. A Swarm's services come after the containers, each
+ *  with its tasks under it (a task's group is its service): a service stays while one of its tasks matches. */
 export function rows(items: Item[], query: string): Row[] {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-  const all = items.map((item, at) => ({ item, at })).filter(({ item: i }) => {
-    const hay = `${i.name} ${i.image} ${i.state} ${i.group}`.toLowerCase();
+  const holds = (i: Item) => {
+    const hay = `${i.name} ${i.image} ${i.state} ${i.group} ${i.node}`.toLowerCase();
     return words.every((w) => hay.includes(w));
-  });
+  };
+  const all = items.map((item, at) => ({ item, at })).filter(({ item: i }) => i.kind !== "service" && i.kind !== "task" && holds(i));
   const groups = [...new Set(all.map((r) => r.item.group))].sort((a, b) => (a === "" ? -1 : b === "" ? 1 : 0));
-  return groups.flatMap((g) =>
+  const plain: Row[] = groups.flatMap((g) =>
     all
       .filter((r) => r.item.group === g)
       .sort((a, b) => Number(b.item.running) - Number(a.item.running) || order.compare(a.item.name, b.item.name))
       .map((r, n) => ({ ...r, head: g && n === 0 ? g : null })),
   );
+  const tasks = items.map((item, at) => ({ item, at })).filter(({ item: i }) => i.kind === "task" && holds(i));
+  const services = items
+    .map((item, at) => ({ item, at }))
+    .filter(({ item: i }) => i.kind === "service" && (holds(i) || tasks.some((t) => t.item.group === i.name)))
+    .sort((a, b) => Number(b.item.running) - Number(a.item.running) || order.compare(a.item.name, b.item.name));
+  const swarm: Row[] = services.flatMap((s) => [
+    { ...s, head: null },
+    ...tasks.filter((t) => t.item.group === s.item.name).sort((a, b) => order.compare(a.item.name, b.item.name)).map((t) => ({ ...t, head: null, nested: true })),
+  ]);
+  if (swarm.length) swarm[0].swarm = true;
+  return [...plain, ...swarm];
 }
 
 /** The unsaved session a shell or logs tab runs: the place's own, as a pin of `item`, named
- *  `<item> · <place>`. It carries `context`, the one the list it was clicked in came with, so it goes where
+ *  `<item> · <place>` (a Swarm service is pinned as `service/<name>`: no container's name has a slash). It carries `context`, the one the list it was clicked in came with, so it goes where
  *  that list came from, unless the place names a context itself. */
 export function pinned(place: Session, item: Item, open: "shell" | "logs", context: string): Session {
   const { id: _id, folder: _folder, notes: _notes, modified: _modified, ...rest } = structuredClone(place);
   if (rest.kind.type !== "containers") throw new Error("not a Containers session");
-  return { ...rest, id: "", folder: "", notes: "", name: `${item.name} · ${place.name}`, kind: { ...rest.kind, context: rest.kind.context || context, pin: { name: item.name, open } } };
+  return { ...rest, id: "", folder: "", notes: "", name: `${item.name} · ${place.name}`, kind: { ...rest.kind, context: rest.kind.context || context, pin: { name: item.kind === "service" ? `service/${item.name}` : item.name, open } } };
 }
 
 /** "Pin as a session": the session a click on Shell would open, saved. It lands beside the place's own

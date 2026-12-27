@@ -1852,5 +1852,16 @@
   "Start a container, or open its shell or logs": "Démarrer un conteneur, ou ouvrir son shell ou ses journaux",
   "Stop or restart a container": "Arrêter ou redémarrer un conteneur",
   "xtermium always asks you before it stops or restarts a container, whatever Settings › Permissions says.": "xtermium vous demande toujours avant d'arrêter ou de redémarrer un conteneur, quoi que disent Réglages › Autorisations.",
-  "Containers of a Containers session: containers (what runs there), container (shell, logs, start, stop, restart). Stop and restart always ask you.": "Conteneurs d'une session de conteneurs : containers (ce qui s'y exécute), container (shell, logs, start, stop, restart). L'arrêt et le redémarrage vous demandent toujours."
+  "Containers of a Containers session: containers (what runs there), container (shell, logs, start, stop, restart). Stop and restart always ask you.": "Conteneurs d'une session de conteneurs : containers (ce qui s'y exécute), container (shell, logs, start, stop, restart). L'arrêt et le redémarrage vous demandent toujours.",
+  "connection: {context}": "connexion : {context}",
+  "The connection this list was read in": "La connexion avec laquelle cette liste a été lue",
+  "Services (Swarm)": "Services (Swarm)",
+  "A service has no shell. Open one in one of its tasks.": "Un service n'a pas de shell. Ouvre-en un dans l'une de ses tâches.",
+  "It runs on {node}. Open a place on that node for a shell.": "Elle tourne sur {node}. Ouvre un lieu sur ce nœud pour avoir un shell.",
+  "It runs on {node}. Open a place on that node for its logs.": "Elle tourne sur {node}. Ouvre un lieu sur ce nœud pour voir ses journaux.",
+  "Swarm hasn't put it on a node yet.": "Swarm ne l'a pas encore placée sur un nœud.",
+  "Its container isn't on this node yet.": "Son conteneur n'est pas encore sur ce nœud.",
+  "The node it runs on": "Le nœud sur lequel elle tourne",
+  "Connection": "Connexion",
+  "the default one": "la connexion par défaut"
 }

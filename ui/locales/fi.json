@@ -1852,5 +1852,16 @@
   "Start a container, or open its shell or logs": "Käynnistä kontti tai avaa sen komentotulkki tai lokit",
   "Stop or restart a container": "Pysäytä tai käynnistä kontti uudelleen",
   "xtermium always asks you before it stops or restarts a container, whatever Settings › Permissions says.": "xtermium kysyy aina sinulta ennen kuin se pysäyttää tai käynnistää kontin uudelleen, mitä Asetukset › Käyttöoikeudet ikinä sanookaan.",
-  "Containers of a Containers session: containers (what runs there), container (shell, logs, start, stop, restart). Stop and restart always ask you.": "Konttisession kontit: containers (mitä siellä pyörii), container (shell, logs, start, stop, restart). Pysäytys ja uudelleenkäynnistys kysyvät aina sinulta."
+  "Containers of a Containers session: containers (what runs there), container (shell, logs, start, stop, restart). Stop and restart always ask you.": "Konttisession kontit: containers (mitä siellä pyörii), container (shell, logs, start, stop, restart). Pysäytys ja uudelleenkäynnistys kysyvät aina sinulta.",
+  "connection: {context}": "yhteys: {context}",
+  "The connection this list was read in": "Yhteys, jolla tämä luettelo luettiin",
+  "Services (Swarm)": "Palvelut (Swarm)",
+  "A service has no shell. Open one in one of its tasks.": "Palvelulla ei ole komentotulkkia. Avaa sellainen jossakin sen tehtävistä.",
+  "It runs on {node}. Open a place on that node for a shell.": "Se toimii solmussa {node}. Avaa paikka kyseisessä solmussa komentotulkkia varten.",
+  "It runs on {node}. Open a place on that node for its logs.": "Se toimii solmussa {node}. Avaa paikka kyseisessä solmussa sen lokeja varten.",
+  "Swarm hasn't put it on a node yet.": "Swarm ei ole vielä sijoittanut sitä solmuun.",
+  "Its container isn't on this node yet.": "Sen säiliö ei ole vielä tässä solmussa.",
+  "The node it runs on": "Solmu, jossa se toimii",
+  "Connection": "Yhteys",
+  "the default one": "oletus"
 }

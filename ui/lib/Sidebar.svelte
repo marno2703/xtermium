@@ -81,7 +81,7 @@
     } else if (k.type === "containers") {
       add(_("Engine"), ENGINES.find(([id]) => id === k.engine)?.[1]);
       add(_("Where"), !k.on ? _("This computer") : (sshSessions(app.store.session).find((o) => o.id === k.on)?.label ?? _("Server missing, pick it again")));
-      add(_("Context"), k.context);
+      add(k.engine === "podman" ? _("Connection") : _("Context"), k.context);
       add(_("Namespace"), k.engine === "kubernetes" && k.namespace);
       add(_("Program"), k.program && here(k.program));
       add(_("Container"), k.pin && (k.pin.container ? `${k.pin.name} (${k.pin.container})` : k.pin.name));

@@ -418,7 +418,7 @@
         <!-- A server that is gone stays as it was until another is picked. -->
         {#if c.on && !sshSessions(app.store.session).some((o) => o.id === c.on)}<option value={c.on}>{_("Server missing, pick it again")}</option>{/if}
       </select>
-      <span>{_("Context")}</span><input bind:value={() => c.context ?? "", (v) => (c.context = v)} placeholder={_("the current one")} spellcheck="false" />
+      <span>{c.engine === "podman" ? _("Connection") : _("Context")}</span><input bind:value={() => c.context ?? "", (v) => (c.context = v)} placeholder={c.engine === "podman" ? _("the default one") : _("the current one")} spellcheck="false" />
       {#if c.engine === "kubernetes"}
         <span>{_("Namespace")}</span><input bind:value={() => c.namespace ?? "", (v) => (c.namespace = v)} placeholder={_("empty shows every namespace")} spellcheck="false" />
       {/if}
