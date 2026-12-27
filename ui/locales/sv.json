@@ -1794,5 +1794,12 @@
   "Access key ID": "Åtkomstnyckelns ID",
   "Secret key": "Hemlig nyckel",
   "Leave the password out of the address": "Lämna lösenordet utanför adressen",
-  "xtermium asks for it when it connects": "xtermium frågar efter det när det ansluter"
+  "xtermium asks for it when it connects": "xtermium frågar efter det när det ansluter",
+  "A transfer is still running. It stops if you go on.": "En överföring pågår fortfarande. Den stoppas om du fortsätter.",
+  "{n} transfers are running or waiting. They stop if you go on.": "{n} överföringar pågår eller väntar. De stoppas om du fortsätter.",
+  "{name} is being written straight over a file that was already there. If it stops now, that file stays half written and its old contents are gone.": "{name} skrivs direkt över en fil som redan fanns. Stoppas den nu blir filen halvskriven och dess gamla innehåll är borta.",
+  "Reconnect {name}?": "Återansluta {name}?",
+  "Ctrl+right-click for xtermium's menu: put back, close": "Ctrl+högerklicka för xtermiums meny: sätt tillbaka, stäng",
+  "Stop anyway": "Stoppa ändå",
+  "Let it finish": "Låt den bli klar"
 }

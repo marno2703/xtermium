@@ -67,6 +67,10 @@
     connected?: boolean;
     /** A Local file tab with changes that aren't saved: closing it asks. */
     unsaved?: boolean;
+    /** A File transfer tab with transfers that run or wait (how many), and the file name of the one
+     *  that is writing straight over a file that was there ("" when none): closing or connecting again asks. */
+    working?: number;
+    over?: string;
     label?: string;
     color?: string;
     /** The tab group it's in, by id. */
@@ -153,6 +157,25 @@
    *  about one after the other, the first here. */
   let discarding = $state<Tab[]>([]);
   const askDiscard = (t: Tab) => void (discarding.some((x) => x.key === t.key) || discarding.push(t));
+  /** File transfer tabs asked to close or to connect again while transfers run in them: asked about one
+   *  after the other, the first here. */
+  type Stopping = { t: Tab; again: boolean; /** What ran when it was asked: a transfer that ends meanwhile doesn't change the question. */ n: number; over: string };
+  let stopping = $state<Stopping[]>([]);
+  const askStop = (t: Tab, again: boolean) => void (stopping.some((x) => x.t.key === t.key) || stopping.push({ t, again, n: t.working ?? 0, over: t.over ?? "" }));
+  /** The answer for one: stopped, then closed or connected again; or let be. */
+  function stopFor(s: Stopping, yes: boolean) {
+    stopping = stopping.filter((x) => x.t.key !== s.t.key);
+    if (!yes) return refocus();
+    if (s.again) reconnect(s.t.key, true);
+    else close(s.t.key, true);
+  }
+  /** What the question says of the transfers: the one that overwrites first, else how many there are. */
+  function workingText(list: { n: number; over: string }[]) {
+    const n = list.reduce((a, t) => a + t.n, 0);
+    const over = list.find((t) => t.over)?.over;
+    if (over) return _("{name} is being written straight over a file that was already there. If it stops now, that file stays half written and its old contents are gone.", { name: over });
+    return n === 1 ? _("A transfer is still running. It stops if you go on.") : _("{n} transfers are running or waiting. They stop if you go on.", { n });
+  }
   /** The answer for one: saved and closed, closed without saving, or kept. */
   async function discard(t: Tab, how: "save" | "lose" | "keep") {
     if (how === "lose" || (how === "save" && (await files[t.key]?.save()))) close(t.key, true);
@@ -165,8 +188,10 @@
   let leaving = $state<{ exit: boolean; error: string } | null>(null);
   // (A tab closed without saving, still in its seconds of grace, isn't asked about again.)
   const unsavedTabs = $derived(tabs.filter((t) => t.unsaved && !t.closed));
+  /** File transfer tabs with transfers that run: quitting stops them (`unsaved_go` does). */
+  const workingTabs = $derived(tabs.filter((t) => t.working && !t.closed));
   mine<{ exit: boolean }>("unsaved-close", ({ payload }) => {
-    if (unsavedTabs.length) leaving = { exit: payload.exit, error: "" };
+    if (unsavedTabs.length || workingTabs.length) leaving = { exit: payload.exit, error: "" };
     else invoke("unsaved_go", { exit: payload.exit });
   });
   /** Saves every unsaved editor tab, then goes on with the close; a save that fails stops it. */
@@ -953,14 +978,17 @@
    *  by mistake can be taken back; `now` ends it at once, as does closing it again from there.
    *  A remote desktop ends at once: nothing is lost with its connection (the desktop stays as it
    *  was on the server), and one kept running would hold a shared screen for those seconds. Its
-   *  note's Reopen connects again. */
+   *  note's Reopen connects again. So does a File transfer tab with transfers that run: it was
+   *  asked about, and one kept running for those seconds would go on writing over files. */
   function close(key: number, force = false, now = false) {
     const t = tabs.find((t) => t.key === key);
     const heir = nextTo(key);
     // Changes that aren't saved are asked about whatever the setting: closing would lose them.
     if (!force && t?.unsaved) return askDiscard(t);
+    // Transfers that run stop with the tab, the usual question or not (the one writing over a file asks with care).
+    if (!force && t?.working && !t.closed) return askStop(t, false);
     if (!force && t?.alive && app.settings?.confirm_close && !coopTab(t) && t.session.kind.type !== "file") return void (closing = t);
-    const grace = t && isDesktop(t.session.kind) ? 0 : (app.settings?.close_grace ?? 0) * 1000;
+    const grace = t && (isDesktop(t.session.kind) || t.working) ? 0 : (app.settings?.close_grace ?? 0) * 1000;
     if (t && !now && !grace && app.settings?.close_grace && !t.closed && !t.detached && !coopTab(t)) sayClosed(_("Closed {name}.", { name: titleOf(t) }), () => void open(t.session));
     if (t && !now && grace && !t.closed && !t.detached && !coopTab(t)) {
       t.closed = Date.now() + grace;
@@ -1019,7 +1047,8 @@
   function closeAll(gone: Tab[]) {
     // Changes that aren't saved are asked about here too: closing would lose them.
     const unsaved = gone.filter((t) => t.unsaved);
-    gone = gone.filter((t) => !t.unsaved);
+    const working = gone.filter((t) => !t.unsaved && t.working);
+    gone = gone.filter((t) => !t.unsaved && !t.working);
     // Asked for by name from the menu: no "close it anyway?" for each one. What was still
     // connected is named afterwards, with a way to connect again.
     const live = gone.filter((t) => t.alive);
@@ -1031,6 +1060,7 @@
         () => live.forEach((t) => (tabs.includes(t) && t.closed ? reopen(t.key) : open(t.session))),
       );
     unsaved.forEach(askDiscard);
+    working.forEach((t) => askStop(t, false));
   }
 
   // ---- more tabs than the strip shows: it scrolls (the wheel, Ctrl+Tab, Alt+1–9), fades at an end
@@ -1558,18 +1588,20 @@
   /** The number a tab had before it was connected again, by its new key, until it has another (`started`). */
   const renumbered = new Map<number, number>();
   /** Connect again: a new key remounts the tab's view, which drops the old connection. */
-  function reconnect(key: number) {
+  function reconnect(key: number, force = false) {
     const t = tabs.find((t) => t.key === key);
     if (!t) return;
     // An editor tab would read its file again, over what was typed.
     if (t.unsaved) return askDiscard(t);
+    // Transfers in a File transfer tab end with its connection.
+    if (!force && t.working) return askStop(t, true);
     const k = nextKey++;
     const old = t.id || renumbered.get(key);
     if (old) renumbered.set(k, old);
     renumbered.delete(key);
     panes = panes.map((p) => (p === key ? k : p));
     if (pin?.key === key) pin.key = k;
-    Object.assign(t, { key: k, id: 0, alive: true, title: t.session.name, attach: undefined });
+    Object.assign(t, { key: k, id: 0, alive: true, title: t.session.name, attach: undefined, working: 0, over: "" });
   }
 
   /** Shells, agents and SSH sessions open their folder in VS Code; an SSH session's on its host. */
@@ -2827,6 +2859,7 @@
                   attach={t.attach}
                   active={pane === focus}
                   onid={(id) => started(t.key, id)}
+                  onbusy={(working, over) => update(t.key, { working, over })}
                   onfocus={() => (focus = pane)}
                   onedit={(path, on) => open({ ...newSession("file", "", path.split(/[\\/]/).pop() || path), kind: on === null ? { type: "file", path } : { type: "file", path, on } })}
                 />
@@ -3274,13 +3307,23 @@
   {#if leaving}
     {@const l = leaving}
     <Modal title={l.exit ? _("Quit xtermium?") : _("Close this window?")} width={377} onclose={keepEditing}>
-      <p>{_("These files have changes that aren't saved: {names}", { names: unsavedTabs.map(titleOf).join(", ") })}</p>
+      {#if unsavedTabs.length}<p>{_("These files have changes that aren't saved: {names}", { names: unsavedTabs.map(titleOf).join(", ") })}</p>{/if}
+      {#if workingTabs.length}<p>{workingText(workingTabs.map((t) => ({ n: t.working ?? 0, over: t.over ?? "" })))}</p>{/if}
       {#if l.error}<p class="error" role="alert">{l.error}</p>{/if}
-      <div class="row wrap">
-        <button class="primary" onclick={() => leave(true)}>{l.exit ? _("Save all and quit") : _("Save all and close")}</button>
-        <button class="danger" onclick={() => leave(false)}>{l.exit ? _("Quit without saving") : _("Close without saving")}</button>
-        <button {@attach (el) => el.focus()} onclick={keepEditing}>{_("Keep editing")}</button>
-      </div>
+      {#if unsavedTabs.length}
+        <div class="row wrap">
+          <button class="primary" onclick={() => leave(true)}>{l.exit ? _("Save all and quit") : _("Save all and close")}</button>
+          <button class="danger" onclick={() => leave(false)}>{l.exit ? _("Quit without saving") : _("Close without saving")}</button>
+          <button {@attach (el) => el.focus()} onclick={keepEditing}>{_("Keep editing")}</button>
+        </div>
+      {:else}
+        <!-- Enter lets the transfers be when one is written over a file that was there: that can't be undone. -->
+        {@const over = workingTabs.some((t) => t.over)}
+        <div class="row">
+          <button class="primary danger" {@attach (el) => void (!over && el.focus())} onclick={() => leave(false)}>{_("Stop anyway")}</button>
+          <button {@attach (el) => void (over && el.focus())} onclick={keepEditing}>{over ? _("Let it finish") : _("Cancel")}</button>
+        </div>
+      {/if}
     </Modal>
   {/if}
   {#if discarding.length}
@@ -3293,6 +3336,21 @@
           <button class="primary" onclick={() => discard(t, "save")}>{_("Save and close")}</button>
           <button class="danger" onclick={() => discard(t, "lose")}>{_("Close without saving")}</button>
           <button data-enter {@attach (el) => el.focus()} onclick={() => discard(t, "keep")}>{_("Keep editing")}</button>
+        </div>
+      {/key}
+    </Modal>
+  {/if}
+  {#if stopping.length}
+    {@const s = stopping[0]}
+    {@const over = !!s.over}
+    <Modal title={s.again ? _("Reconnect {name}?", { name: titleOf(s.t) }) : _("Close {name}?", { name: titleOf(s.t) })} width={377} onclose={() => stopFor(s, false)}>
+      <p>{workingText([s])}</p>
+      <!-- Drawn anew for each tab, so the keyboard starts on the right button every time. -->
+      {#key s.t.key}
+        <div class="row">
+          <!-- Enter lets it be when that can't be undone (a file written over); else it does the obvious thing, as Close tab does. -->
+          <button class="primary danger" {@attach (el) => void (!over && el.focus())} onclick={() => stopFor(s, true)}>{over ? _("Stop anyway") : s.again ? _("Reconnect tab") : _("Close tab")}</button>
+          <button {@attach (el) => void (over && el.focus())} onclick={() => stopFor(s, false)}>{over ? _("Let it finish") : _("Cancel")}</button>
         </div>
       {/key}
     </Modal>

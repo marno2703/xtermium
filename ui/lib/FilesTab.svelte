@@ -18,6 +18,7 @@
     attach = 0,
     active = false,
     onid,
+    onbusy,
     onfocus,
     onedit,
   }: {
@@ -27,6 +28,9 @@
     active?: boolean;
     /** The backend tab is up: its number. */
     onid: (id: number) => void;
+    /** How many transfers run or wait in the two columns, and the file name of the one writing straight over a file
+     *  that was there (""): closing or connecting the tab again asks while there are any. */
+    onbusy?: (working: number, over: string) => void;
     onfocus: () => void;
     /** Edit a file in a tab of its own: this computer's (no `on`), or the server's, read over this tab. */
     onedit?: (path: string, on: number | null) => void;
@@ -87,6 +91,11 @@
     if (ids && !released) invoke("files_tab_close", { id: ids.id });
   });
 
+  const live = $derived([...(left?.transfers ?? []), ...(right?.transfers ?? [])].filter((t) => t.ok === null));
+  const working = $derived(live.length);
+  const over = $derived(live.find((t) => t.over)?.label ?? "");
+  $effect(() => onbusy?.(working, over));
+
   /** The columns that have something picked to copy, the one last used first. */
   const source = () => {
     const [a, b] = side === "left" ? [leftList, rightList] : [rightList, leftList];
@@ -113,7 +122,7 @@
       <div class="row switch">
         <div class="seg" role="group" aria-label={_("Show")}>
           <button class:selected={side === "left"} aria-pressed={side === "left"} onclick={() => (side = "left")}>{_("This computer")}</button>
-          <button class:selected={side === "right"} aria-pressed={side === "right"} onclick={() => (side = "right")}>{session.name}</button>
+          <button class:selected={side === "right"} aria-pressed={side === "right"} title={session.name} onclick={() => (side = "right")}>{session.name}</button>
         </div>
         <span class="grow"></span>
         {@render copy()}
@@ -213,6 +222,24 @@
   .head {
     flex: none;
     min-width: 0;
+  }
+  /* a long session name gives way in the switch, with an ellipsis, and the copy button stays in view */
+  .switch {
+    min-width: 0;
+  }
+  .switch .seg {
+    flex-wrap: nowrap;
+    min-width: 0;
+  }
+  .switch .seg button {
+    /* (a flex button's text is no block to cut with an ellipsis) */
+    display: block;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .switch .seg button:first-child {
+    flex: none;
   }
   .head h3 {
     overflow: hidden;

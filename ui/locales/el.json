@@ -1794,5 +1794,12 @@
   "Access key ID": "Αναγνωριστικό κλειδιού πρόσβασης",
   "Secret key": "Μυστικό κλειδί",
   "Leave the password out of the address": "Αφήστε τον κωδικό έξω από τη διεύθυνση",
-  "xtermium asks for it when it connects": "Το xtermium τον ζητά όταν συνδέεται"
+  "xtermium asks for it when it connects": "Το xtermium τον ζητά όταν συνδέεται",
+  "A transfer is still running. It stops if you go on.": "Μια μεταφορά εκτελείται ακόμη. Θα σταματήσει αν συνεχίσετε.",
+  "{n} transfers are running or waiting. They stop if you go on.": "{n} μεταφορές εκτελούνται ή περιμένουν. Θα σταματήσουν αν συνεχίσετε.",
+  "{name} is being written straight over a file that was already there. If it stops now, that file stays half written and its old contents are gone.": "Το {name} γράφεται απευθείας πάνω σε ένα αρχείο που υπήρχε ήδη. Αν σταματήσει τώρα, το αρχείο αυτό μένει μισογραμμένο και το παλιό περιεχόμενό του χάνεται.",
+  "Reconnect {name}?": "Επανασύνδεση του {name};",
+  "Ctrl+right-click for xtermium's menu: put back, close": "Ctrl+δεξί κλικ για το μενού του xtermium: επαναφορά, κλείσιμο",
+  "Stop anyway": "Διακοπή παρ' όλα αυτά",
+  "Let it finish": "Να ολοκληρωθεί"
 }

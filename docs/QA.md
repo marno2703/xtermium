@@ -294,11 +294,11 @@ Still to see:
 ## File transfer tabs
 
 Seen working on Windows 11 over the webview's DevTools: a File transfer session over SFTP
-(against a throwaway SSH server), over S3 (against a local Garage server, plain HTTP, path
-style) and over FTP (against a local vsftpd, plain and with explicit TLS on a self-signed
+(against a throwaway SSH server), over S3 (against a local Garage server, over `http://`, path
+style) and over FTP (against a local vsftpd, unencrypted and with explicit TLS on a self-signed
 certificate); the two columns, the copies between them, Stop, Replace and Keep both, the bin on
 this computer, the Transfers list; the palette's `sftp://` and `ftp://` addresses (each to its
-listing, `ftp://` through its question about plain FTP) and `s3://` up to the key ID and the
+listing, `ftp://` through its question about unencrypted FTP) and `s3://` up to the key ID and the
 secret key questions (cancelled there: no server on the internet); an assistant's `open` with
 each, its question, `files` and `file_read` on the server's column through the test copy's own
 command line and MCP port. Still to see:
@@ -319,7 +319,7 @@ command line and MCP port. Still to see:
   samples), ProFTPD and Pure-FTPd (their links), a certificate the system vouches for, a server
   that insists on TLS 1.3 only, names that aren't UTF-8, and the trusted fingerprints kept
   between two computers (`Known` sync).
-- The question before plain FTP (`ftp://host` from the palette, a session set to None) and its
+- The question before unencrypted FTP (`ftp://host` from the palette, a session set to None) and its
   answer remembered for that host: seen against local test servers only.
 - Assistants on a File transfer tab: seen through the test copy's command line and MCP port, over
   SFTP; not with a real assistant, S3 or FTP, nor an upload or a download.
@@ -331,6 +331,20 @@ command line and MCP port. Still to see:
   open from an address saved as a session, on a second computer.
 - The two tests that start a real Tauri app (the Files tab's end-to-end ones) need a display on
   Linux (GTK): they are built on Windows and Linux only, and nothing runs them on Linux here.
+
+Seen in the app on Windows after the final review (FTP against pyftpdlib, throttled): a copy of a 40 MB
+file inside one column (down to a file in the temp folder and up again, the row counting both, Stop in
+either half leaving nothing there or on the server); closing a tab, connecting it again and quitting
+while a transfer runs, and while one is written over a file (the question, Enter on Let it finish, Stop
+anyway cleaning up, the queued delete never starting); a tab moved to its own window and back with a
+transfer running; a right-click there (the list's menu) and Ctrl+right-click (the window's); Try again
+on a server that was down; a rename of case alone on this computer and on FTP; a long session name
+in the narrow switch cut with an ellipsis. Not seen: closing with SFTP, S3 or SMB jobs running
+(unit-tested through one shared path); quitting with several windows; a hidden column's list losing its
+scroll place where the web view resets it (not reproduced on WebView2; macOS and Linux unchecked);
+the question about a password left open when its tab is closed (it stays for the seconds a closed tab
+can be reopened, then goes); a rename of case alone on a server that tells the cases apart; a copy
+inside one SMB share or between two, whose one connection was reasoned about, not run.
 
 ## Bug hunt of 2026-12-26
 

@@ -1,7 +1,8 @@
 <script lang="ts">
   // A terminal, RDP or File transfer tab moved to a window of its own (App.svelte `detach`): just the tab, its
   // connection carried over. Right-click for its menu (Ctrl+right-click on a remote desktop, whose
-  // right button is the desktop's); closing the window puts it back.
+  // right button is the desktop's, and on a File transfer tab, whose right button is its file menu's);
+  // closing the window puts it back.
   import { invoke } from "@tauri-apps/api/core";
   import { emitTo, listen } from "@tauri-apps/api/event";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -33,8 +34,8 @@
   /** A File transfer tab: two columns of files, no terminal. */
   const transfer = tab.session.kind.type === "files";
   /** A remote desktop's window says once how to reach the menu. */
-  let hint = $state(desktop);
-  if (desktop) setTimeout(() => (hint = false), 5000);
+  let hint = $state(desktop || transfer);
+  if (desktop || transfer) setTimeout(() => (hint = false), 5000);
   let ctx = $state<{ x: number; y: number } | null>(null);
   let systemDark = $state(matchMedia("(prefers-color-scheme: dark)").matches);
   matchMedia("(prefers-color-scheme: dark)").addEventListener("change", (e) => (systemDark = e.matches));
@@ -86,9 +87,10 @@
   }
 
   /** The right button opens the menu instead of reaching the terminal (no right-click paste here);
-   *  on a remote desktop, Ctrl+right-click does, and the right button alone is the desktop's. */
+   *  on a remote desktop or a File transfer tab, Ctrl+right-click does, and the right button alone is
+   *  the desktop's, or the file list's menu. */
   function pointer(e: PointerEvent) {
-    if (e.button !== 2 || (desktop && !e.ctrlKey)) return;
+    if (e.button !== 2 || ((desktop || transfer) && !e.ctrlKey)) return;
     hint = false;
     e.preventDefault();
     e.stopPropagation();
@@ -99,7 +101,8 @@
 <svelte:window onkeydowncapture={keydown} onclick={() => (ctx = null)} />
 
 {#if ready}
-  <div class="detached" onpointerdowncapture={pointer} onpointerupcapture={pointer} role="presentation">
+  <!-- (The list's menu opens on the contextmenu that follows a right button: the window's own menu has that one to itself.) -->
+  <div class="detached" onpointerdowncapture={pointer} onpointerupcapture={pointer} oncontextmenucapture={(e) => transfer && e.ctrlKey && (e.preventDefault(), e.stopPropagation())} role="presentation">
     {#if transfer}
       <FilesTab bind:this={view} session={tab.session} attach={tab.id} active onid={() => {}} onfocus={() => {}} />
     {:else if desktop}
@@ -119,7 +122,7 @@
         onzoom={(scope, by) => (scope === "tab" ? (zoom = zoomed(zoom, by)) : emitTo("main", "font-step", by))}
       />
     {/if}
-    {#if hint}<div class="hint" role="status"><Keys bare text={_("Ctrl+right-click for xtermium's menu: put back, paste, close")} /></div>{/if}
+    {#if hint}<div class="hint" role="status"><Keys bare text={transfer ? _("Ctrl+right-click for xtermium's menu: put back, close") : _("Ctrl+right-click for xtermium's menu: put back, paste, close")} /></div>{/if}
   </div>
   {#if ctx}
     <div class="menu" {@attach menu(() => (ctx = null), ctx.x, ctx.y)}>

@@ -1794,5 +1794,12 @@
   "Access key ID": "ID de clé d'accès",
   "Secret key": "Clé secrète",
   "Leave the password out of the address": "Laissez le mot de passe hors de l'adresse",
-  "xtermium asks for it when it connects": "xtermium le demande à la connexion"
+  "xtermium asks for it when it connects": "xtermium le demande à la connexion",
+  "A transfer is still running. It stops if you go on.": "Un transfert est encore en cours. Il s'arrête si vous continuez.",
+  "{n} transfers are running or waiting. They stop if you go on.": "{n} transferts sont en cours ou en attente. Ils s'arrêtent si vous continuez.",
+  "{name} is being written straight over a file that was already there. If it stops now, that file stays half written and its old contents are gone.": "{name} est écrit directement sur un fichier qui existait déjà. S'il s'arrête maintenant, ce fichier reste à moitié écrit et son ancien contenu est perdu.",
+  "Reconnect {name}?": "Reconnecter {name} ?",
+  "Ctrl+right-click for xtermium's menu: put back, close": "Ctrl+clic droit pour le menu de xtermium : remettre, fermer",
+  "Stop anyway": "Arrêter quand même",
+  "Let it finish": "Le laisser finir"
 }

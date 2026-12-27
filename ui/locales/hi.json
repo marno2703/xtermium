@@ -1794,5 +1794,12 @@
   "Access key ID": "एक्सेस की ID",
   "Secret key": "गुप्त कुंजी",
   "Leave the password out of the address": "पते में पासवर्ड न डालें",
-  "xtermium asks for it when it connects": "कनेक्ट करते समय xtermium उसे पूछता है"
+  "xtermium asks for it when it connects": "कनेक्ट करते समय xtermium उसे पूछता है",
+  "A transfer is still running. It stops if you go on.": "एक ट्रांसफ़र अभी चल रहा है। आगे बढ़ने पर वह रुक जाएगा।",
+  "{n} transfers are running or waiting. They stop if you go on.": "{n} ट्रांसफ़र चल रहे हैं या प्रतीक्षा में हैं। आगे बढ़ने पर वे रुक जाएँगे।",
+  "{name} is being written straight over a file that was already there. If it stops now, that file stays half written and its old contents are gone.": "{name} को पहले से मौजूद फ़ाइल के ऊपर सीधे लिखा जा रहा है। अभी रोकने पर वह फ़ाइल आधी लिखी रह जाएगी और उसकी पुरानी सामग्री चली जाएगी।",
+  "Reconnect {name}?": "{name} फिर से कनेक्ट करें?",
+  "Ctrl+right-click for xtermium's menu: put back, close": "xtermium के मेनू के लिए Ctrl+राइट-क्लिक: वापस रखें, बंद करें",
+  "Stop anyway": "फिर भी रोकें",
+  "Let it finish": "इसे पूरा होने दें"
 }
