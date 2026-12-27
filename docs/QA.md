@@ -8,6 +8,8 @@ it went in an issue or a pull request, and remove the item once it has held up.
 ## Terminal Co-op
 
 Needs two (or three) Pro accounts on separate machines, joined in one ring through the relay.
+Co-op itself works between Windows and Linux, both ways (2026-12-27); not yet tried on macOS.
+What is left:
 
 - A ring of more than three people (up to nine): seen here with two, on one computer, against a
   local sync server and without the relay.
@@ -19,9 +21,11 @@ Needs two (or three) Pro accounts on separate machines, joined in one ring throu
 - Reaching your own computer (Settings › Account and sync): seen working between two xtermiums
   on one computer holding the same data key, against a local sync server: listing, pairing by
   the code, the proof, typing in a shell, disconnecting, the reached computer locking, turning
-  it off, starting a ring and quitting, and a pairing removed in the app and on the account page. Not yet between two real computers through the relay, not with remote
-  desktops, websites or BMC consoles (driven without an ask), not with two computers reaching
-  one at once, and not on macOS or Linux.
+  it off, starting a ring and quitting, and a pairing removed in the app and on the account
+  page. Pairing also works between two real computers, Windows and Linux, both ways
+  (2026-12-27). Not yet known to work through the relay, not with remote desktops, websites or
+  BMC consoles (driven without an ask), not with two computers reaching one at once, and not
+  on macOS.
 
 - Shared selections: everyone selects on their own, and each selection is drawn in its
   person's ring colour in every window.
