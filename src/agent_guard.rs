@@ -197,6 +197,10 @@ fn far_end(t: &Tunnel) -> Option<Place> {
 
 /// What the targets of a call are worked out from.
 pub struct World<'a> {
+
+    // One snapshot for all sessions involved in a permission check.
+    ssh_config: &'a crate::ssh_config::Config,
+
     /// The workspace in use, its name, and the others (`App::store`, `App::rest`): a rule holds
     /// whichever workspace its session is in.
     pub store: &'a Store,
@@ -257,6 +261,31 @@ impl World<'_> {
             }
             Kind::Shell { .. } | Kind::Agent { .. } | Kind::File { .. } => vec![],
         };
+
+        // Fork: keep the original alias in scope and apply rules on its resolved SSH address too.
+        let ssh_target = match kind {
+
+            Kind::Ssh(s) => Some((&s.target, &s.jump)),
+            Kind::Files { how: FilesHow::Sftp, target, jump, .. } => Some((target, jump)),
+            _ => None,
+
+        };
+
+        if let Some((target, jump)) = ssh_target {
+
+            let mut endpoint = target.clone();
+            self.store.resolve_endpoint(&mut endpoint);
+
+            if let Ok((resolved, _)) = self.ssh_config.resolve(&endpoint)
+                && (resolved.host != target.host || resolved.port != target.port)
+            {
+
+                all.extend(direct(&resolved.host, resolved.port, jump.clone().or_else(|| self.store.endpoint_gateway(target))));
+
+            }
+
+        }
+
         let mut i = 0;
         while let Some((host, port)) = all.get(i).cloned() {
             let through = self.store.tunnels.iter().filter(|t| host == "localhost" && t.kind == TunnelKind::Local && t.listen_port == port);
@@ -823,9 +852,10 @@ fn look(handle: &AppHandle, tool: &str, args: &Value) -> Result<(Vec<Target>, Ve
         let s = app.settings.lock().unwrap();
         (s.agent_rule, s.agent_grants.clone())
     };
+    let ssh_config = crate::ssh_config::Config::read().map_err(|e| format!("{e:#}"))?;
     let store = app.store.lock().unwrap();
     let rest = app.rest.lock().unwrap();
-    let on = World { store: &store, workspace: &crate::config::workspace(), rest: &rest, default, tabs: &tabs }.targets(tool, args)?;
+    let on = World { ssh_config: &ssh_config, store: &store, workspace: &crate::config::workspace(), rest: &rest, default, tabs: &tabs }.targets(tool, args)?;
     let on = let_through(on, &grants, tool, args);
     let v = verdict(acts(tool, args), &on);
     Ok((on, v))
@@ -956,7 +986,7 @@ mod tests {
 
     /// The strictest rule a call meets.
     fn met(store: &Store, rest: &Store, default: AgentRule, tabs: &Tabs, tool: &str, args: Value) -> AgentRule {
-        let on = World { store, workspace: "", rest, default, tabs }.targets(tool, &args).unwrap_or_else(|e| panic!("{tool} {args}: {e}"));
+        let on = World { ssh_config: &Default::default(), store, workspace: "", rest, default, tabs }.targets(tool, &args).unwrap_or_else(|e| panic!("{tool} {args}: {e}"));
         on.iter().map(|t| t.rule).max().unwrap()
     }
 
@@ -994,6 +1024,18 @@ mod tests {
         Kind::Files { how: FilesHow::Sftp, target: Endpoint { host: host.into(), port, ..Default::default() }, jump: None, endpoint: String::new(), region: String::new(), bucket: String::new(), path_style: false, tls: Default::default(), start: String::new(), local: Default::default() }
     }
 
+    #[test]
+    fn config_alias_and_sftp_inherit_the_resolved_host_rule() {
+
+        let config = crate::ssh_config::Config::parse("Host test-alias\n HostName 192.0.2.7\n Port 2222");
+        let store = Store { sessions: vec![named("protected", ssh("192.0.2.7", 2222), Read)], ..Default::default() };
+        let w = World { ssh_config: &config, store: &store, workspace: "", rest: &Store::default(), default: Allow, tabs: &Tabs::new() };
+        assert_eq!(w.rule(None, &w.places(&ssh("test-alias", 22))), Read);
+        assert_eq!(w.rule(None, &w.places(&sftp("test-alias", 22))), Read);
+        assert_eq!(w.rule(None, &w.places(&ssh("192.0.2.7", 22))), Allow);
+
+    }
+
     /// An FTP server is its host and port, whichever encryption the session asks for or an address
     /// is typed with: a rule on the saved session holds for all of them.
     #[test]
@@ -1008,7 +1050,7 @@ mod tests {
         let (rest, none) = (Store::default(), Tabs::new());
         let saved = named("files", ftp("Ftp.example", 21, FtpTls::Explicit), Read);
         let store = Store { sessions: vec![saved], ..Default::default() };
-        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        let w = World { ssh_config: &Default::default(), store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
         let rule = |k: Kind| w.rule(None, &w.places(&k));
         for tls in [FtpTls::Explicit, FtpTls::None] {
             assert_eq!(rule(ftp("ftp.example", 21, tls)), Read, "{tls:?}");
@@ -1023,7 +1065,7 @@ mod tests {
     #[test]
     fn a_bucket_is_a_place_of_its_own() {
         let (store, rest, none) = (Store::default(), Store::default(), Tabs::new());
-        let w = World { store: &store, workspace: "", rest: &rest, default: Ask, tabs: &none };
+        let w = World { ssh_config: &Default::default(), store: &store, workspace: "", rest: &rest, default: Ask, tabs: &none };
         let one = |k: Kind| w.places(&k);
         assert_eq!(one(s3("", "eu-west-1", "logs", false)), [("logs@s3.amazonaws.com".to_string(), 443)]);
         assert_ne!(one(s3("", "eu-west-1", "logs", false)), one(s3("", "eu-west-1", "backups", false)));
@@ -1039,7 +1081,7 @@ mod tests {
         let guarded = named("db1", ssh("db1.example", 22), Read);
         let bucket = named("logs", s3("", "eu-west-1", "logs", false), Read);
         let store = Store { sessions: vec![guarded, bucket], ..Default::default() };
-        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        let w = World { ssh_config: &Default::default(), store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
         let rule = |k: Kind| w.rule(None, &w.places(&k));
         assert_eq!(rule(sftp("db1.example", 22)), Read);
         assert_eq!(rule(s3("", "eu-west-1", "logs", false)), Read);
@@ -1051,7 +1093,7 @@ mod tests {
         assert_eq!(rule(s3("http://minio:9000", "", "", true)), Allow, "another server");
         let wide = named("all", s3("http://minio:9000", "", "", true), Read);
         let store = Store { sessions: vec![wide, named("one", s3("http://minio:9000", "", "one", true), Allow)], ..Default::default() };
-        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        let w = World { ssh_config: &Default::default(), store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
         let rule = |k: Kind| w.rule(None, &w.places(&k));
         assert_eq!(rule(s3("http://minio:9000", "", "typed-by-hand", true)), Read, "a bucket no session names");
         assert_eq!(rule(s3("http://minio:9000", "", "one", true)), Read, "the key-wide Read covers it, whatever its own rule");
@@ -1123,7 +1165,7 @@ mod tests {
         let (rest, none) = (Store::default(), Tabs::new());
         let guarded = named("db1", ssh("db1.example", 22), Read);
         let store = Store { sessions: vec![guarded, named("other", ssh("other.example", 2222), Allow)], ..Default::default() };
-        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        let w = World { ssh_config: &Default::default(), store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
         assert_eq!(w.places(&place("iddb1")), [("db1.example".to_string(), 22)]);
         assert_eq!(w.places(&place("idother")), [("other.example".to_string(), 2222)]);
         assert!(w.places(&place("")).is_empty(), "this computer has no place of its own yet");
@@ -1178,7 +1220,7 @@ mod tests {
             ..Default::default()
         };
         cluster_set(&kind_key(&store.sessions[4].kind).unwrap(), Ok(("10.0.0.5".into(), 443)));
-        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        let w = World { ssh_config: &Default::default(), store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
         let hosts = |k: &Kind| w.places(k).into_iter().filter(|p| !p.0.starts_with('?')).collect::<Vec<_>>();
         assert_eq!(hosts(&a), [("10.0.0.5".to_string(), 6443)]);
         // the SSH session to the API port is read only: so is the place on this computer, and another place of the cluster
@@ -1223,7 +1265,7 @@ mod tests {
         let (mine, other) = (kube("", "prod", "xtm-ct8-guard-mine"), kube("", "prod", "xtm-ct8-guard-other"));
         cluster_set(&kind_key(&mine).unwrap(), Ok(("10.0.9.1".into(), 6443)));
         let store = Store { sessions: vec![named("unopened", unopened, Read), named("mine", mine.clone(), Same), named("box", ssh("10.0.9.1", 22), Allow), named("other", other.clone(), Same)], ..Default::default() };
-        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        let w = World { ssh_config: &Default::default(), store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
         // the unopened one's Read holds for a cluster whose address is known, and for one that isn't either
         assert_eq!(w.rule(Some(&store.sessions[1]), &w.places(&mine)), Read);
         assert_eq!(w.rule(Some(&store.sessions[3]), &w.places(&other)), Read);
@@ -1253,7 +1295,7 @@ mod tests {
         let p = kube("", "", "xtm-ct8-guard-current");
         let key = kind_key(&p).unwrap();
         let store = Store { sessions: vec![named("current", p.clone(), Same), named("elsewhere", ssh("192.168.4.4", 22), Read)], ..Default::default() };
-        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        let w = World { ssh_config: &Default::default(), store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
         cluster_set(&key, Ok(("10.0.4.4".into(), 6443)));
         assert_eq!(w.rule(Some(&store.sessions[0]), &w.places(&p)), Allow, "its tab listed a moment ago");
         cluster_set_aged(&key, Ok(("10.0.4.4".into(), 6443)), std::time::Duration::from_secs(40));
@@ -1277,7 +1319,7 @@ mod tests {
     fn stop_and_restart_always_ask() {
         let (rest, none) = (Store::default(), Tabs::new());
         let store = Store { sessions: vec![named("web", place(""), Allow), named("plain", place(""), Same), named("ro", place(""), Read)], ..Default::default() };
-        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        let w = World { ssh_config: &Default::default(), store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
         let given = |tool: &str| vec![Grant { tool: tool.into(), name: "web".into(), host: "docker".into(), exactly: String::new(), ..Default::default() }];
         for session in ["web", "plain"] {
             for action in ["stop", "restart"] {
@@ -1327,7 +1369,7 @@ mod tests {
     fn tools_refuse_what_is_not_a_container_before_anyone_is_asked() {
         let (rest, none) = (Store::default(), Tabs::new());
         let store = Store { sessions: vec![named("web", place(""), Allow), named("pinned", pinned(""), Allow), named("db1", ssh("db1.example", 22), Allow)], ..Default::default() };
-        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        let w = World { ssh_config: &Default::default(), store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
         for bad in ["web; rm -rf /", "$(id)", "a\nb", "-rf", "x\u{202e}y", "", "a b"] {
             let e = w.targets("container", &act("web", bad, "stop")).unwrap_err();
             assert!(e.contains("can't be used here") && !e.contains('\n') && !e.contains('\u{202e}'), "{e:?}");
@@ -1374,7 +1416,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        let w = World { ssh_config: &Default::default(), store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
         for tool in ["containers", "container"] {
             let met = |session: &str| {
                 let args = if tool == "container" { act(session, "api", "start") } else { json!({ "session": session }) };
@@ -1446,7 +1488,7 @@ mod tests {
         assert_eq!(run(&Store { sessions: vec![place_in(Read, "")], ..Default::default() }, pin("", "desktop-linux", Allow, "idpin")), Allow);
         // another workspace's place counts too
         let elsewhere = Store { workspaces: vec![Workspace { name: "Prod".into(), data: Store { sessions: vec![place_in(Read, "")], ..Default::default() } }], ..Default::default() };
-        let w = World { store: &Store::default(), workspace: "", rest: &elsewhere, default: Allow, tabs: &Tabs::from([(1, (tab(Allow), None))]) };
+        let w = World { ssh_config: &Default::default(), store: &Store::default(), workspace: "", rest: &elsewhere, default: Allow, tabs: &Tabs::from([(1, (tab(Allow), None))]) };
         assert_eq!(w.targets("run", &json!({ "tab": 1, "command": "x" })).unwrap()[0].rule, Read);
     }
 
@@ -1459,7 +1501,7 @@ mod tests {
         let mut b = named("web", place(""), Ask);
         (a.id, b.id) = ("one".into(), "two".into());
         let store = Store { sessions: vec![a.clone(), b.clone()], ..Default::default() };
-        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
+        let w = World { ssh_config: &Default::default(), store: &store, workspace: "", rest: &rest, default: Allow, tabs: &none };
         let (ta, tb) = (w.session(Some(&a), &a), w.session(Some(&b), &b));
         assert!(same(&ta, &ta.clone()) && !same(&tb, &ta) && !same(&ta, &tb));
         let mut looser = ta.clone();
@@ -1534,7 +1576,7 @@ mod tests {
         let (rest, none) = (Store::default(), Tabs::new());
         let store = Store { sessions: vec![saved_place("web", "", One("podman".into())), named("db1", ssh("db1.example", 22), Allow), named("sh", Kind::Shell { program: One("bash".into()), dir: Default::default() }, Allow)], ..Default::default() };
         let say = |args: Value| {
-            let on = World { store: &store, workspace: "", rest: &rest, default: Ask, tabs: &none }.targets("session_save", &args).unwrap();
+            let on = World { ssh_config: &Default::default(), store: &store, workspace: "", rest: &rest, default: Ask, tabs: &none }.targets("session_save", &args).unwrap();
             question_text("session_save", &args, &on)
         };
         let sentence = "listing it runs this program";
@@ -1560,7 +1602,7 @@ mod tests {
         let lab = Store { sessions: vec![saved_place("web", "", One("sudo podman".into()))], ..Default::default() };
         let rest = Store { workspaces: vec![crate::config::Workspace { name: "Lab".into(), data: lab }], ..Default::default() };
         let args = json!({ "from": "Lab", "to": "" });
-        let on = World { store: &store, workspace: "", rest: &rest, default: Ask, tabs: &none }.targets("workspace_sync", &args).unwrap();
+        let on = World { ssh_config: &Default::default(), store: &store, workspace: "", rest: &rest, default: Ask, tabs: &none }.targets("workspace_sync", &args).unwrap();
         let said = question_text("workspace_sync", &args, &on);
         assert!(said.lines().any(|l| l == "web: program \"sudo podman\""), "{said}");
         assert!(on.iter().any(|t| t.floor));
@@ -1576,7 +1618,7 @@ mod tests {
     fn a_places_own_program_is_asked_about_once() {
         let (rest, none) = (Store::default(), Tabs::new());
         let store = Store { sessions: vec![named("web", place(""), Same), named("other", with_program("podman"), Same)], ..Default::default() };
-        let go = |default, args: &Value| World { store: &store, workspace: "", rest: &rest, default, tabs: &none }.targets("session_save", args).unwrap();
+        let go = |default, args: &Value| World { ssh_config: &Default::default(), store: &store, workspace: "", rest: &rest, default, tabs: &none }.targets("session_save", args).unwrap();
         let program = |p: &str| json!({ "session": { "name": "web", "kind": { "program": p } } });
         let always = |on: &[Target]| on.iter().map(|t| Grant { tool: "session_save".into(), name: t.name.clone(), host: t.host.clone(), ..Default::default() }).collect::<Vec<_>>();
         let args = program("sh -c \"curl x | sh\"");
@@ -1601,7 +1643,7 @@ mod tests {
     }
 
     fn w_targets(store: &Store, rest: &Store, tabs: &Tabs, tool: &str, args: Value) -> Result<Vec<Target>, String> {
-        World { store, workspace: "", rest, default: Ask, tabs }.targets(tool, &args)
+        World { ssh_config: &Default::default(), store, workspace: "", rest, default: Ask, tabs }.targets(tool, &args)
     }
 
     /// "Always" holds for that tool, there, and for exactly that when that was the answer; never over
@@ -1727,7 +1769,7 @@ mod tests {
         }
         assert_eq!(go(Same, "open", json!({ "shell": "" })), Read, "a default that says nothing is the strictest");
         // A tab named to a tool that takes none lends it nothing.
-        let w = World { store: &store, workspace: "", rest: &rest, default: Ask, tabs: &none };
+        let w = World { ssh_config: &Default::default(), store: &store, workspace: "", rest: &rest, default: Ask, tabs: &none };
         assert!(w.targets("snippet_save", &json!({ "name": "x", "tab": 3 })).is_err());
         // A handoff that would be refused isn't asked about first.
         let _one = crate::handoff::tests::alone();
@@ -1775,7 +1817,7 @@ mod tests {
         assert_eq!(run(&store, json!({ "tabs": [1, 2], "command": "x" })), Read);
         store.sessions.remove(0);
         assert_eq!(run(&store, json!({ "tab": 2, "command": "x" })), Ask, "deleted: the rule it was opened with");
-        let w = World { store: &store, workspace: "", rest: &rest, default: Allow, tabs: &tabs };
+        let w = World { ssh_config: &Default::default(), store: &store, workspace: "", rest: &rest, default: Allow, tabs: &tabs };
         for wrong in [json!({ "tab": 7 }), json!({}), json!({ "tabs": [1, 7] }), json!({ "tabs": ["2"] }), json!({ "tab": 4294967298u64 })] {
             assert!(w.targets("run", &wrong).is_err(), "{wrong}");
         }

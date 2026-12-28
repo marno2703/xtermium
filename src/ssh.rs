@@ -1,5 +1,7 @@
 use crate::config::{self, Endpoint, Tunnel, TunnelKind};
 use crate::prompt::Prompter;
+// Fork: resolve aliases once per connection, including jump hosts.
+use crate::ssh_config::{Auth, Config as SshConfig};
 use crate::{certs, fido};
 use anyhow::{Context, Result, anyhow, bail};
 use russh::client::{self, AuthResult, Handle};
@@ -174,6 +176,10 @@ pub async fn connect(
     prompt: &Prompter,
     forward_to: Option<(String, u16, Arc<Traffic>)>,
 ) -> Result<Conn> {
+
+    let config = SshConfig::read()?;
+    let (resolved, auth) = config.resolve(target)?;
+    let target = &resolved;
     let cfg = Arc::new(client_config(opts, target));
     let client =
         Client { host: target.host.clone(), port: target.port, prompt: prompt.clone(), forward_to, agent: opts.agent, link: opts.link.clone() };
@@ -184,20 +190,23 @@ pub async fn connect(
             (h, None)
         }
         Some(j) => {
-            let jh = connect_auth(j, Arc::new(client_config(opts, j)), prompt).await.with_context(|| format!("jump host {}", j.label()))?;
+
+            let (resolved_jump, jump_auth) = config.resolve(j)?;
+            let j = &resolved_jump;
+            let jh = connect_auth(j, Arc::new(client_config(opts, j)), prompt, jump_auth).await.with_context(|| format!("jump host {}", j.label()))?;
             let ch = jh.channel_open_direct_tcpip(target.host.clone(), target.port as u32, "127.0.0.1", 0).await?;
             let h = client::connect_stream(cfg, ch.into_stream(), client).await?;
             (h, Some(jh))
         }
     };
-    authenticate(&mut handle, target, prompt).await?;
+    authenticate(&mut handle, target, prompt, auth).await?;
     Ok(Conn { handle, _jump: jump })
 }
 
-async fn connect_auth(ep: &Endpoint, cfg: Arc<client::Config>, prompt: &Prompter) -> Result<Handle<Client>> {
+async fn connect_auth(ep: &Endpoint, cfg: Arc<client::Config>, prompt: &Prompter, auth: Auth) -> Result<Handle<Client>> {
     let client = Client { host: ep.host.clone(), port: ep.port, prompt: prompt.clone(), forward_to: None, agent: false, link: None };
     let mut h = client::connect_stream(cfg, dial(&ep.host, ep.port).await?, client).await?;
-    authenticate(&mut h, ep, prompt).await?;
+    authenticate(&mut h, ep, prompt, auth).await?;
     Ok(h)
 }
 
@@ -331,6 +340,11 @@ pub fn set_defaults(d: Defaults) {
 /// What a login has come to so far.
 #[derive(Default)]
 struct Login {
+
+    auth: Auth,
+    expected: Vec<PublicKey>,
+    agent_error: Option<String>,
+
     /// Why a certificate or a security key wasn't used, a sentence each: shown with the password
     /// question and in the error, which would otherwise only say the login failed.
     notes: Vec<String>,
@@ -348,8 +362,10 @@ impl Login {
 
 /// Logs in. Once a security key was asked for its touch, a connection that breaks counts as a
 /// refused login: trying again by itself (`reconnect`, a tab's) would ask for touch after touch.
-async fn authenticate(h: &mut Handle<Client>, ep: &Endpoint, prompt: &Prompter) -> Result<()> {
-    let mut login = Login::default();
+async fn authenticate(h: &mut Handle<Client>, ep: &Endpoint, prompt: &Prompter, auth: Auth) -> Result<()> {
+
+    let mut login = Login { expected: auth.public_keys()?, auth, ..Default::default() };
+
     match log_in(h, ep, prompt, &mut login).await {
         Err(e) if login.touched && !refused(&e) => Err(e.context("authentication failed")),
         r => r,
@@ -374,10 +390,25 @@ async fn log_in(h: &mut Handle<Client>, ep: &Endpoint, prompt: &Prompter, login:
         return Ok(());
     }
 
+    if let Some(message) = login.agent_error.take() {
+
+        bail!("{message}");
+
+    }
+
+    if login.auth.only && !login.more {
+
+        return Err(login.error(&format!("No matching SSH agent key was accepted for {user}@{} (IdentitiesOnly yes)", ep.host)));
+
+    }
+
     // The session's own key; one that isn't on this computer is passed over (the terminal said so,
     // `missing_keys`) for the usual ones and the password, rather than ending the session.
     let own = (!ep.key.is_empty()).then(|| crate::paths::local(ep.key.here())).filter(|p| p.exists());
     let keys: Vec<std::path::PathBuf> = match &own {
+
+        _ if login.auth.only => vec![],
+
         Some(p) => vec![p.clone()],
         None => {
             let ssh = crate::sshkeys::dir().unwrap_or_default();
@@ -614,10 +645,41 @@ async fn local_agent() -> Option<Box<dyn keys::agent::client::AgentStream + Send
 }
 
 async fn try_agent(h: &mut Handle<Client>, user: &str, rsa_hash: Option<HashAlg>, prompt: &Prompter, login: &mut Login) -> bool {
-    #[cfg(unix)]
-    if let Ok(a) = AgentClient::connect_env().await {
-        return agent_auth(h, user, rsa_hash, a, prompt, login).await;
+
+    let configured = login.auth.agent.clone();
+
+    if configured.as_deref() == Some("none") {
+
+        return false;
+
     }
+
+    #[cfg(unix)]
+    {
+
+        let result = match configured.as_deref() {
+
+            None | Some("SSH_AUTH_SOCK") => AgentClient::connect_env().await,
+            Some(path) => AgentClient::connect_uds(crate::paths::expand(path)).await,
+
+        };
+
+        match result {
+
+            Ok(a) => return agent_auth(h, user, rsa_hash, a, prompt, login).await,
+
+            Err(e) if configured.is_some() || login.auth.only => {
+
+                login.agent_error = Some(format!("Cannot open SSH agent {}: {e}", configured.as_deref().unwrap_or("SSH_AUTH_SOCK")));
+
+            }
+
+            Err(_) => (),
+
+        }
+
+    }
+
     #[cfg(windows)]
     {
         if let Ok(a) = AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await
@@ -632,6 +694,39 @@ async fn try_agent(h: &mut Handle<Client>, user: &str, rsa_hash: Option<HashAlg>
     false
 }
 
+// Compare key material only. Agent comments and public file comments need not agree.
+fn select_identities(ids: &mut Vec<AgentIdentity>, expected: &[PublicKey], only: bool) {
+
+    let rank = |id: &AgentIdentity| expected.iter().position(|key| key.key_data() == id.public_key().key_data());
+
+    if only {
+
+        ids.retain(|id| rank(id).is_some());
+
+    }
+
+    ids.sort_by_key(|id| (rank(id).unwrap_or(usize::MAX), matches!(id, AgentIdentity::PublicKey { .. })));
+
+}
+
+#[cfg(test)]
+#[test]
+fn config_filters_agent_keys_before_offering() {
+
+    let identity = |key: &PublicKey| AgentIdentity::PublicKey { key: key.clone(), comment: "agent comment".into() };
+    let other = certs::tests::key();
+    let wanted = certs::tests::key();
+    let mut ids = vec![identity(other.public_key()), identity(wanted.public_key())];
+    select_identities(&mut ids, &[wanted.public_key().clone()], false);
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0].public_key().key_data(), wanted.public_key().key_data());
+    select_identities(&mut ids, &[wanted.public_key().clone()], true);
+    assert_eq!(ids.len(), 1);
+    select_identities(&mut ids, &[other.public_key().clone()], true);
+    assert!(ids.is_empty());
+
+}
+
 /// Offers what the agent holds: certificates first, then bare keys, a security key's among them.
 async fn agent_auth<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     h: &mut Handle<Client>,
@@ -641,8 +736,34 @@ async fn agent_auth<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     prompt: &Prompter,
     login: &mut Login,
 ) -> bool {
-    let Ok(mut ids) = agent.request_identities().await else { return false };
-    ids.sort_by_key(|id| matches!(id, AgentIdentity::PublicKey { .. }));
+
+    let mut ids = match agent.request_identities().await {
+
+        Ok(ids) => ids,
+
+        Err(e) => {
+
+            if login.auth.agent.is_some() || login.auth.only {
+
+                login.agent_error = Some(format!("Cannot list SSH agent identities: {e}"));
+
+            }
+
+            return false;
+
+        }
+
+    };
+
+    select_identities(&mut ids, &login.expected, login.auth.only);
+
+    if login.auth.only && ids.is_empty() {
+
+        login.agent_error = Some(format!("SSH agent has no matching IdentityFile for {user}: {}", login.auth.keys.join(", ")));
+        return false;
+
+    }
+
     for id in ids {
         let name = format!("{} in your SSH agent", if id.comment().is_empty() { "a key" } else { id.comment() });
         let algorithm = id.public_key().algorithm();

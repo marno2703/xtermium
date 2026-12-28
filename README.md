@@ -1,3 +1,10 @@
+## How this fork differs from [upstream Xtermium](https://github.com/xtermium/xtermium)
+
+- **[Live SSH Config](docs/SSH-Config.md)** reads `~/.ssh/config` on each connection. Expand a host to choose a user, or drag an entry into a folder to save a shortcut. The original stays in the sidebar.
+- **[SSH agent selection](docs/SSH-Config.md#agent-and-identity-selection)** uses `IdentityAgent` and the selected user's public key to find the matching identity in the configured SSH agent. SFTP and MCP stay integrated.
+
+## Upstream project
+
 <p align="center"><img src="assets/readme/banner.gif" alt="XTermium. Terminal and session manager for humans and agents." width="100%"></p>
 
 <p align="center"><b>xtermium is a terminal and session manager for humans and agents.</b> Your SSH, RDP, VNC, telnet, serial, WinRM, website and BMC sessions live in one sidebar and open side by side, in one window.</p>

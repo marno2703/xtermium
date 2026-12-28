@@ -292,6 +292,7 @@ pub(crate) fn portable_unset(p: &Portable) -> bool {
 impl Gateway {
     pub fn endpoint(&self) -> Endpoint {
         Endpoint {
+            from_config: false,
             host: self.host.clone(),
             port: self.port,
             user: self.user.clone(),
@@ -911,6 +912,10 @@ pub struct Ssh {
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct Endpoint {
+
+    /// Fork: a reference dragged from SSH Config must never fall back to DNS if removed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub from_config: bool,
     pub host: String,
     #[serde(default = "ssh_port")]
     pub port: u16,
@@ -930,6 +935,7 @@ pub struct Endpoint {
 impl Default for Endpoint {
     fn default() -> Self {
         Self {
+            from_config: false,
             host: String::new(),
             port: 22,
             user: String::new(),

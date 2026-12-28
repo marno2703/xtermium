@@ -6,7 +6,7 @@
   // one stop for Tab; arrow keys walk it.
   // Sessions with a tab open have a dot on their icon. Ctrl+click (Cmd on macOS) and Shift+click
   // pick several sessions and folders, to drag, colour, delete or move to another workspace together.
-  import { tick, untrack } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { _, N_ } from "./i18n.svelte";
   import { byName, COLORS, ENGINES, here, host, KVM_VENDORS, marked, newId, newSession, openUrl, sshSessions, type Folder, type Session, type Workspaces } from "./api";
@@ -471,11 +471,67 @@
    *  still moves into a folder, but puts nothing between two rows. */
   const placed = $derived(!!order || words.length > 0);
 
-  const grab = (e: PointerEvent, i: number) =>
+  // Fork: the config tree is a view of the local file. Only a drop creates a saved session.
+  type ConfigHost = { alias: string; users: string[] };
+  let hosts = $state<ConfigHost[]>([]);
+  let configError = $state("");
+  let expanded = $state(false);
+  let expandedHosts = $state<string[]>([]);
+  let revision = 0;
+  const filteredHosts = $derived(hosts.filter(({ alias, users }) =>
+    words.every((word) => [alias, ...users].some((v) => v.toLowerCase().includes(word)))));
+
+  async function loadConfig() {
+
+    const request = ++revision;
+
+    try {
+
+      const entries = await invoke<ConfigHost[]>("ssh_config_entries");
+
+      if (request !== revision) return;
+      hosts = entries;
+      configError = "";
+
+    } catch (error) {
+
+      if (request !== revision) return;
+      hosts = [];
+      configError = String(error);
+
+    }
+
+  }
+
+  onMount(() => {
+
+    void loadConfig();
+    window.addEventListener("focus", loadConfig);
+    return () => window.removeEventListener("focus", loadConfig);
+
+  });
+
+  function fromConfig(alias: string, user: string) {
+
+    const session = newSession("ssh", "", user ? user + "@" + alias : alias);
+    if (session.kind.type === "ssh") {
+
+      session.kind.host = alias;
+      session.kind.user = user;
+      session.kind.from_config = true;
+
+    }
+
+    return session;
+
+  }
+
+  const grab = (e: PointerEvent, i: number, template?: Session) =>
     follow(
       e,
       (m) => {
         const under = document.elementFromPoint(m.clientX, m.clientY);
+        if (under?.closest(".config-tree")) return void (drag = null);
         const row = under?.closest<HTMLElement>("[data-session]");
         const dir = under?.closest<HTMLElement>("[data-folder]");
         if (row) {
@@ -487,7 +543,22 @@
       (dropped) => {
         // A picked row takes the other picked ones along.
         if (dropped && drag && drag.folder !== null) {
-          if (chosen.has("s" + i) && chosen.size > 1) moveChosen(drag.folder, drag.row, drag.after);
+          if (template) {
+
+            const name = template.name;
+            const folder = drag.folder;
+            let number = 2;
+
+            while (app.store.session.some((s) => s.folder === folder && s.name === template.name)) {
+
+              template.name = name + " (" + number++ + ")";
+
+            }
+
+            const index = app.store.session.push(template) - 1;
+            place(index, drag.folder, drag.row, drag.after);
+
+          } else if (chosen.has("s" + i) && chosen.size > 1) moveChosen(drag.folder, drag.row, drag.after);
           else place(drag.i, drag.folder, drag.row, drag.after);
         }
         drag = null;
@@ -499,6 +570,7 @@
       e,
       (m) => {
         const under = document.elementFromPoint(m.clientX, m.clientY);
+        if (under?.closest(".config-tree")) return void (fdrag = { p });
         const dir = under?.closest<HTMLElement>("[data-folder]");
         const to = dir ? dir.dataset.folder! : under?.closest(".list") && !under.closest("[data-session]") ? "" : null;
         // Not into itself or below itself, nor into where it already is.
@@ -662,6 +734,17 @@
   </button>
 {/snippet}
 
+{#snippet configRow(alias: string, user: string, label: string)}
+
+  <button class="flat item leaf" title={user ? user + "@" + alias : alias}
+    onpointerdown={(e) => grab(e, -1, fromConfig(alias, user))}
+    onclick={(e) => !dragged() && (app.settings?.single_click_open || e.detail === 0) && onopen(fromConfig(alias, user))}
+    ondblclick={() => !app.settings?.single_click_open && onopen(fromConfig(alias, user))}>
+    <Icon name="lock-alt" size={15} /><span class="name">{label}</span>
+  </button>
+
+{/snippet}
+
 {#snippet folder(n: Node)}
   {#each n.children as [name, child] (name)}
     {@const p = child.path}
@@ -702,7 +785,7 @@
 <nav class="sessions" style:--t-side="{app.settings?.sidebar_font_size ?? 13}px" {@attach (el) => listen(el)}>
   <!-- The head: a field that narrows the tree as you type, and the order's menu at its end. It
        comes with the first session or folder: the empty sidebar says what goes here instead. -->
-  {#if app.store.session.length || app.store.folder.length}
+  {#if app.store.session.length || app.store.folder.length || hosts.length}
     <div class="head">
       <label class="search">
         <Icon name="search" size={15} />
@@ -748,11 +831,79 @@
     oncontextmenu={(e) => contextMenu(e, { root: true })}
   >
     {@render folder(tree)}
+
+    {#if filteredHosts.length || configError}
+
+      <div class="config-tree">
+        <button class="flat item" aria-expanded={expanded || !!words.length} title="~/.ssh/config"
+          onclick={() => {
+
+            expanded = !expanded;
+            if (expanded) void loadConfig();
+
+          }}>
+          <span class="caret" class:down={expanded || !!words.length}><Icon name="chevron-right" size={14} /></span>
+          <span class="name grow">SSH Config</span><span class="count">{filteredHosts.length}</span>
+        </button>
+
+        {#if expanded || words.length}
+
+          {#if configError}
+
+            <p class="weak">{configError}</p>
+
+          {/if}
+
+          <div class="indent">
+
+            {#each filteredHosts as entry (entry.alias)}
+
+              {@const alias = entry.alias}
+
+              {#if entry.users.length === 1}
+
+                {@render configRow(alias, entry.users[0], alias)}
+
+              {:else}
+
+                {@const show = expandedHosts.includes(alias) || !!words.length}
+                <button class="flat item" aria-expanded={show}
+                  onclick={() => expandedHosts = show ? expandedHosts.filter((v) => v !== alias) : [...expandedHosts, alias]}>
+                  <span class="caret" class:down={show}><Icon name="chevron-right" size={14} /></span>
+                  <span class="name grow">{alias}</span><span class="count">{entry.users.length}</span>
+                </button>
+
+                {#if show}
+
+                  <div class="indent">
+
+                    {#each entry.users as user (user)}
+
+                      {@render configRow(alias, user, user || alias)}
+
+                    {/each}
+
+                  </div>
+
+                {/if}
+
+              {/if}
+
+            {/each}
+
+          </div>
+
+        {/if}
+
+      </div>
+
+    {/if}
+
     <!-- Nothing saved, not even a folder: say what goes here and how to fill it, rather than leave
          a blank column. It goes once the first session or folder is there. -->
-    {#if words.length && !tree.count}
+    {#if words.length && !tree.count && !filteredHosts.length}
       <p class="none weak">{_("No session matches.")}</p>
-    {:else if !tree.children.size && !tree.items.length}
+    {:else if !tree.children.size && !tree.items.length && !words.length}
       <div class="empty">
         <p class="what" title={_("Servers, desktops and websites you save are listed here, in folders, to open in a tab.")}>{_("No saved sessions yet")}</p>
         <button class="primary" onclick={() => newHere("")}><Icon name="plus" size={16} />{_("New session")}</button>
@@ -955,6 +1106,15 @@
     padding: 8px 13px;
     font-size: var(--t-s);
   }
+  .config-tree {
+
+    display: flex;
+    flex-direction: column;
+    flex: none;
+    margin-block-start: 5px;
+
+  }
+
   .list {
     flex: 1;
     overflow: auto;

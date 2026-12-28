@@ -1,12 +1,7 @@
-# Checks the workflow files themselves (actionlint), only when a push changes one: a file GitHub
-# can't read starts nothing, so a broken nightly.yml builds no nightly and says so nowhere but in
-# a red run named after its path. Seconds, and it builds nothing.
+# Fork: manual dispatch only. No push, schedule or chained run.
 name: lint
 
 on:
-  push:
-    paths:
-      - .github/workflows/**
   workflow_dispatch:
 
 permissions:

@@ -1,24 +1,7 @@
-# Nightly builds: main as it stands, built every night it has changed, so changes are used for a
-# while before a release carries them (release.yml, far less often). Windows, Linux and macOS
-# build as a release does; the files then replace those of one rolling pre-release, tagged
-# `nightly`, under names that never change (xtermium_nightly_x64_en-US.msi …), so links to them
-# hold (the Scoop bucket's xtermium-nightly, the site). GitHub's "latest release" is never a
-# pre-release, so the site's downloads, Scoop's xtermium and a release's own update check don't
-# see it. A nightly build carries the last release's version number, with "nightly" and its commit
-# in Settings › About (XTERMIUM_NIGHTLY, src/support.rs), and checks for a later nightly by the
-# commit named in this release's notes.
-# All three systems publish together or not at all: one that fails to build leaves last night's
-# files in place and the run red.
-# By hand (Actions tab, `gh workflow run nightly.yml`) it builds even when nothing changed.
-# GitHub starts this organisation's scheduled runs hours late or not at all, so the status page's
-# Cloudflare Worker (xtermium/upptime, proxy/) starts the run at 01:30 UTC with `scheduled` set,
-# which behaves as the schedule does; GitHub's own schedule stays as the fallback.
+# Fork: manual dispatch only. No push, schedule or chained run.
 name: nightly
 
 on:
-  schedule:
-    # 01:30 UTC: 03:30 in Athens in winter (04:30 in summer; cron runs on UTC).
-    - cron: "30 1 * * *"
   workflow_dispatch:
     inputs:
       scheduled:

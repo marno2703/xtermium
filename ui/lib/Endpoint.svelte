@@ -14,7 +14,17 @@
   let { e, label = _("Host / port"), hint = false }: { e: Endpoint; label?: string; hint?: boolean } = $props();
 </script>
 
-<SshPick onpick={(k) => Object.assign(e, { host: k.host, port: k.port, user: k.user, key: k.key, credential: k.credential ?? "" })} />
+<!-- Fork: a dragged entry remains linked to its local SSH configuration. -->
+<SshPick onpick={(k) => Object.assign(e, { from_config: !!k.from_config, host: k.host, port: k.port, user: k.user, key: k.key, credential: k.credential ?? "" })} />
+{#if e.from_config}
+
+  <span>SSH Config</span>
+  <div class="row"><input class="grow" bind:value={e.host} aria-label="Host" /><code>~/.ssh/config</code></div>
+  <span>{_("User")}</span>
+  <input bind:value={e.user} />
+
+{:else}
+
 <span>{label}</span>
 <div class="row"><input class="grow" bind:value={e.host} /><input type="number" min="1" max="65535" bind:value={e.port} /></div>
 <Login bind:value={() => e.credential ?? "", (v) => (e.credential = v)} />
@@ -29,4 +39,6 @@
       <button class="link" onclick={() => (app.showCredentials = true)}>{_("Manage shared logins…")}</button>
     </Hint>
   {/if}
+{/if}
+
 {/if}

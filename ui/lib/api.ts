@@ -17,7 +17,8 @@ export const system = { os: "" };
 /** This computer's value of a Portable; systems other than Windows and macOS read Linux's, as in Rust. */
 export const here = (p: Portable): string => (typeof p === "string" ? p : (p[system.os as keyof typeof p] ?? p.linux ?? ""));
 
-export type Endpoint = { host: string; port: number; user: string; key: Portable; credential?: string };
+// Fork: preserve alias references in saved sessions and layouts.
+export type Endpoint = { from_config?: boolean; host: string; port: number; user: string; key: Portable; credential?: string };
 export type Rgb = [number, number, number];
 export type Style = {
   font: string;

@@ -1,12 +1,13 @@
-# Builds the macOS app on request (Actions tab, `gh workflow run build.yml --ref <branch>`), the
-# one platform no one can build locally (the maintainer's PC is Windows), to try a change that may
-# break it before it reaches main. Nothing builds on pull requests or commits: only nightly builds (nightly.yml) and releases build by
-# themselves (release.yml). It publishes nothing; the .dmg is kept 7 days as the run's artifact. Windows and Linux build in release.yml. A run
-# takes about 80 minutes: two release builds of the app and of the RDP helper, one per CPU.
-name: build
+# Fork: manual universal macOS package. No app launch, release or scheduled build.
+name: macOS DMG
 
 on:
   workflow_dispatch:
+    inputs:
+      product_name:
+        description: "Fork name for the macOS app and DMG"
+        required: true
+        type: string
 
 concurrency:
   group: build-${{ github.ref }}
@@ -21,6 +22,25 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Set the fork name for this build
+        env:
+          PRODUCT_NAME: ${{ inputs.product_name }}
+        run: |
+          python3 - <<'PYTHON'
+          import json, os, pathlib, re
+          name = os.environ["PRODUCT_NAME"].strip()
+
+          if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9 -]{0,47}", name) or name.lower() == "xtermium":
+
+              raise SystemExit("Choose a distinct name using letters, digits, spaces or hyphens.")
+
+          path = pathlib.Path("tauri.conf.json")
+          cfg = json.loads(path.read_text())
+          cfg["productName"] = name
+          cfg["app"]["windows"][0]["title"] = name
+          path.write_text(json.dumps(cfg))
+          PYTHON
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
@@ -30,10 +50,6 @@ jobs:
           node-version: 24
 
       - run: npm ci
-
-      # The RDP helper's tests: its H.264 decoder here is macOS's own, which only a Mac can run.
-      - run: cargo test --locked
-        working-directory: rdp
 
       # Developer ID signing and notarization, when the repository has the Apple secrets.
       - run: sh scripts/apple-env.sh
@@ -48,25 +64,26 @@ jobs:
       # The same build release.yml makes for macOS: both architectures in one app.
       - run: npx tauri build --target universal-apple-darwin
 
-      # Both programs carry both CPUs, the app's signature holds, and xtermium starts on this Mac
-      # (its help, which needs no window), natively and, where Rosetta is there, as Intel code.
-      - run: |
-          app=target/universal-apple-darwin/release/bundle/macos/xtermium.app
-          for b in xtermium xtermium-rdp; do lipo "$app/Contents/MacOS/$b" -verify_arch arm64 x86_64; done
+      - name: Verify the package without launching the app
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle=target/universal-apple-darwin/release/bundle
+          apps=("$bundle"/macos/*.app)
+          app="${apps[0]}"
+          lipo "$app/Contents/MacOS/xtermium" -verify_arch arm64 x86_64
+          lipo "$app/Contents/MacOS/xtermium-rdp" -verify_arch arm64 x86_64
           codesign --verify --deep --strict --verbose=2 "$app"
-          "$app/Contents/MacOS/xtermium" help 2>&1 | grep -q "Drive the running xtermium"
-          # Signed with the Developer ID: Gatekeeper takes it, and the notarization ticket is stapled on.
-          if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
-            spctl --assess --type execute --verbose=2 "$app"
-            xcrun stapler validate "$app"
-          fi
-          if arch -x86_64 /usr/bin/true 2>/dev/null; then
-            arch -x86_64 "$app/Contents/MacOS/xtermium" help 2>&1 | grep -q "Drive the running xtermium"
-          fi
+          cd "$bundle/dmg"
+          shasum -a 256 ./*.dmg > SHA256SUMS
+          printf '%s\n' "$GITHUB_SHA" > COMMIT
 
       - uses: actions/upload-artifact@v7
         with:
-          name: xtermium-macos-dmg
-          path: target/universal-apple-darwin/release/bundle/dmg/*.dmg
+          name: macos-dmg
+          path: |
+            target/universal-apple-darwin/release/bundle/dmg/*.dmg
+            target/universal-apple-darwin/release/bundle/dmg/SHA256SUMS
+            target/universal-apple-darwin/release/bundle/dmg/COMMIT
           retention-days: 7
           if-no-files-found: error

@@ -1,16 +1,7 @@
-# Tells Context7 to read the repository and the wiki again, so the docs chat on xtermium.com and
-# AI assistants answer from the released version's docs: after a release, or by hand
-# (`gh workflow run context7.yml`). Nightlies don't start it. One request, seconds, and it builds
-# nothing. Without the CONTEXT7_API_KEY secret (a fork) it does nothing.
-# release.yml publishes with GITHUB_TOKEN, which starts no `release` event, so this follows that
-# workflow's run. ponytail: a Cargo.toml merge that raises no version also ends green there and
-# refreshes once; harmless.
+# Fork: manual dispatch only. No push, schedule or chained run.
 name: context7
 
 on:
-  workflow_run:
-    workflows: [release]
-    types: [completed]
   workflow_dispatch:
 
 permissions: {}

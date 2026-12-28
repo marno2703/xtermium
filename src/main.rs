@@ -38,6 +38,7 @@ mod snapshot;
 mod sound;
 mod preview;
 mod ssh;
+mod ssh_config; // Fork: live SSH configuration.
 mod sshkeys;
 mod support;
 mod sync;
@@ -3060,6 +3061,7 @@ fn main() {
             set_dark,
             fonts,
             serial_ports,
+            ssh_config::ssh_config_entries,
             import_sources,
             import_file,
             import_path,
