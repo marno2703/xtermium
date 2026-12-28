@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2026-12-26T02:09:26.000Z",
+  "generatedAt": "2026-12-28T00:24:11.000Z",
   "title": "Design System: xtermium",
   "extensions": {
     "colorMeta": {
@@ -383,14 +383,15 @@
           "oklch(83% 0.013 285.6)",
           "oklch(95% 0.013 285.6)"
         ],
-        "light": "#b4b4bb"
+        "light": "#b4b4bb",
+        "purpose": "The 1px lines round panels and panes and between their parts. The value is the theme's grey (--hairline); Settings › Appearance, Border colour and Border opacity, change what --line draws, down to nothing. What floats (menus, dialogs, toasts) takes --float-line: the picked colour, never faded."
       },
       "field-line": {
         "role": "neutral",
         "displayName": "Field Edge",
         "canonical": "#2c2c33",
         "light": "#8e8e94",
-        "purpose": "A text field's border. The hairline on dark; on light a quiet grey at 3.3:1 on panel, since a white field on a white panel has nothing else to show where it is."
+        "purpose": "A text field's border. The theme's own hairline (--hairline) on dark, whatever border colour or opacity is picked, as are a segment's edge, a key cap's and a progress track; on light a quiet grey at 3.3:1 on panel, since a white field on a white panel has nothing else to show where it is."
       },
       "fg": {
         "role": "neutral",
@@ -558,7 +559,7 @@
       {
         "name": "--glide",
         "value": "0.2s",
-        "purpose": "A glide between places: the focused pane's ring, a Co-op seat."
+        "purpose": "A glide between places: the focused pane's ring (Animated; Static jumps, None draws none), a Co-op seat."
       },
       {
         "name": "float-in",
@@ -608,17 +609,17 @@
       {
         "name": "outline-breathe",
         "value": "2.6s ease-in-out infinite",
-        "purpose": "Broadcast outline style: a 16px inner glow swells and settles."
+        "purpose": "Style of the broadcast outline and of the focused pane's ring in broadcast (Broadcast focus): a 16px inner glow swells and settles."
       },
       {
         "name": "outline-turn",
         "value": "3s linear infinite",
-        "purpose": "Broadcast outline style (also rainbow): a conic sweep around the pane."
+        "purpose": "Style of the broadcast outline and of the focused pane's ring in broadcast (Broadcast focus), rainbow too: a conic sweep around the pane."
       },
       {
         "name": "outline-march",
         "value": "0.8s linear infinite",
-        "purpose": "Broadcast outline style: 45° stripes walking along the edge."
+        "purpose": "Style of the broadcast outline and of the focused pane's ring in broadcast (Broadcast focus): 45° stripes walking along the edge."
       },
       {
         "name": "reduced-motion",
@@ -628,7 +629,7 @@
       {
         "name": "outline-fade",
         "value": "2.2s ease-in-out infinite",
-        "purpose": "Broadcast outline style: the colour dims to 25% and back."
+        "purpose": "Style of the broadcast outline and of the focused pane's ring in broadcast (Broadcast focus): the colour dims to 25% and back."
       },
       {
         "name": "menu-in",
@@ -732,7 +733,7 @@
       "refersTo": "menu",
       "description": "Floating panel, 5px corners, groups started by a hairline, the destructive item last.",
       "html": "<div class=\"ds-menu\"><button><svg fill=\"currentColor\" xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\" viewBox=\"0 0 24 24\"><path d=\"M20 2H10c-1.103 0-2 .897-2 2v4H4c-1.103 0-2 .897-2 2v10c0 1.103.897 2 2 2h10c1.103 0 2-.897 2-2v-4h4c1.103 0 2-.897 2-2V4c0-1.103-.897-2-2-2zM4 20V10h10l.002 10H4zm16-6h-4v-4c0-1.103-.897-2-2-2h-4V4h10v10z\"/></svg>Duplicate</button><button><svg fill=\"currentColor\" xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\" viewBox=\"0 0 24 24\"><path d=\"m7 17.013 4.413-.015 9.632-9.54c.378-.378.586-.88.586-1.414s-.208-1.036-.586-1.414l-1.586-1.586c-.756-.756-2.075-.752-2.825-.003L7 12.583v4.43zM18.045 4.458l1.589 1.583-1.597 1.582-1.586-1.585 1.594-1.58zM9 13.417l6.03-5.973 1.586 1.586-6.029 5.971L9 15.006v-1.589z\"/><path d=\"M5 21h14c1.103 0 2-.897 2-2v-8.668l-2 2V19H8.158c-.026 0-.053.01-.079.01-.033 0-.066-.009-.1-.01H5V5h6.847l2-2H5c-1.103 0-2 .897-2 2v14c0 1.103.897 2 2 2z\"/></svg>Edit…</button><button class=\"sep\"><svg fill=\"currentColor\" xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\" viewBox=\"0 0 24 24\"><path d=\"M19.924 10.383a1 1 0 0 0-.217-1.09l-5-5-1.414 1.414L16.586 9H4v2h15a1 1 0 0 0 .924-.617zM4.076 13.617a1 1 0 0 0 .217 1.09l5 5 1.414-1.414L7.414 15H20v-2H5a.999.999 0 0 0-.924.617z\"/></svg>Move to workspace…</button><button class=\"danger\"><svg fill=\"currentColor\" xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\" viewBox=\"0 0 24 24\"><path d=\"M5 20a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8h2V6h-4V4a2 2 0 0 0-2-2H9a2 2 0 0 0-2 2v2H3v2h2zM9 4h6v2H9zM8 8h9v12H7V8z\"/><path d=\"M9 10h2v8H9zm4 0h2v8h-2z\"/></svg>Delete</button></div>",
-      "css": ".ds-menu { font: 400 var(--t, 13px)/var(--dense, 1.4) \"Segoe UI Variable Text\", \"Segoe UI\", system-ui, sans-serif; display: flex; flex-direction: column; width: 190px; padding: 3px; background: rgba(var(--panel-rgb, 11, 11, 13), 0.98); border: 1px solid var(--line, #2c2c33); border-radius: var(--r-menu, 5px); box-shadow: var(--shadow-menu, 0 6px 20px rgba(0, 0, 0, 0.36)); color: var(--fg, #e6e6e1); } .ds-menu button { font: inherit; color: inherit; display: flex; align-items: center; gap: 5px; min-height: var(--control, 26px); padding: 3px 8px; border: 0; border-radius: calc(var(--r-menu, 5px) - 3px); background: transparent; cursor: pointer; text-align: start; } .ds-menu button:hover { background: var(--raised, #17171b); } .ds-menu .sep, .ds-menu .danger { position: relative; margin-top: 5px; } .ds-menu .sep::before, .ds-menu .danger::before { content: \"\"; position: absolute; top: -3px; inset-inline: 8px; border-top: 1px solid var(--line, #2c2c33); } .ds-menu .danger:hover { color: var(--error, #ec6a6a); background: color-mix(in srgb, var(--error, #ec6a6a) 14%, transparent); }"
+      "css": ".ds-menu { font: 400 var(--t, 13px)/var(--dense, 1.4) \"Segoe UI Variable Text\", \"Segoe UI\", system-ui, sans-serif; display: flex; flex-direction: column; width: 190px; padding: 3px; background: rgba(var(--panel-rgb, 11, 11, 13), 0.98); border: 1px solid var(--float-line, #2c2c33); border-radius: var(--r-menu, 5px); box-shadow: var(--shadow-menu, 0 6px 20px rgba(0, 0, 0, 0.36)); color: var(--fg, #e6e6e1); } .ds-menu button { font: inherit; color: inherit; display: flex; align-items: center; gap: 5px; min-height: var(--control, 26px); padding: 3px 8px; border: 0; border-radius: calc(var(--r-menu, 5px) - 3px); background: transparent; cursor: pointer; text-align: start; } .ds-menu button:hover { background: var(--raised, #17171b); } .ds-menu .sep, .ds-menu .danger { position: relative; margin-top: 5px; } .ds-menu .sep::before, .ds-menu .danger::before { content: \"\"; position: absolute; top: -3px; inset-inline: 8px; border-top: 1px solid var(--line, #2c2c33); } .ds-menu .danger:hover { color: var(--error, #ec6a6a); background: color-mix(in srgb, var(--error, #ec6a6a) 14%, transparent); }"
     },
     {
       "name": "Title Bar",
@@ -804,7 +805,7 @@
       "refersTo": "kbd",
       "description": "A tool button's title in the app's own panel, its shortcut in a key cap (one each for several); hangs under what it explains and takes no pointer.",
       "html": "<div style=\"display:inline-flex;flex-direction:column;align-items:flex-start;gap:5px\"><button class=\"ds-tool\" aria-describedby=\"t\"><svg fill=\"currentColor\" xmlns=\"http://www.w3.org/2000/svg\" width=\"18\" height=\"18\" viewBox=\"0 0 24 24\"><path d=\"M10 18a7.952 7.952 0 0 0 4.897-1.688l4.396 4.396 1.414-1.414-4.396-4.396A7.952 7.952 0 0 0 18 10c0-4.411-3.589-8-8-8s-8 3.589-8 8 3.589 8 8 8zm0-14c3.309 0 6 2.691 6 6s-2.691 6-6 6-6-2.691-6-6 2.691-6 6-6z\"/></svg></button><div class=\"ds-tooltip\" id=\"t\" role=\"tooltip\">Find in terminal<kbd>Ctrl+Shift+F</kbd></div></div>",
-      "css": ".ds-tool { display: inline-flex; align-items: center; min-height: var(--control, 26px); padding: 3px 5px; border: 1px solid transparent; border-radius: var(--r-control, 3px); background: transparent; color: var(--weak, #9d9da6); cursor: pointer; } .ds-tool:hover { background: var(--raised, #17171b); } .ds-tool:focus-visible { outline: 1px solid var(--gold, #ffb000); outline-offset: -1px; } .ds-tooltip { font: 400 var(--t-s, 11.5px)/var(--phi, 1.618) \"Segoe UI Variable Text\", \"Segoe UI\", system-ui, sans-serif; display: flex; align-items: baseline; gap: 8px; max-width: 377px; padding: 3px 8px; background: rgba(var(--panel-rgb, 11, 11, 13), 0.98); border: 1px solid var(--line, #2c2c33); border-radius: var(--r-menu, 5px); box-shadow: var(--shadow-menu, 0 6px 20px rgba(0, 0, 0, 0.36)); color: var(--fg, #e6e6e1); white-space: pre-line; pointer-events: none; } .ds-tooltip kbd { flex: none; display: inline-block; padding: 0 5px; border: 1px solid var(--line, #2c2c33); border-bottom-width: 2px; border-radius: var(--r-control, 3px); background: rgba(var(--deep-rgb, 8, 8, 10), 1); color: var(--weak, #9d9da6); line-height: var(--phi, 1.618); font-family: \"JetBrains Mono Variable\", \"Cascadia Mono\", Consolas, monospace; font-size: var(--t-s, 11.5px); font-variant-ligatures: none; }"
+      "css": ".ds-tool { display: inline-flex; align-items: center; min-height: var(--control, 26px); padding: 3px 5px; border: 1px solid transparent; border-radius: var(--r-control, 3px); background: transparent; color: var(--weak, #9d9da6); cursor: pointer; } .ds-tool:hover { background: var(--raised, #17171b); } .ds-tool:focus-visible { outline: 1px solid var(--gold, #ffb000); outline-offset: -1px; } .ds-tooltip { font: 400 var(--t-s, 11.5px)/var(--phi, 1.618) \"Segoe UI Variable Text\", \"Segoe UI\", system-ui, sans-serif; display: flex; align-items: baseline; gap: 8px; max-width: 377px; padding: 3px 8px; background: rgba(var(--panel-rgb, 11, 11, 13), 0.98); border: 1px solid var(--float-line, #2c2c33); border-radius: var(--r-menu, 5px); box-shadow: var(--shadow-menu, 0 6px 20px rgba(0, 0, 0, 0.36)); color: var(--fg, #e6e6e1); white-space: pre-line; pointer-events: none; } .ds-tooltip kbd { flex: none; display: inline-block; padding: 0 5px; border: 1px solid var(--hairline, #2c2c33); border-bottom-width: 2px; border-radius: var(--r-control, 3px); background: rgba(var(--deep-rgb, 8, 8, 10), 1); color: var(--weak, #9d9da6); line-height: var(--phi, 1.618); font-family: \"JetBrains Mono Variable\", \"Cascadia Mono\", Consolas, monospace; font-size: var(--t-s, 11.5px); font-variant-ligatures: none; }"
     },
     {
       "name": "Getting Started",
@@ -847,7 +848,7 @@
       },
       {
         "name": "The See-Through Chrome Rule",
-        "body": "Chrome backgrounds are written `rgba(var(--panel-rgb), var(--chrome-alpha))` (or the `window`/`bg`/`deep` triplet), never as a hex. `--chrome-alpha` drops below 1 while the Transparent effect is on, and the desktop shows through. Any place is two layers, the window's ground (`--window-alpha`) and a panel or terminal on it (`--chrome-alpha`), worked out so the two together make the Opacity setting, in every window: don't paint a third layer between them. The ground takes nearly all of it (it lets through `1 - Opacity` to the power 0.95, the panel the rest): it is the work area's own colour in both themes, so what sits on the ground alone, the title bar and the activity bar, looks the same as the work beside it, with or without a panel or terminal on it; their own colours are faint then. The window's background (Backdrop, one fixed layer under the whole window) lies on the ground at `--picture-alpha` (its strength to the power 0.95), and the panels over it turn see-through the same way as on a Transparent window (`--chrome-alpha` is `1 - strength^0.05`, `--solid` 0, `data-see-through` on the root: `seeThrough` sets them, `alphas` in `ui/lib/backdrop.ts` works them out), so through any panel it shows at exactly the strength set; with the Transparent effect on as well, the panels let through whichever is more, the desktop or the picture. One named exception is more solid than the setting: a terminal in the other theme's colours (a dark scheme on light, a light one on dark) is painted at 0.9 or more (`--term-alpha`), since the ground under it is the theme's colour and its text would stand on the wrong ground, so a picture hardly shows there. A floating layer is one layer at `--float-alpha`, over what's already there, as a window is over another: 0.98, and solid while the window is see-through, since on the glass even 2% lets the screen behind a dialog show through its text. The lock screen stays solid: it hides what's behind it. `--solid` (1, or 0 with the Transparent effect) switches off a detached window's own fill so the pane shows through. The title bar and the activity bar have only the ground under them, so a dark desktop turns them grey on light: there the title bar's icons (`--bar-ink`) go from `weak` to ink while `--solid` is 0, and the palette field is a second layer at `--chrome-alpha`, as a panel is, instead of a solid slab on it. While the window is see-through (`data-see-through` on the root, set by `seeThrough`), `raised` and `hover` turn into tints (white on dark, ink on light) so a hovered row or the guide's open step isn't an opaque slab on the glass (a floating bar that used `raised`, as over a remote desktop, takes the float fill instead). Text takes stronger ink, so it holds 4.5:1 at the lowest opacity (0.8) over the worst desktop: `weak` `#c4c4cc` on dark (over white), and on light (over black) `weak` `#38383e`, `fg` black, hairlines `#85858d`. Two exceptions, named: the scrim behind a dialog (`--scrim`) and the palette (`--scrim-soft`) is the dark ground at 0.65 and 0.5 (black at 0.18 and 0.12 on light), and the RDP view's bars over the picture use fixed dark greys (`#0c0c0c`, `rgb(12 12 12 / 0.75)`), because they sit on the remote desktop's black, not on chrome.",
+        "body": "Chrome backgrounds are written `rgba(var(--panel-rgb), var(--chrome-alpha))` (or the `window`/`bg`/`deep` triplet), never as a hex. `--chrome-alpha` drops below 1 while the Transparent effect is on, and the desktop shows through. Any place is two layers, the window's ground (`--window-alpha`) and a panel or terminal on it (`--chrome-alpha`), worked out so the two together make the Opacity setting, in every window: don't paint a third layer between them. The ground takes nearly all of it (it lets through `1 - Opacity` to the power 0.95, the panel the rest): it is the work area's own colour in both themes, so what sits on the ground alone, the title bar and the activity bar, looks the same as the work beside it, with or without a panel or terminal on it; their own colours are faint then. The window's background (Backdrop, one fixed layer under the whole window) lies on the ground at `--picture-alpha` (its strength to the power 0.95), and the panels over it turn see-through the same way as on a Transparent window (`--chrome-alpha` is `1 - strength^0.05`, `--solid` 0, `data-see-through` on the root: `seeThrough` sets them, `alphas` in `ui/lib/backdrop.ts` works them out), so through any panel it shows at exactly the strength set; with the Transparent effect on as well, the panels let through whichever is more, the desktop or the picture. One named exception is more solid than the setting: a terminal in the other theme's colours (a dark scheme on light, a light one on dark) is painted at 0.9 or more (`--term-alpha`), since the ground under it is the theme's colour and its text would stand on the wrong ground, so a picture hardly shows there. A floating layer is one layer at `--float-alpha`, over what's already there, as a window is over another: 0.98, and solid while the window is see-through, since on the glass even 2% lets the screen behind a menu show through its text; a dialog (`Modal.svelte`) is solid always. The lock screen stays solid: it hides what's behind it. `--solid` (1, or 0 with the Transparent effect) switches off a detached window's own fill so the pane shows through. The title bar and the activity bar have only the ground under them, so a dark desktop turns them grey on light: there the title bar's icons (`--bar-ink`) go from `weak` to ink while `--solid` is 0, and the palette field is a second layer at `--chrome-alpha`, as a panel is, instead of a solid slab on it. While the window is see-through (`data-see-through` on the root, set by `seeThrough`), `raised` and `hover` turn into tints (white on dark, ink on light) so a hovered row or the guide's open step isn't an opaque slab on the glass (a floating bar that used `raised`, as over a remote desktop, takes the float fill instead). Text takes stronger ink, so it holds 4.5:1 at the lowest opacity (0.8) over the worst desktop: `weak` `#c4c4cc` on dark (over white), and on light (over black) `weak` `#38383e`, `fg` black, hairlines `#85858d`. Two exceptions, named: the scrim behind a dialog (`--scrim`) and the palette (`--scrim-soft`) is the dark ground at 0.65 and 0.5 (black at 0.18 and 0.12 on light), and the RDP view's bars over the picture use fixed dark greys (`#0c0c0c`, `rgb(12 12 12 / 0.75)`), because they sit on the remote desktop's black, not on chrome.",
         "section": "colors"
       },
       {
@@ -921,5 +922,10 @@
       "**Don't** set a title, button, tag, status line, menu or list in the mono, or bring back a token for \"short text\": the interface is one face.",
       "**Don't** use the logo's amber `#FFC20E` or `--mark` outside the logo, or recolour, stretch, rotate or add effects to the logo."
     ]
+  },
+  "designMdFingerprint": {
+    "algorithm": "sha256",
+    "normalization": "lf-v1",
+    "digest": "e5412169a17d89f51a8ff485467851caa190ed441438388591572e3869a21b82"
   }
 }
