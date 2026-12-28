@@ -5,7 +5,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
-  import { bindings, cell, chord, DIRECTIONS, EDGES, even, fill as fillIn, follow, MOVES, neighbour, nudge, resize as resized, placeholders, stays, tile, tileRows, zoomed, type Filter, type Sizes, altGr } from "./lib/actions";
+  import { bindings, cell, chord, DIRECTIONS, EDGES, even, fill as fillIn, follow, layoutAfterClose, MOVES, neighbour, nudge, resize as resized, placeholders, stays, tile, tileRows, zoomed, type Filter, type Sizes, altGr } from "./lib/actions";
   import { arrange, dropPart, GROUP_ICON, groupAt, newGroup, type TabGroup } from "./lib/groups";
   import { AGENT_DOES, broadcasts, COLORS, copyName, ENGINES, here, isDesktop, joinsBroadcast, marked, MCP_TOOLS, newId, newSession, openUrl, seeThrough, shape as shapeUi, SKILL_TOOLS, sshSessions, type AgentAnswer, type AgentQuestion, type CoopRemote, type Meta, type SavedLayout, type Session, type Snippet, type Update } from "./lib/api";
   import Guide, { guideRows, type Step } from "./lib/Guide.svelte";
@@ -406,7 +406,7 @@
   // Broadcast outlines animate as one: every outline animation starts at the same moment, so
   // panes lit at different times still pulse together.
   $effect(() => {
-    void [broadcasting, app.settings?.broadcast_outline, tabs.map((t) => t.broadcast), panes.slice()];
+    void [broadcasting, app.settings?.broadcast_outline, app.settings?.broadcast_focus, ringed, tabs.map((t) => t.broadcast), panes.slice()];
     tick().then(() => {
       for (const a of document.getAnimations())
         if (a instanceof CSSAnimation && a.animationName.startsWith("outline-")) a.startTime = 0;
@@ -1041,20 +1041,26 @@
 
   /** A tab leaves the panes (closed, to the background, to its own window), and `heir` (`nextTo`, asked
    *  while the tab was in the strip) takes its place: tiled, its pane goes
-   *  too (the last one stays, empty), and so it does in the dynamic layout. With one tab left, or none, the split ends: there is nothing
-   *  to put beside it, and the layout buttons only show with two tabs. */
+   *  too (the last one stays, empty), and so it does in the dynamic layout. Side by side, stacked and the
+   *  grid end when too few tabs are left for their panes (`fallback`); the others stay, with no tab too. */
   function unpane(key: number, heir: number | null = null) {
     const was = panes[focus];
     const to = tiling || !strip.some((t) => t.key === heir) ? null : heir;
     if (layout === "dynamic" && panes.length > 1) {
       if (panes.includes(key)) dropPane(panes.indexOf(key));
     } else panes = layout === "tiles" && strip.length ? panes.filter((p) => p !== key) : panes.map((p) => (p === key ? to : p));
+    if (!panes.length) panes = [to]; // its tile was the only one: the tab that takes its place gets one
     focus = stays(panes, was, focus);
-    if (strip.length <= 1 && layout !== "single") return setLayout("single");
+    if (broadcasting) untiled = fallback(untiled); // broadcast's tiles go back to a layout that fits too
+    const next = fallback(layout);
+    if (next !== layout) return setLayout(next);
     homeward();
     fill();
     tick().then(refocus);
   }
+
+  /** The layout to be in with the tabs there are now, after one left (Settings › General says which takes over). */
+  const fallback = (l: Layout) => layoutAfterClose<Layout>(l, strip.length, app.settings?.layout_fallback ?? "single");
 
   /** Close every tab in the strip but `key` (`right`: only those after it). */
   function closeOthers(key: number, right = false) {
@@ -1756,6 +1762,9 @@
     tick().then(() => document.querySelector(".tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: still() ? "auto" : "smooth" }));
   });
 
+  /** Whether the focused pane has a ring (Settings › Appearance): broadcast has a choice of its own, and
+   *  a pane alone needs none. */
+  const ringed = $derived(panes.length > 1 && (broadcasting ? app.settings?.broadcast_focus !== "off" : app.settings?.focus_ring !== false));
   const place = (pane: number) => {
     const [l, t, w, h] = rect(pane);
     // Half the panels' gap on every side (`--half`, `.panes`): a whole one between two panes.
@@ -1957,7 +1966,7 @@
         panes = unsplit.panes.map((k) => (strip.some((t) => t.key === k) ? k : null));
         focus = Math.max(0, panes.indexOf(was));
       }
-      setLayout(strip.length > 1 ? untiled : "single");
+      setLayout(untiled);
     }
     tick().then(refocus);
   }
@@ -1985,7 +1994,8 @@
     if (layout === "dynamic") dropEmpty();
     if (!panes.length) panes = [null];
     focus = stays(panes, was, focus);
-    if (strip.length <= 1 && layout !== "single") return setLayout("single");
+    // Only a workspace with nothing to put side by side: a grid picked for three tabs is still wanted.
+    if (strip.length <= 1 && fallback(layout) !== layout) return setLayout(fallback(layout));
     homeward();
     fill();
     tick().then(refocus);
@@ -2618,7 +2628,7 @@
                     tick().then(refocus);
                   }}
                 />
-              {:else if layout === "tiles" && !broadcasting}
+              {:else if layout === "tiles" && !broadcasting && strip.length > 1}
                 {@const shown = panes.includes(t.key)}
                 <input type="checkbox" title={_("Show in the tiles")} aria-label={`${_("Show in the tiles")}: ${titleOf(t)}`} checked={shown} disabled={shown && panes.length === 1} onchange={() => toggleTile(t.key)} />
               {/if}
@@ -2842,7 +2852,15 @@
               {#if p === null}<span class="weak">{_("Empty pane. Click it, then pick a tab.")}</span>{/if}
             </div>
           {/each}
-          {#if layout !== "single" && focus < panes.length}<div class="ring" style={place(focus)}></div>{/if}
+          {#if ringed && focus < panes.length}
+            <div
+              class="ring"
+              class:outline={broadcasting}
+              data-outline={broadcasting ? app.settings?.broadcast_focus : null}
+              style={place(focus)}
+              style:--oc={app.settings?.broadcast_focus_color || null}
+            ></div>
+          {/if}
         {/if}
           <!-- Every tab stays mounted (its canvas and connection live on); panes only position them. -->
           {#each tabs.filter((t) => !t.detached) as t (t.key)}
@@ -2854,7 +2872,7 @@
               class="view"
               dir="ltr"
               class:outline={drawn}
-              class:ringed={layout !== "single"}
+              class:ringed
               data-outline={drawn ? app.settings?.broadcast_outline : null}
               style:--oc={app.settings?.broadcast_outline_color || null}
               data-pane={pane}
@@ -4264,7 +4282,7 @@
     transform: translateX(-50%);
     margin-top: 5px;
     padding: 3px 8px;
-    border: 1px solid var(--line);
+    border: 1px solid var(--float-line);
     border-radius: var(--r-control);
     background: rgba(var(--panel-rgb), var(--float-alpha));
     box-shadow: var(--shadow-menu);
@@ -4360,23 +4378,27 @@
   :global(:root[data-snug]) .ring {
     outline-offset: -2px;
   }
-  :global(:root[data-snug]) .broadcasting .ring {
-    outline-offset: -5px;
-  }
   /* it follows a dragged edge at once, and never glides when set to Static (Settings › Appearance) */
   :is(.sizing, .steady) .ring {
     transition: none;
   }
   /* Broadcast outlines the terminals too, in a colour that may be the ring's, right inside the
      tile's edge: next to it the ring read as one thick band. The ring is dashed instead, in the
-     window's own foreground colour (grey on light, where black dashes looked dated), so the pane
-     with the keyboard stands apart from the outlined ones. It stays where the ring is: stepped
-     out further, the window's edge cut it off at the sides and the bottom. */
+     window's own foreground colour, so the pane with the keyboard stands apart from the outlined
+     ones, unless another style or colour was picked (Settings › Appearance). It is drawn as those
+     outlines are (app.css `.outline`), where the ring is: stepped out further, the window's edge
+     cut it off at the sides and the bottom. */
   .broadcasting .ring {
-    outline: 2px dashed var(--fg);
+    --oc: var(--broadcast-focus);
+    outline: none;
   }
-  :global(:root[data-theme="light"]) .broadcasting .ring {
-    outline-color: var(--weak);
+  .broadcasting .ring::after {
+    inset: calc(-1 * 2px);
+    border-radius: calc(min(2 * var(--r-window), var(--r-window) + 2px)); /* square stays square */
+  }
+  :global(:root[data-snug]) .broadcasting .ring::after {
+    inset: 3px;
+    border-radius: calc(max(0px, var(--r-window) - 3px));
   }
   /* the lines between panes: as wide as the gap, never too thin to grab, above the panes */
   .sizer {
@@ -4510,7 +4532,7 @@
   .toast {
     max-width: min(610px, 100% - 34px);
     padding: 5px 13px;
-    border: 1px solid var(--line);
+    border: 1px solid var(--float-line);
     border-radius: var(--r-menu);
     background: rgba(var(--panel-rgb), var(--float-alpha));
     box-shadow: var(--shadow-menu);

@@ -101,9 +101,16 @@
   --panel-rgb: 11, 11, 13;
   --raised: #17171b;
   --hover: #202025;
-  --line: #2c2c33;
+  --hairline: #2c2c33;
+  /* The lines round panels and panes: the theme's hairline, or what was picked in
+     Settings › Appearance (api.ts `shape`). What a control needs to be seen (a field's or a segment's
+     edge, a key cap, a progress bar's track) takes `--hairline` itself, so it never fades with them. */
+  --line: color-mix(in srgb, var(--border-color, var(--hairline)) var(--border-opacity, 100%), transparent);
+  /* What floats over the work (a menu, a dialog, a toast) takes the picked colour whole: on a ground of
+     the same black, without its line it would run into the text under it. */
+  --float-line: var(--border-color, var(--hairline));
   /* a field's edge, where its fill alone doesn't set it apart from the panel (the light theme) */
-  --field-line: var(--line);
+  --field-line: var(--hairline);
   --fg: #e6e6e1;
   --weak: #9d9da6;
   /* phosphor amber, the site's; the logo's own amber (#ffc20e) stays inside the logo */
@@ -145,6 +152,8 @@
   --fwd: var(--k-ssh);
   --back: var(--k-shell);
   --broadcast: var(--gold);
+  /* the ring around the pane you type in, while broadcast outlines the others */
+  --broadcast-focus: var(--fg);
   /* the logo's three large tiles; its small tile is always the brand amber */
   --mark: #f2f2f2;
 }
@@ -164,7 +173,7 @@
   --raised: #f0f0f3;
   --hover: #e6e6ea;
   /* hairlines: dark enough to set the panels apart on the white ground */
-  --line: #b4b4bb;
+  --hairline: #b4b4bb;
   /* a white field on a white panel needs its edge to show where it is: over 3:1 (WCAG 1.4.11),
      still a quiet grey line */
   --field-line: #8e8e94;
@@ -210,6 +219,7 @@
      outline as it is, and the status bar's marker as an amber chip, since amber text doesn't read
      on white (StatusBar.svelte) */
   --broadcast: var(--gold-fill);
+  --broadcast-focus: var(--weak); /* black dashes looked dated */
   --icon-tone: 100%;
   --k-ssh: #2f62d0;
   --k-shell: #138a7b;
@@ -248,7 +258,7 @@
 :root[data-theme="light"][data-see-through] {
   --raised: rgba(0, 0, 20, 0.075);
   --hover: rgba(0, 0, 20, 0.115);
-  --line: #85858d;
+  --hairline: #85858d;
   /* text holds 4.5:1 at the lowest opacity over a black desktop */
   --weak: #38383e;
   --fg: #000000;
@@ -294,7 +304,7 @@ pre {
 kbd {
   display: inline-block;
   padding: 0 5px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--hairline);
   border-bottom-width: 2px;
   border-radius: var(--r-control);
   background: rgba(var(--deep-rgb), 1);
@@ -509,7 +519,7 @@ button.selected {
 /* one of a few: joined in a well */
 .seg {
   display: inline-flex;
-  border: 1px solid var(--line);
+  border: 1px solid var(--hairline);
   border-radius: var(--r-control);
   background: rgba(var(--deep-rgb), 1);
   /* as wide as its choices, wherever it stands: a grid or a column would stretch it into an empty box */
@@ -635,7 +645,7 @@ input[type="radio"]:checked {
   border: 5px solid var(--gold-fill);
 }
 input[type="radio"]:disabled {
-  border-color: var(--line);
+  border-color: var(--hairline);
 }
 input[type="radio"]:checked:disabled {
   border-color: var(--weak);
@@ -879,7 +889,7 @@ h3 {
   gap: 0;
   min-width: 190px;
   background: rgba(var(--panel-rgb), var(--float-alpha));
-  border: 1px solid var(--line);
+  border: 1px solid var(--float-line);
   border-radius: var(--r-menu);
   box-shadow: var(--shadow-menu);
   /* there at once for the pointer and the keys, its last few pixels and its ink a blink later */
@@ -966,7 +976,7 @@ kbd {
   align-items: baseline;
   gap: 8px;
   background: rgba(var(--panel-rgb), var(--float-alpha));
-  border: 1px solid var(--line);
+  border: 1px solid var(--float-line);
   border-radius: var(--r-menu);
   box-shadow: var(--shadow-menu);
   font-size: var(--t-s);
@@ -1035,6 +1045,11 @@ details[open]::details-content {
   background: var(--c);
 }
 
+/* a colour near the ground's own (the borders' default) wears an edge, or it can't be found */
+.swatch.faint:not(.selected) {
+  border: 1px solid var(--weak);
+}
+
 /* the picked one keeps its colour (not the gold wash of other picked buttons), ringed */
 .swatch.selected {
   background: var(--c);
@@ -1056,7 +1071,7 @@ progress {
   height: 3px;
   border: 0;
   border-radius: min(2px, var(--r-control));
-  background: var(--line);
+  background: var(--hairline);
   overflow: hidden;
 }
 progress::-webkit-progress-bar {
@@ -1113,12 +1128,12 @@ progress:indeterminate {
    twice as thick. */
 @media (prefers-contrast: more) {
   :root {
-    --line: #6e6e7a;
+    --hairline: #6e6e7a;
     --field-line: #8e8e99;
     --weak: #c9c9d1;
   }
   :root[data-theme="light"] {
-    --line: #6e6e76;
+    --hairline: #6e6e76;
     --field-line: #55555c;
     --weak: #3a3a40;
   }
@@ -1128,7 +1143,8 @@ progress:indeterminate {
   }
 }
 
-/* Broadcast: the outline on every terminal that gets the keys. `data-outline` is the style
+/* Broadcast: the outline on every terminal that gets the keys, and the ring around the focused
+   pane then (App.svelte `.ring`). `data-outline` is the style
    (src/settings.rs OUTLINES), `--oc` its colour, the status bar marker's (`--broadcast`) unless one was picked. */
 .outline {
   --oc: var(--broadcast);
@@ -1152,6 +1168,10 @@ progress:indeterminate {
 /* the default amber is drawn as it is: only a picked colour (`--oc` set on the pane) is darkened */
 :root[data-theme="light"] .outline:not([style*="--oc"])::after {
   --ocx: var(--oc);
+}
+.outline[data-outline="dashed"]::after {
+  box-shadow: none;
+  border: 2px dashed var(--ocx);
 }
 .outline[data-outline="breathe"]::after {
   animation: outline-breathe 2.6s ease-in-out infinite;

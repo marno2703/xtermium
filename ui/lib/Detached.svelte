@@ -190,7 +190,7 @@
     left: 50%;
     translate: -50% 0;
     padding: 5px 8px;
-    border: 1px solid var(--line);
+    border: 1px solid var(--float-line);
     border-radius: var(--r-menu);
     background: rgba(var(--panel-rgb), var(--float-alpha));
     box-shadow: var(--shadow-float);

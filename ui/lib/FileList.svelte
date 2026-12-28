@@ -638,7 +638,7 @@
     inset-inline: 0;
     bottom: 0;
     padding: 3px 8px;
-    border: 1px solid var(--line);
+    border: 1px solid var(--float-line);
     border-radius: var(--r-control);
     background: rgb(var(--panel-rgb));
     box-shadow: var(--shadow-float);

@@ -1100,7 +1100,7 @@
     gap: 2px;
     padding: 3px;
     background: rgba(var(--panel-rgb), var(--float-alpha));
-    border: 1px solid var(--line);
+    border: 1px solid var(--float-line);
     border-radius: var(--r-menu);
     box-shadow: var(--shadow-float);
     --from: -5px;

@@ -1,7 +1,7 @@
 // Run with `npm test`: node runs TypeScript directly.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ACTIONS, addressLabel, bindings, follow, cell, chord, defaultKeys, even, fill, find, type Filter, keysOf, neighbour, nudge, type Os, ownWindow, passwordIn, placeholders, quickConnect, resize, score, shown, stays, TERMINAL_KEYS, tile, wheelAction, wheelChord, altGr } from "./actions.ts";
+import { ACTIONS, addressLabel, bindings, follow, cell, chord, defaultKeys, even, fill, find, type Filter, keysOf, layoutAfterClose, neighbour, nudge, type Os, ownWindow, passwordIn, placeholders, quickConnect, resize, score, shown, stays, TERMINAL_KEYS, tile, wheelAction, wheelChord, altGr } from "./actions.ts";
 
 const key = (code: string, key: string, mods: Partial<KeyboardEvent> = {}) =>
   chord({ code, key, ctrlKey: false, altKey: false, shiftKey: false, metaKey: false, ...mods } as KeyboardEvent);
@@ -269,4 +269,14 @@ test("the keyboard stays with its tab when a pane before it goes", () => {
   assert.equal(stays([1, 3], 2, 1), 1, "its own went: what took its place");
   assert.equal(stays([1, 2], 3, 2), 1, "the last one went");
   assert.equal(stays([null], null, 3), 0);
+});
+
+test("a layout with a set number of panes gives way when a close leaves too few tabs", () => {
+  for (const l of ["columns", "rows"]) {
+    assert.equal(layoutAfterClose(l, 2, "tiles"), l);
+    assert.equal(layoutAfterClose(l, 1, "tiles"), "tiles");
+  }
+  assert.equal(layoutAfterClose("grid", 4, "single"), "grid");
+  assert.equal(layoutAfterClose("grid", 3, "dynamic"), "dynamic");
+  for (const l of ["single", "tiles", "dynamic"]) for (const n of [0, 1, 3]) assert.equal(layoutAfterClose(l, n, "single"), l, "the others stay, with no tab left too");
 });

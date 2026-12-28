@@ -435,6 +435,8 @@ impl Settings {
         self.pane_padding = self.pane_padding.min(48);
         self.corner_radius = self.corner_radius.min(21);
         self.panel_spacing = self.panel_spacing.min(21);
+        self.border_color = color(&self.border_color);
+        self.border_opacity = finite(self.border_opacity, 0.0, 1.0, d.border_opacity);
         self.highlights.retain(|h| h.color.len() == 7 && h.color.starts_with('#') && h.color[1..].chars().all(|c| c.is_ascii_hexdigit()));
         for h in &mut self.highlights {
             h.pattern = text(&h.pattern).chars().take(300).collect();
@@ -524,6 +526,13 @@ impl Settings {
             self.broadcast_outline = d.broadcast_outline;
         }
         self.broadcast_outline_color = color(&self.broadcast_outline_color);
+        if !crate::settings::FALLBACKS.contains(&self.layout_fallback.as_str()) {
+            self.layout_fallback = d.layout_fallback;
+        }
+        if !crate::settings::OUTLINES.contains(&self.broadcast_focus.as_str()) {
+            self.broadcast_focus = d.broadcast_focus;
+        }
+        self.broadcast_focus_color = color(&self.broadcast_focus_color);
         self.accent = color(&self.accent);
         // Imported schemes: named, one per name, none hiding a built-in one; colours are 24-bit.
         let mut names: Vec<String> = crate::settings::SCHEMES.iter().map(|s| s.name.to_string()).collect();
@@ -858,6 +867,37 @@ mod tests {
             let mut st = Settings { broadcast_outline_color: saved.into(), ..Default::default() };
             st.sanitize();
             assert_eq!(st.broadcast_outline_color, kept);
+        }
+    }
+
+    /// The panels' lines take a picked colour and a share of it from none to all.
+    #[test]
+    fn border_colour_and_opacity_stay_in_range() {
+        for (color, opacity, kept) in [("#ABCDEF", 0.4, ("#abcdef", 0.4)), ("red", -1.0, ("", 0.0)), ("", 7.0, ("", 1.0)), ("", f32::NAN, ("", 1.0))] {
+            let mut st = Settings { border_color: color.into(), border_opacity: opacity, ..Default::default() };
+            st.sanitize();
+            assert_eq!((st.border_color.as_str(), st.border_opacity), kept);
+        }
+    }
+
+    /// Side by side falls back only to a layout that takes any number of tabs.
+    #[test]
+    fn layout_fallback_is_one_that_takes_any_number_of_tabs() {
+        for (saved, kept) in [("tiles", "tiles"), ("dynamic", "dynamic"), ("grid", "single"), ("", "single")] {
+            let mut st = Settings { layout_fallback: saved.into(), ..Default::default() };
+            st.sanitize();
+            assert_eq!(st.layout_fallback, kept);
+        }
+    }
+
+    /// The focused pane's ring in broadcast keeps a style there is, "off" too, and otherwise goes
+    /// back to the dashed one.
+    #[test]
+    fn focus_ring_in_broadcast_keeps_a_known_style() {
+        for (saved, kept) in [("off", "off"), ("march", "march"), ("dashed", "dashed"), ("", "dashed"), ("wavy", "dashed")] {
+            let mut st = Settings { broadcast_focus: saved.into(), broadcast_focus_color: "red".into(), ..Default::default() };
+            st.sanitize();
+            assert_eq!((st.broadcast_focus.as_str(), st.broadcast_focus_color.as_str()), (kept, ""));
         }
     }
 }

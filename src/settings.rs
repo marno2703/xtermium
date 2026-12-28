@@ -269,6 +269,10 @@ pub struct Settings {
     /// The room between the window's panels (the sidebar, the tab bar, the panes), in pixels. 0: they
     /// meet, with one line between two.
     pub panel_spacing: u32,
+    /// The lines round panels and panes: their colour, `#rrggbb` or "" for the theme's, and how much
+    /// of it shows, 0 (none) to 1 (ui/app.css `--line`). Menus and dialogs take the colour whole.
+    pub border_color: String,
+    pub border_opacity: f32,
     /// Scroll bars show, the terminals' (`scrollbar`) too; off, everything still scrolls without one.
     pub scrollbars: bool,
     /// Nothing in the interface glides or fades, as when the system asks for less motion.
@@ -310,6 +314,15 @@ pub struct Settings {
     pub broadcast_outline_color: String,
     /// The focused pane's ring glides to the next pane when the focus moves; false: it jumps.
     pub focus_animated: bool,
+    /// The layout that takes over when a closed tab leaves side by side, stacked or the grid with
+    /// fewer tabs than panes: one of `FALLBACKS`.
+    pub layout_fallback: String,
+    /// Whether the focused pane has a ring at all while broadcast is off.
+    pub focus_ring: bool,
+    /// The focused pane's ring while broadcast is on: a style from `OUTLINES` and its colour,
+    /// `#rrggbb` or "" for the text's.
+    pub broadcast_focus: String,
+    pub broadcast_focus_color: String,
     /// The interface's accent colour (`#rrggbb`); "" = the built-in gold.
     pub accent: String,
     /// The app's own icon (Settings › Appearance): a square `data:image/png` URL shown on the
@@ -511,8 +524,12 @@ pub struct CustomIcon {
     pub data: String,
 }
 
-/// Broadcast outline styles (ui/app.css `.outline`); "off" draws none.
-pub const OUTLINES: &[&str] = &["ring", "breathe", "fade", "static", "march", "rainbow", "off"];
+/// Styles of the broadcast outline and of the focused pane's ring in broadcast (ui/app.css
+/// `.outline`); "off" draws none.
+pub const OUTLINES: &[&str] = &["ring", "breathe", "fade", "static", "dashed", "march", "rainbow", "off"];
+
+/// Layouts that take any number of tabs (ui/App.svelte `Layout`), for `layout_fallback`.
+pub const FALLBACKS: &[&str] = &["single", "tiles", "dynamic"];
 
 /// How a background picture fits the window (ui/lib/Backdrop.svelte): "fill" covers it, cut to
 /// fit; "stretch" covers it, out of proportion; "fit" shows all of it; "tile" repeats it at its
@@ -613,6 +630,8 @@ impl Default for Settings {
             sidebars: true,
             corner_radius: 8,
             panel_spacing: 8,
+            border_color: String::new(),
+            border_opacity: 1.0,
             scrollbars: true,
             less_motion: false,
             sidebar_collapsed: false,
@@ -630,6 +649,10 @@ impl Default for Settings {
             broadcast_outline: "static".into(),
             broadcast_outline_color: String::new(),
             focus_animated: true,
+            layout_fallback: "single".into(),
+            focus_ring: true,
+            broadcast_focus: "dashed".into(),
+            broadcast_focus_color: String::new(),
             accent: String::new(),
             app_icon: String::new(),
             logo_link: String::new(),
