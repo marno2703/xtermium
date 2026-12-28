@@ -271,7 +271,8 @@ with its panes and the file panel are rounded panels floating 8px apart (`--pane
 the work's own colour (`#0b0b0d`, white on light), set apart by hairlines; the activity bar down
 the window's edge sits on the window itself, as the title bar does above. They are flat at rest
 and are told apart by tone and hairline, not by shadow. Only things
-that float above the work cast a shadow: menus, dialogs, the command palette, toasts.
+that float above the work cast a shadow: menus, the command palette, toasts. A dialog is solid and
+set off by its scrim.
 
 Every proportion comes from the golden ratio (φ ≈ 1.618). Spacing steps along the Fibonacci
 scale, padding pairs keep both values on it with the horizontal at least the vertical, type steps
@@ -394,7 +395,7 @@ From the back of the window to the hand, the website's near-black, with no blue 
 - **Raised** (`raised`): button faces, menu-item hover, the current Settings page, scrollbar
   thumbs.
 - **Lit** (`hover`): a button under the pointer.
-- **Hairline** (`line`): every 1px border and divider. Its colour and opacity are the user's (Settings › Appearance, Border colour and Border opacity); `hairline` is the theme's own grey, which `line` is by default; `float-line`, the edge of what floats (menus, dialogs, toasts), takes the picked colour but never fades, and which what a control needs to be seen (a field, a segment, a key cap, a progress track) takes directly.
+- **Hairline** (`line`): every 1px border and divider. Its colour and opacity are the user's (Settings › Appearance, Border colour and Border opacity); `hairline` is the theme's own grey: `line` is that by default, and what a control needs to be seen (a field, a segment, a key cap, a progress track) always takes it. `float-line`, the edge of what floats (menus, dialogs, toasts), takes the picked colour but never fades.
 - **Ink** (`fg`): primary text.
 - **Muted** (`weak`): secondary text, form labels, idle tabs and tool buttons, counts, the
   start screen's prompt.
