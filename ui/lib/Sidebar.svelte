@@ -472,14 +472,14 @@
   const placed = $derived(!!order || words.length > 0);
 
   // Fork: the config tree is a view of the local file. Only a drop creates a saved session.
-  type ConfigHost = { alias: string; users: string[] };
+  type ConfigHost = { alias: string; aliases: string[]; users: string[] };
   let hosts = $state<ConfigHost[]>([]);
   let configError = $state("");
   let expanded = $state(false);
   let expandedHosts = $state<string[]>([]);
   let revision = 0;
-  const filteredHosts = $derived(hosts.filter(({ alias, users }) =>
-    words.every((word) => [alias, ...users].some((v) => v.toLowerCase().includes(word)))));
+  const filteredHosts = $derived(hosts.filter(({ alias, aliases, users }) =>
+    words.every((word) => [alias, ...aliases, ...users].some((v) => v.toLowerCase().includes(word)))));
 
   async function loadConfig() {
 
@@ -490,7 +490,9 @@
       const entries = await invoke<ConfigHost[]>("ssh_config_entries");
 
       if (request !== revision) return;
-      hosts = entries;
+      hosts = entries
+        .map((entry) => ({ ...entry, users: [...entry.users].sort(byName) }))
+        .sort((a, b) => byName(a.alias, b.alias));
       configError = "";
 
     } catch (error) {

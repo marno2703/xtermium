@@ -25,6 +25,7 @@ pub struct Config(Vec<Block>);
 pub struct Entry {
 
     alias: String,
+    aliases: Vec<String>,
     users: Vec<String>,
 
 }
@@ -110,7 +111,7 @@ impl Config {
 
                 "match" => active = false,
                 _ if !active => continue,
-                "hostname" => block.host = Some(value.clone()),
+                "hostname" if block.host.is_none() => block.host = Some(value.clone()),
                 "user" => block.user = Some(value.clone()),
                 "port" => block.port = Some(value.clone()),
                 "identityagent" => block.agent = Some(value.clone()),
@@ -132,21 +133,33 @@ impl Config {
 
         for block in &self.0 {
 
-            for alias in block.names.iter().filter(|s| !s.contains(['*', '?', '!'])) {
+            let mut names = block.names.iter().filter(|s| !s.contains(['*', '?', '!']));
+            let Some(alias) = names.next() else { continue };
+            let user = block.user.clone().unwrap_or_default();
 
-                let user = block.user.clone().unwrap_or_default();
+            let item = match entries.iter_mut().find(|e| e.alias.eq_ignore_ascii_case(alias)) {
 
-                if let Some(item) = entries.iter_mut().find(|e| e.alias.eq_ignore_ascii_case(alias)) {
+                Some(existing) => existing,
+                None => {
 
-                    if !item.users.contains(&user) {
+                    entries.push(Entry { alias: alias.clone(), aliases: Vec::new(), users: Vec::new() });
+                    entries.last_mut().unwrap()
 
-                        item.users.push(user);
+                }
 
-                    }
+            };
 
-                } else {
+            if !item.users.contains(&user) {
 
-                    entries.push(Entry { alias: alias.clone(), users: vec![user] });
+                item.users.push(user);
+
+            }
+
+            for name in names {
+
+                if !name.eq_ignore_ascii_case(alias) && !item.aliases.iter().any(|a| a.eq_ignore_ascii_case(name)) {
+
+                    item.aliases.push(name.clone());
 
                 }
 
@@ -377,13 +390,35 @@ Host web1 web1.example
     }
 
     #[test]
+    fn first_hostname_wins_within_each_login_block() {
+
+        let config = Config::parse(r#"
+Host web1
+    User admin
+    HostName 192.0.2.1
+    HostName 2001:db8::1
+Host web1
+    User deploy
+    HostName 2001:db8::1
+    HostName 192.0.2.1
+"#);
+        let mut ep = Endpoint { host: "web1".into(), ..Default::default() };
+        assert_eq!(config.resolve(&ep).unwrap().0.host, "192.0.2.1");
+        ep.user = "deploy".into();
+        assert_eq!(config.resolve(&ep).unwrap().0.host, "2001:db8::1");
+
+    }
+
+    #[test]
     fn sidebar_groups_aliases_and_follows_changes() {
 
         let config = Config::parse(FILE);
         let entries = config.entries();
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].alias, "web1");
+        assert_eq!(entries[0].aliases, ["web1.example"]);
         assert_eq!(entries[0].users, ["root", "deploy"]);
-        let ep = Endpoint { host: entries[1].alias.clone(), from_config: true, ..Default::default() };
+        let ep = Endpoint { host: entries[0].aliases[0].clone(), from_config: true, ..Default::default() };
         let changed = Config::parse(&FILE.replace("192.0.2.1", "192.0.2.9"));
         assert_eq!(changed.resolve(&ep).unwrap().0.host, "192.0.2.9");
         assert!(Config::default().resolve(&ep).is_err());

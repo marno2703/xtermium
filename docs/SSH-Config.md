@@ -10,6 +10,8 @@ Open **SSH Config** in the sidebar to connect to a host from `~/.ssh/config`. Th
 4. Rename the saved session, choose a color or set its assistant permissions as usual. The alias and user identify the login. Changes to the server address or key belong in the SSH file.
 5. For a group, open the desired tabs and save a layout. Opening that layout connects the sessions again with the current configuration.
 
+The sidebar sorts hosts and the users under each host alphabetically, ignoring case and treating numbers naturally (`web2` comes before `web10`). Connections still use the order of the blocks in `~/.ssh/config`.
+
 The sidebar refreshes when you expand the section or bring the window back into focus. Each new SSH connection reads the file again, including reconnects. An open connection keeps its original destination. The SFTP panel on an SSH tab uses that connection.
 
 ## Use two logins on one server
@@ -31,9 +33,11 @@ Host web1 web1.example.org
     IdentitiesOnly yes
 ```
 
-Each literal alias appears in the sidebar. Under **web1**, choosing **deploy** selects the second block. The agent signs with the key matching `web1_deploy.pub`. The first block's key is excluded.
+The sidebar shows only the first literal name on each `Host` line. Searching for **web1.example.org** also finds **web1**. Both names work when connecting. Under **web1**, choosing **deploy** selects the second block. The agent signs with the key matching `web1_deploy.pub`. The first block's key is excluded.
 
 For a manually created SSH session, enter `web1` in **Host**. Leave **User** empty to use the first matching block, here **admin**. Specify a user to select the first block with that user. A block without a User can supply connection settings for a manually entered login. If no block applies to the selected user, the connection stops.
+
+If a block contains several `HostName` lines, the first active one sets the destination. To switch addresses, move the desired line to the top of the block and reconnect. The app does not retry the other lines if the connection fails.
 
 This selection rule is specific to the fork. It keeps different users' identity lists separate. Host names are compared without regard to case. User names are case-sensitive. An ordinary saved address without a matching alias keeps its existing connection settings. A shortcut dragged from the config reports an error if its alias disappears.
 
