@@ -658,13 +658,13 @@
     color: var(--fg);
     /* a floating layer's fill: `--raised` turns to a tint on a see-through window */
     background: rgba(var(--panel-rgb), var(--float-alpha));
-    border: 1px solid var(--line);
+    border: 1px solid var(--float-line);
     border-radius: var(--r-menu);
     box-shadow: var(--shadow-float);
     animation: float-in var(--move) var(--ease-out);
   }
   .insecure {
-    border-color: color-mix(in srgb, var(--warn) 55%, var(--line));
+    border-color: color-mix(in srgb, var(--warn) 55%, var(--float-line));
   }
   .insecure span,
   .control > span:first-of-type {
@@ -707,7 +707,7 @@
     padding: 5px 8px;
     color: var(--fg);
     background: rgba(var(--panel-rgb), var(--float-alpha));
-    border: 1px solid var(--line);
+    border: 1px solid var(--float-line);
     border-radius: var(--r-menu);
     box-shadow: var(--shadow-float);
   }

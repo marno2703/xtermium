@@ -95,8 +95,10 @@
     // The page would cover the broadcast outline (2px, inside the tab's edge), and the focused pane's
     // ring where panels are too near for it to go around: it stays clear of them.
     const o = area.closest(".outline, :root[data-snug] .ringed")?.getBoundingClientRect();
+    // In broadcast that ring goes inside the outline (App.svelte `.broadcasting .ring`).
+    const by = area.closest(":root[data-snug] .broadcasting .ringed") ? 5 : 2;
     const edges = o
-      ? [Math.max(r.left, o.left + 2), Math.max(r.top, o.top + 2), Math.min(r.right, o.right - 2), Math.min(r.bottom, o.bottom - 2)]
+      ? [Math.max(r.left, o.left + by), Math.max(r.top, o.top + by), Math.min(r.right, o.right - by), Math.min(r.bottom, o.bottom - by)]
       : [r.left, r.top, r.right, r.bottom];
     // Physical pixels: devicePixelRatio holds both the display scale and the interface zoom.
     const [x, y, right, bottom] = edges.map((v) => Math.round(v * devicePixelRatio));

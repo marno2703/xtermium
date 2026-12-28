@@ -51,7 +51,7 @@
   let chordQuery = $state("");
   let keyShow = $state<"all" | "changed" | "default">("all");
 
-  /** The broadcast outline's own colours, besides the default (the accent, amber) and the picker:
+  /** The broadcast outlines' and the borders' own colours, besides the default (the accent, amber) and the picker:
    *  five that can't be taken for each other or for it. */
   const OUTLINE_COLORS = ["#ec6a6a", "#4fb86a", "#33b8a6", "#5c8df0", "#9c70e6"];
 
@@ -127,6 +127,7 @@
       N_("Tabs"),
       N_("Ask before closing a tab that is still connected"),
       N_("Keep a closed tab running, to reopen it, for"),
+      N_("Layout when too few tabs are left for the panes"),
       N_("Keep running in the tray when the window is closed, so tabs and background tasks go on"),
       N_("Reopen the tabs that were open when xtermium closed"),
       N_("Show a status bar under each pane: connection, uptime, encryption and response time"),
@@ -150,6 +151,8 @@
       N_("Interface scale"),
       N_("Corner radius"),
       N_("Spacing"),
+      N_("Border colour"),
+      N_("Border opacity"),
       N_("Sidebars"),
       N_("Show the activity bar and your sessions"),
       N_("Scroll bars"),
@@ -167,6 +170,7 @@
       N_("Move with what this computer plays"),
       N_("Focused pane"),
       N_("Broadcast outline"),
+      N_("Broadcast focus"),
       N_("Reset appearance and terminal settings"),
     ],
     terminal: [
@@ -650,7 +654,7 @@
     // Saving only the defaults resets everything else (missing fields take their defaults).
     // Only appearance and terminal settings go back: defaults, automation, sync and the rest stay.
     // Everything with its own reset button (`back`) on those pages is in this list too.
-    const { theme, ui_scale, corner_radius, panel_spacing, sidebars, scrollbars, less_motion, sidebar_font_size, effect, opacity, accent, scheme, font, font_size, override_sessions, cursor, cursor_blink, line_height, pane_padding, pane_step, scrollback, scroll_on_output, copy_on_select, right_click_paste, strip_paste, broadcast_outline, broadcast_outline_color, ...keep } =
+    const { theme, ui_scale, corner_radius, panel_spacing, border_color, border_opacity, sidebars, scrollbars, less_motion, sidebar_font_size, effect, opacity, accent, scheme, font, font_size, override_sessions, cursor, cursor_blink, line_height, pane_padding, pane_step, scrollback, scroll_on_output, copy_on_select, right_click_paste, strip_paste, broadcast_outline, broadcast_outline_color, focus_animated, focus_ring, broadcast_focus, broadcast_focus_color, ...keep } =
       $state.snapshot(s);
     // The backgrounds' strengths have reset buttons too (BackgroundPicker); the pictures stay.
     const show = defaults?.background.show;
@@ -926,6 +930,27 @@
   <button class="flat icon-only back" class:same disabled={same} {title} aria-label={title} onclick={(e) => resetTo(e, keys)}><Icon name="refresh" /></button>
 {/snippet}
 
+<!-- An outline's style, shown beside it, and its colour (`plain`: the default one; `start`: where the picker opens then). -->
+{#snippet outline(style: "broadcast_outline" | "broadcast_focus", color: "broadcast_outline_color" | "broadcast_focus_color", name: string, colorName: string, tip: string, plain: string, start: string)}
+  <span title={tip}>{name}</span>
+  <div class="row wrap">
+    <select bind:value={s[style]} aria-label={name}>
+      {#each OUTLINES as [id, label] (id)}<option value={id}>{_(label)}</option>{/each}
+    </select>
+    <div class="outline preview" dir="ltr" data-outline={s[style]} style:--oc={s[color] || (style === "broadcast_focus" ? plain : null)} {@attach offscreenStill}>$ uptime</div>
+    {@render back([style], (d) => _(OUTLINES.find(([id]) => id === d[style])?.[1] ?? d[style]))}
+  </div>
+  <span class:weak={s[style] === "rainbow" || s[style] === "off"}>{colorName}</span>
+  <div class="row wrap" role="group" aria-label={colorName}>
+    <button class="swatch" class:selected={!s[color]} title={_("Default")} aria-label={_("Default")} style:--c={plain} onclick={() => (s[color] = "")}></button>
+    {#each OUTLINE_COLORS as c (c)}
+      <button class="swatch" class:selected={s[color] === c} title={c} aria-label={_("Colour {c}", { c })} style:--c={c} onclick={() => (s[color] = c)}></button>
+    {/each}
+    <input type="color" title={_("Any colour")} value={s[color] || start} oninput={(e) => (s[color] = (e.target as HTMLInputElement).value)} />
+    {@render back([color], (d) => d[color] || _("Default"))}
+  </div>
+{/snippet}
+
 {#snippet bar()}
   <div class="pages" bind:this={nav}>
     <input
@@ -988,6 +1013,14 @@
         <input type="number" min="0" max="120" step="1" bind:value={s.close_grace} aria-label={_("Seconds a closed tab keeps running")} />{_("seconds")}
         {@render back(["close_grace"], (d) => `${d.close_grace} ${_("seconds")}`)}
       </label>
+      <span title={_("Layout when too few tabs are left for the panes")}>{_("Layout after a split ends")}</span>
+      <div class="row">
+        <div class="seg" role="group" aria-label={_("Layout after a split ends")} title={_("Side by side and stacked need two tabs, the 2 × 2 grid four. When you close a tab and too few are left, the panes change to this layout.")}>
+          {#each [["single", N_("Single")], ["tiles", N_("Tiles")], ["dynamic", N_("Dynamic")]] as const as [id, name] (id)}
+            <button class:selected={s.layout_fallback === id} aria-pressed={s.layout_fallback === id} onclick={() => (s.layout_fallback = id)}>{_(name)}</button>
+          {/each}
+        </div>
+      </div>
       <span>{_("Getting started")}</span>
       <div class="row" title={_("It shows when no tab is open. Steps tick themselves as you do them.")}>
         <label class="check" title={_("Show the getting started list on the start screen")}><input type="checkbox" bind:checked={s.guide} />{_("On the start screen")}</label>
@@ -1370,6 +1403,17 @@ xtermium close 3`}</pre>
           <div class="row"><input type="range" min="0" max="21" step="1" bind:value={s.corner_radius} {@attach filled(s.corner_radius)} aria-label={_("Corner radius")} /><span class="num">{s.corner_radius} px</span>{@render back(["corner_radius"], (d) => `${d.corner_radius} ${_("pixels")}`)}</div>
           <span>{_("Spacing")}</span>
           <div class="row" title={s.panel_spacing ? "" : _("The sidebar, tabs and panes now share their lines.")}><input type="range" min="0" max="21" step="1" bind:value={s.panel_spacing} {@attach filled(s.panel_spacing)} aria-label={_("Spacing")} /><span class="num">{s.panel_spacing} px</span>{@render back(["panel_spacing"], (d) => `${d.panel_spacing} ${_("pixels")}`)}</div>
+          <span title={_("The lines around panels and panes. Menus and dialogs take the colour too, but never fade.")} class:weak={!s.border_opacity}>{_("Border colour")}</span>
+          <div class="row wrap" role="group" aria-label={_("Border colour")}>
+            <button class="swatch faint" class:selected={!s.border_color} title={_("Default")} aria-label={_("Default")} style:--c="var(--hairline)" onclick={() => (s.border_color = "")}></button>
+            {#each OUTLINE_COLORS as c (c)}
+              <button class="swatch" class:selected={s.border_color === c} title={c} aria-label={_("Colour {c}", { c })} style:--c={c} onclick={() => (s.border_color = c)}></button>
+            {/each}
+            <input type="color" title={_("Any colour")} value={s.border_color || "#808080"} oninput={(e) => (s.border_color = (e.target as HTMLInputElement).value)} />
+            {@render back(["border_color"], (d) => d.border_color || _("Default"))}
+          </div>
+          <span>{_("Border opacity")}</span>
+          <div class="row"><input type="range" min="0" max="1" step="0.05" bind:value={s.border_opacity} {@attach filled(s.border_opacity)} aria-label={_("Border opacity")} /><span class="num">{Math.round(s.border_opacity * 100)}%</span>{@render back(["border_opacity"], (d) => `${Math.round(d.border_opacity * 100)}%`)}</div>
           <span>{_("Window effect")}</span>
           <div class="row">
             <div class="seg" role="group" aria-label={_("Window effect")}>
@@ -1391,8 +1435,9 @@ xtermium close 3`}</pre>
           <input type="url" bind:value={s.logo_link} placeholder="https://" spellcheck="false" aria-label={_("Logo link")} title={_("Clicking the start screen's logo opens this address in your browser. Leave it empty and the logo is just a picture.")} />
           <span>{_("Focused pane")}</span>
           <div class="seg" role="group" aria-label={_("Focused pane")} title={_("The ring around the pane you type in, when the focus moves to another pane.")}>
-            <button class:selected={s.focus_animated} aria-pressed={s.focus_animated} onclick={() => (s.focus_animated = true)} title={_("The ring glides to the next pane")}>{_("Animated")}</button>
-            <button class:selected={!s.focus_animated} aria-pressed={!s.focus_animated} onclick={() => (s.focus_animated = false)} title={_("The ring jumps straight to the next pane")}>{_("Static")}</button>
+            <button class:selected={s.focus_ring && s.focus_animated} aria-pressed={s.focus_ring && s.focus_animated} onclick={() => (s.focus_ring = s.focus_animated = true)} title={_("The ring glides to the next pane")}>{_("Animated")}</button>
+            <button class:selected={s.focus_ring && !s.focus_animated} aria-pressed={s.focus_ring && !s.focus_animated} onclick={() => ([s.focus_ring, s.focus_animated] = [true, false])} title={_("The ring jumps straight to the next pane")}>{_("Static")}</button>
+            <button class:selected={!s.focus_ring} aria-pressed={!s.focus_ring} onclick={() => (s.focus_ring = false)} title={_("No ring around the pane you type in")}>{_("None")}</button>
           </div>
           <span>{_("Show")}</span>
           <div class="row wrap">
@@ -1400,23 +1445,8 @@ xtermium close 3`}</pre>
             <label class="check" title={_("Show scroll bars, in terminals too")}><input type="checkbox" bind:checked={s.scrollbars} />{_("Scroll bars")}</label>
             <label class="check" title={_("Less motion: things change without gliding or fading")}><input type="checkbox" bind:checked={s.less_motion} />{_("Less motion")}</label>
           </div>
-          <span title={_("Drawn around every terminal that gets what you type while broadcast is on.")}>{_("Broadcast outline")}</span>
-          <div class="row wrap">
-            <select bind:value={s.broadcast_outline} aria-label={_("Broadcast outline")}>
-              {#each OUTLINES as [id, name] (id)}<option value={id}>{_(name)}</option>{/each}
-            </select>
-            <div class="outline preview" dir="ltr" data-outline={s.broadcast_outline} style:--oc={s.broadcast_outline_color || null} {@attach offscreenStill}>$ uptime</div>
-            {@render back(["broadcast_outline"], (d) => _(OUTLINES.find(([id]) => id === d.broadcast_outline)?.[1] ?? d.broadcast_outline))}
-          </div>
-          <span class:weak={s.broadcast_outline === "rainbow"}>{_("Outline colour")}</span>
-          <div class="row wrap">
-            <button class="swatch" class:selected={!s.broadcast_outline_color} title={_("Default")} aria-label={_("Default")} style:--c="var(--broadcast)" onclick={() => (s.broadcast_outline_color = "")}></button>
-            {#each OUTLINE_COLORS as c (c)}
-              <button class="swatch" class:selected={s.broadcast_outline_color === c} title={c} aria-label={_("Colour {c}", { c })} style:--c={c} onclick={() => (s.broadcast_outline_color = c)}></button>
-            {/each}
-            <input type="color" title={_("Any colour")} value={s.broadcast_outline_color || s.accent || AMBER} oninput={(e) => (s.broadcast_outline_color = (e.target as HTMLInputElement).value)} />
-            {@render back(["broadcast_outline_color"], (d) => d.broadcast_outline_color || _("Default"))}
-          </div>
+          {@render outline("broadcast_outline", "broadcast_outline_color", _("Broadcast outline"), _("Outline colour"), _("Drawn around every terminal that gets what you type while broadcast is on."), "var(--broadcast)", s.accent || AMBER)}
+          {@render outline("broadcast_focus", "broadcast_focus_color", _("Broadcast focus"), _("Focus colour"), _("Drawn around the pane you type in while broadcast is on."), "var(--broadcast-focus)", "#c0c0c0")}
         </div>
         {#if !s.panel_spacing && s.corner_radius}<p class="weak">{_("The sidebar, tabs and panes now share their lines.")} <button class="link" onclick={() => (s.corner_radius = 0)}>{_("Make the corners square too")}</button></p>{/if}
       </BackgroundPicker>

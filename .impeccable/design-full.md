@@ -394,7 +394,7 @@ From the back of the window to the hand, the website's near-black, with no blue 
 - **Raised** (`raised`): button faces, menu-item hover, the current Settings page, scrollbar
   thumbs.
 - **Lit** (`hover`): a button under the pointer.
-- **Hairline** (`line`): every 1px border and divider.
+- **Hairline** (`line`): every 1px border and divider. Its colour and opacity are the user's (Settings › Appearance, Border colour and Border opacity); `hairline` is the theme's own grey, which `line` is by default; `float-line`, the edge of what floats (menus, dialogs, toasts), takes the picked colour but never fades, and which what a control needs to be seen (a field, a segment, a key cap, a progress track) takes directly.
 - **Ink** (`fg`): primary text.
 - **Muted** (`weak`): secondary text, form labels, idle tabs and tool buttons, counts, the
   start screen's prompt.
@@ -417,7 +417,7 @@ draws the same elements as dark, in other colours (one exception: links, under B
 reads like a light desktop app: a white ground (`window` `#ffffff`, as white as where the work and
 the fields are, `bg`, `deep`) with panels of the same white (`#ffffff`), `raised` `#f0f0f3`,
 `hover` `#e6e6ea`, hairlines `#b4b4bb` (dark enough to set the panels apart on white), soft two-layer shadows and a light scrim. A field's edge is
-its own token, `field-line` (`line` on dark): `#8e8e94` on light, 3.3:1 on `panel`, since a white
+its own token, `field-line` (`hairline` on dark): `#8e8e94` on light, 3.3:1 on `panel`, since a white
 field on a white panel has nothing else to show where it is. It is neutral first: what the
 accent says as text or a line (links, focus, a field's border, a tag's or a picked option's text) is
 said in ink, `gold` `#141414`, with links underlined. The dark theme's amber `#ffb000` stays only
@@ -952,7 +952,7 @@ Quiet and exact: small, flat faces that brighten a step under the pointer.
   led by a `.head` block (name, address, last sync, the quota bar) under a hairline.
 - **Focus ring:** one 2px amber ring around the focused pane, outside it in the gap (5px corners
   in a split), drawn only when the layout has more than one pane. When the focus moves it glides to the next pane (0.2s, `--ease-out`; Static in
-  Settings › Appearance makes it jump), so you see which way it went. While a pane edge is
+  Settings › Appearance makes it jump, None draws none), so you see which way it went. While a pane edge is
   dragged it follows the edge with no delay.
 - **Settings pages:** a 183px column. The current page is `raised` with a 2px amber edge on its
   leading side. Its search replaces the pages with hits; while it's open the page follows the
@@ -1101,11 +1101,11 @@ the editor because it decides every field below it; changing it keeps the host t
 Every terminal that receives broadcast keystrokes gets a 2px inset outline in `--broadcast`
 (the accent on dark, its amber fill on light, drawn as it is) or a chosen colour
 (`--oc`, on light darkened to Oklab 0.7 if pale), drawn inside the pane at 3px corners. Its style is the user's (steady, breathe, fade,
-ring, march, rainbow, off), and its colour one of six swatches (the accent, then red, green, cyan,
+ring, dashed, march, rainbow, off), and its colour one of six swatches (the accent, then red, green, cyan,
 blue and violet) or any colour from the picker. Over the tiles layout the panes are exactly the ticked tabs:
 unticking a tab's box in the strip hides its pane, ticking shows it. While broadcast is on, the focus ring around the pane you type in
-turns to a 2px dashed ring in the text colour (`fg` on dark, `weak` on light, where black dashes
-looked dated), so it never reads as one band with an outline in the same colour. It stays where
+turns to a 2px dashed ring in the text colour (`--broadcast-focus`: `fg` on dark, `weak` on light, where black dashes
+looked dated), so it never reads as one band with an outline in the same colour; the user may pick another of the same styles, a colour, or none. It stays where
 the ring is: stepped further out, the window's edge cut it off at the sides and the bottom. On
 light a pale outline colour is darkened to at most 0.7 Oklab lightness, keeping its hue, so it
 shows on a light terminal without becoming a heavy frame. Lightness clamps on a user's colour

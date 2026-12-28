@@ -47,7 +47,7 @@
   .bar {
     height: 3px;
     border-radius: min(2px, var(--r-control));
-    background: var(--line);
+    background: var(--hairline);
     overflow: hidden;
   }
   .bar i {

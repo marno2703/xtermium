@@ -129,7 +129,7 @@
     flex-direction: column;
     /* solid: nothing behind a dialog shows through its text */
     background: rgb(var(--panel-rgb));
-    border: 1px solid var(--line);
+    border: 1px solid var(--float-line);
     border-radius: var(--r-window);
     box-shadow: var(--shadow-dialog);
     animation: float-in var(--move) var(--ease-out);

@@ -385,6 +385,13 @@ export function neighbour(rects: [number, number, number, number][], from: numbe
   return best;
 }
 
+/** The layout once a tab closed and `tabs` are left: side by side and stacked need two and the grid
+ *  four, and with fewer `fallback` takes over. The others take any number, none included, and stay. */
+export function layoutAfterClose<L extends string>(layout: L, tabs: number, fallback: L): L {
+  const needs: Record<string, number> = { columns: 2, rows: 2, grid: 4 };
+  return tabs < (needs[layout] ?? 0) ? fallback : layout;
+}
+
 /** Broadcast's tiles: the panes for the ticked tabs `keys`. Panes already there keep their
  *  places, an unticked tab's pane goes, a newly ticked tab's comes last; with none ticked one
  *  empty pane is left. */

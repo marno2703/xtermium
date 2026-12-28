@@ -567,6 +567,10 @@ Fixes from a review of the newest code; what was seen and what wasn't.
 Seen working on Windows 11 over the webview's DevTools. Still to see:
 
 - Several windows on macOS and Linux, and with a Terminal Co-op ring running.
+- Border colour and opacity, the ring styles of Broadcast focus and the layout after a split ends (since 2026-12-28):
+  seen on Windows with local shells. Not seen: macOS and Linux, faded borders at Spacing 0 with the Transparent window
+  effect (a line two panels share may look stronger), and a website or BMC console keeping clear of the ring at a
+  Spacing under 3 (Web.svelte `place`).
 - Corner radius and Spacing at 0 and 21 on macOS and Linux (the system's own window corners).
 - xtermium updating itself: check, download and signature were seen working against a local server,
   with good, changed and mislabelled files. Putting the new version in place was seen on Linux on

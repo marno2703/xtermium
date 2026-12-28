@@ -363,6 +363,9 @@ export type Settings = {
   /** The panels' corners and the room between them, in pixels (0 to 21; `shape`). */
   corner_radius: number;
   panel_spacing: number;
+  /** The lines round panels and panes (app.css `--line`; what floats keeps its own whole): `#rrggbb`, "" = the theme's; and how much shows, 0 to 1. */
+  border_color: string;
+  border_opacity: number;
   /** Scroll bars show, the terminals' (`scrollbar`) too. */
   scrollbars: boolean;
   /** Nothing glides or fades, whatever the system says of motion (motion.ts `still`). */
@@ -394,6 +397,13 @@ export type Settings = {
   broadcast_outline_color: string;
   /** The focused pane's ring glides to the next pane; false: it jumps. */
   focus_animated: boolean;
+  /** The layout after a closed tab leaves side by side, stacked or the grid with too few (actions.ts `layoutAfterClose`). */
+  layout_fallback: "single" | "tiles" | "dynamic";
+  /** Whether the focused pane has a ring at all while broadcast is off. */
+  focus_ring: boolean;
+  /** The focused pane's ring while broadcast is on (`OUTLINES`) and its colour, `#rrggbb`; "" = the text's. */
+  broadcast_focus: string;
+  broadcast_focus_color: string;
   /** The interface's accent colour, `#rrggbb`; "" = the built-in amber. */
   accent: string;
   /** The getting-started list on the start screen (Guide.svelte); `guide_done`: the steps done,
@@ -426,15 +436,16 @@ export type Background = { kind: "" | "image" | "shader"; name: string; show: nu
 export type Fit = "fill" | "stretch" | "fit" | "tile" | "center";
 export const FITS: [Fit, string][] = [["fill", N_("Fill")], ["stretch", N_("Stretch")], ["fit", N_("Fit")], ["tile", N_("Tile")], ["center", N_("Centre")]];
 
-/** Broadcast outline styles (src/settings.rs `OUTLINES`). */
+/** Styles of the broadcast outline and of the focused pane's ring in broadcast (src/settings.rs `OUTLINES`). */
 export const OUTLINES: [string, string][] = [
   ["ring", N_("Ring")],
   ["breathe", N_("Breathing")],
   ["fade", N_("Fade")],
   ["static", N_("Static")],
+  ["dashed", N_("Dashed")],
   ["march", N_("Marching")],
   ["rainbow", N_("Rainbow")],
-  ["off", N_("Off")],
+  ["off", N_("None")],
 ];
 export type Scheme = { name: string; bg: number; fg: number; cursor: number; selection: number; ansi: number[] };
 export type Boot = {
@@ -538,11 +549,13 @@ export function seeThrough(s: Settings, picture?: Background) {
 }
 
 /** Gives the interface the shape set in Settings › Appearance: the panels' corners (menus and buttons
- *  follow in proportion), the room between them, and whether scroll bars show (app.css). */
+ *  follow in proportion), the room between them, their lines, and whether scroll bars show (app.css). */
 export function shape(s: Settings) {
   const root = document.documentElement;
   root.style.setProperty("--r-window", `${s.corner_radius}px`);
   root.style.setProperty("--panel-gap", `${s.panel_spacing}px`);
+  s.border_color ? root.style.setProperty("--border-color", s.border_color) : root.style.removeProperty("--border-color");
+  root.style.setProperty("--border-opacity", `${s.border_opacity * 100}%`);
   // Panels that meet share one line; so near, the focused pane's ring has no room around it.
   root.toggleAttribute("data-merged", s.panel_spacing === 0);
   root.toggleAttribute("data-snug", s.panel_spacing < 3);
